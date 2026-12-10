@@ -1,0 +1,21 @@
+{
+  "id": "forkly",
+  "name": "Forkly",
+  "description": "Fork Antigravity, Pi, Codex, and Claude Code chats as native conversation copies up to any message instead of a summary attachment.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/hero.png",
+    "assets/before-after.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.20.3"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts"
+    ]
+  ]
+}

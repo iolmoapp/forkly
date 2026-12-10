@@ -1,0 +1,52 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const SUPPORTED_PROVIDERS = ["antigravity", "pi", "codex", "claude"] as const;
+export type SupportedProvider = (typeof SUPPORTED_PROVIDERS)[number];
+
+export function isSupportedProvider(provider: string | null | undefined): boolean {
+  if (!provider) return false;
+  return (SUPPORTED_PROVIDERS as readonly string[]).includes(provider);
+}
+
+export const turnSummarySchema = z.object({
+  turnNumber: z.number().int().positive(),
+  preview: z.string(),
+  timestamp: z.string().optional(),
+  turnId: z.string().optional(),
+});
+
+export type TurnSummary = z.infer<typeof turnSummarySchema>;
+
+export const listTurnsRpc = defineRpc({
+  name: "fork.list_turns",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    supported: z.boolean(),
+    provider: z.string(),
+    reason: z.string().optional(),
+    turns: z.array(turnSummarySchema),
+  }),
+});
+
+export const forkAtTurnRpc = defineRpc({
+  name: "fork.create",
+  input: z.object({
+    agentId: z.string().min(1),
+    cutoffTurn: z.number().int().positive().optional(),
+    boundarySeq: z.number().int().nonnegative().optional(),
+    boundaryMessageId: z.string().min(1).optional(),
+    boundaryTimestamp: z.string().min(1).optional(),
+    prompt: z.string().optional(),
+    title: z.string().optional(),
+  }),
+  output: z.object({
+    agentId: z.string(),
+    workspaceId: z.string().nullable(),
+    keptTurns: z.number().int().positive(),
+    totalTurns: z.number().int().positive(),
+    title: z.string(),
+  }),
+});
