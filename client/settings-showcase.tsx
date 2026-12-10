@@ -1,0 +1,259 @@
+import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
+import { Icon, Markdown, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
+import { getListingAssetsRpc } from "../shared/contracts";
+import { setForklyIconUri } from "./native";
+
+const PROVIDER_BADGES = [
+  { label: "Antigravity", detail: "Native Fork + Rewind" },
+  { label: "Codex", detail: "Native Fork + Rewind" },
+  { label: "Claude Code", detail: "Native Fork + Rewind" },
+  { label: "Pi", detail: "Native Fork + Built-in Rewind" },
+] as const;
+
+export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
+  const fetchAssets = useRpc(getListingAssetsRpc);
+  const [selectedIdx, setSelectedIdx] = useState(0);
+
+  const query = useQuery({
+    queryKey: ["forkly", "listing-assets"],
+    queryFn: () => fetchAssets({}),
+    staleTime: 60_000,
+  });
+
+  useEffect(() => {
+    if (query.data?.iconUri) {
+      setForklyIconUri(query.data.iconUri);
+    }
+  }, [query.data?.iconUri]);
+
+  const colors = theme.colors;
+  const styles = useMemo(
+    () => ({
+      container: {
+        gap: 16,
+      },
+      mediaCard: {
+        borderRadius: 14,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+        overflow: "hidden" as const,
+      },
+      imageWrap: {
+        width: "100%" as const,
+        aspectRatio: 16 / 9,
+        backgroundColor: colors.surface0,
+      },
+      image: {
+        width: "100%" as const,
+        height: "100%" as const,
+      },
+      mediaFooter: {
+        padding: layout.compact ? 12 : 14,
+        gap: 10,
+        borderTopWidth: 1,
+        borderTopColor: colors.border,
+      },
+      tabsRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: 8,
+        flexWrap: "wrap" as const,
+      },
+      pills: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+        flexWrap: "wrap" as const,
+      },
+      pill: {
+        paddingHorizontal: 10,
+        paddingVertical: 5,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface2,
+      },
+      pillActive: {
+        borderColor: colors.accent,
+        backgroundColor: colors.accent,
+      },
+      pillText: {
+        fontSize: 12,
+        fontWeight: "600" as const,
+        color: colors.foregroundMuted,
+      },
+      pillTextActive: {
+        color: colors.accentForeground,
+      },
+      navBtns: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+      },
+      navBtn: {
+        width: 28,
+        height: 28,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface2,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      caption: {
+        fontSize: 12.5,
+        lineHeight: 18,
+        color: colors.foregroundMuted,
+      },
+      badgesGrid: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        gap: 8,
+      },
+      providerChip: {
+        flexGrow: 1,
+        minWidth: layout.compact ? 140 : 160,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+        gap: 2,
+      },
+      providerName: {
+        fontSize: 13,
+        fontWeight: "600" as const,
+        color: colors.foreground,
+      },
+      providerDetail: {
+        fontSize: 11.5,
+        color: colors.foregroundMuted,
+      },
+      overviewPad: {
+        padding: layout.compact ? 14 : 18,
+      },
+      loadingBox: {
+        paddingVertical: 28,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+    }),
+    [colors, layout.compact],
+  );
+
+  if (query.isLoading) {
+    return (
+      <View style={styles.loadingBox}>
+        <ActivityIndicator color={colors.accent} />
+      </View>
+    );
+  }
+
+  const data = query.data;
+  const media = data?.media ?? [];
+  const safeIndex = media.length > 0 ? selectedIdx % media.length : 0;
+  const activeSlide = media[safeIndex];
+
+  const stepSlide = (delta: number) => {
+    if (media.length === 0) return;
+    setSelectedIdx((prev) => (prev + delta + media.length) % media.length);
+  };
+
+  return (
+    <View style={styles.container}>
+      {activeSlide ? (
+        <SettingsSection title="Preview">
+          <View style={styles.mediaCard}>
+            <View style={styles.imageWrap}>
+              <Image
+                source={{ uri: activeSlide.uri }}
+                resizeMode="contain"
+                style={styles.image}
+                accessibilityLabel={activeSlide.title}
+              />
+            </View>
+            <View style={styles.mediaFooter}>
+              <View style={styles.tabsRow}>
+                <View style={styles.pills}>
+                  {media.map((slide, idx) => {
+                    const active = idx === safeIndex;
+                    return (
+                      <Pressable
+                        key={slide.id}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Show ${slide.title}`}
+                        onPress={() => setSelectedIdx(idx)}
+                        style={({ pressed }) => [
+                          styles.pill,
+                          active ? styles.pillActive : null,
+                          { opacity: pressed ? 0.8 : 1 },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.pillText,
+                            active ? styles.pillTextActive : null,
+                          ]}
+                        >
+                          {slide.title}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                {media.length > 1 ? (
+                  <View style={styles.navBtns}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Previous preview image"
+                      onPress={() => stepSlide(-1)}
+                      style={({ pressed }) => [styles.navBtn, { opacity: pressed ? 0.7 : 1 }]}
+                    >
+                      <Icon name="ChevronLeft" size={14} color={colors.foreground} />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Next preview image"
+                      onPress={() => stepSlide(1)}
+                      style={({ pressed }) => [styles.navBtn, { opacity: pressed ? 0.7 : 1 }]}
+                    >
+                      <Icon name="ChevronRight" size={14} color={colors.foreground} />
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+              <Text style={styles.caption}>{activeSlide.caption}</Text>
+            </View>
+          </View>
+        </SettingsSection>
+      ) : null}
+
+      <SettingsSection title="Supported providers">
+        <View style={styles.badgesGrid}>
+          {PROVIDER_BADGES.map((item) => (
+            <View key={item.label} style={styles.providerChip}>
+              <Text style={styles.providerName}>{item.label}</Text>
+              <Text style={styles.providerDetail}>{item.detail}</Text>
+            </View>
+          ))}
+        </View>
+      </SettingsSection>
+
+      {data?.overview ? (
+        <SettingsSection title="Overview">
+          <SettingsCard>
+            <View style={styles.overviewPad}>
+              <Markdown>{data.overview}</Markdown>
+            </View>
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
+    </View>
+  );
+}

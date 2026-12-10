@@ -1,4 +1,11 @@
-import { createContext, useCallback, useContext, useMemo, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Platform } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import { isSupportedProvider } from "../shared/contracts";
@@ -27,9 +34,29 @@ interface BoundaryContextValue {
   inFlight?: boolean;
 }
 
+interface UserMessageContextValue {
+  injected: boolean;
+  messageId?: string;
+  itemId: string;
+  timestamp: number;
+  message: string;
+}
+
+export interface NativeRewindRequest {
+  agentId: string;
+  serverId?: string;
+  workspaceId?: string;
+  provider: string;
+  messageId?: string;
+  timestamp: number;
+  rewoundText: string;
+  toast?: HostToastLike;
+}
+
 interface RegisteredForkHandler {
   getOwnServerId: () => string | null;
   onFork: (target: NativeForkClickTarget) => Promise<void>;
+  onRewind: (request: NativeRewindRequest) => Promise<void>;
 }
 
 interface PatchedRuntimeState {
@@ -38,10 +65,30 @@ interface PatchedRuntimeState {
   handlers: Set<RegisteredForkHandler>;
 }
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v1");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v2");
 
 const AgentCtx = createContext<AgentContextValue | null>(null);
 const BoundaryCtx = createContext<BoundaryContextValue | null>(null);
+const UserMsgCtx = createContext<UserMessageContextValue | null>(null);
+
+// Shared reactive icon URI so local PluginTile("Forkly") renders the real icon immediately once fetched.
+let forklyIconUri: string | null = null;
+const iconListeners = new Set<() => void>();
+
+export function setForklyIconUri(uri: string | null): void {
+  if (forklyIconUri === uri) return;
+  forklyIconUri = uri;
+  for (const listener of iconListeners) listener();
+}
+
+function subscribeIcon(listener: () => void): () => void {
+  iconListeners.add(listener);
+  return () => iconListeners.delete(listener);
+}
+
+function getIconSnapshot(): string | null {
+  return forklyIconUri;
+}
 
 function unwrapAssistantReply(raw: unknown): Record<string, unknown> | null {
   if (!raw || typeof raw !== "object") return null;
@@ -115,6 +162,15 @@ function pickHandler(
     if (!own || !serverId) fallback = h;
   }
   return fallback;
+}
+
+function isForklyLocalPluginTileProps(props: Record<string, unknown>): boolean {
+  if (props.name !== "Forkly" || props.icon) return false;
+  if (props.size !== undefined && props.size !== "lg" && props.size !== "md") return false;
+  for (const key of Object.keys(props)) {
+    if (key !== "name" && key !== "size" && key !== "icon" && key !== "key") return false;
+  }
+  return true;
 }
 
 function createForklyRuntimeComponents(state: PatchedRuntimeState) {
@@ -230,22 +286,126 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     });
   }
 
-  return { ForklyAgentProvider, ForklyBoundaryProvider, ForklyNativeTrigger };
+  function ForklyUserMessageWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, ...props } = rawProps;
+    const agent = useContext(AgentCtx);
+
+    const origCaps =
+      props.capabilities && typeof props.capabilities === "object"
+        ? (props.capabilities as Record<string, unknown>)
+        : undefined;
+    const hasNativeRewind = Boolean(origCaps?.supportsRewindConversation);
+    const handler =
+      !hasNativeRewind &&
+      agent &&
+      isSupportedProvider(agent.provider) &&
+      props.isPending !== true &&
+      typeof props.message === "string" &&
+      props.message.trim().length > 0
+        ? pickHandler(state.handlers, agent.serverId)
+        : null;
+
+    const injectedCapabilities = useMemo(
+      () => (handler ? { ...(origCaps ?? {}), supportsRewindConversation: true } : origCaps),
+      [handler, origCaps],
+    );
+
+    const rawMessageId = typeof props.messageId === "string" && props.messageId ? props.messageId : undefined;
+    const itemId = String(props.itemId ?? "");
+    const timestamp = typeof props.timestamp === "number" ? props.timestamp : Date.now();
+    const message = typeof props.message === "string" ? props.message : "";
+
+    const userMsgValue = useMemo<UserMessageContextValue | null>(
+      () =>
+        handler
+          ? {
+              injected: true,
+              messageId: rawMessageId,
+              itemId,
+              timestamp,
+              message,
+            }
+          : null,
+      [handler, rawMessageId, itemId, timestamp, message],
+    );
+
+    if (!handler || !userMsgValue) {
+      return origJsx(OrigType, props);
+    }
+
+    const child = origJsx(OrigType, {
+      ...props,
+      messageId: rawMessageId ?? itemId,
+      capabilities: injectedCapabilities,
+    });
+    return origJsx(UserMsgCtx.Provider, { value: userMsgValue, children: child });
+  }
+
+  function ForklyRewindMenuWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, onRewind: origOnRewind, ...props } = rawProps;
+    const agent = useContext(AgentCtx);
+    const userMsg = useContext(UserMsgCtx);
+    const handler =
+      userMsg?.injected && agent && isSupportedProvider(agent.provider)
+        ? pickHandler(state.handlers, agent.serverId)
+        : null;
+
+    const handleRewind = useCallback(
+      async (input: { mode?: string; rewoundText?: string }) => {
+        if (!handler || !agent || !userMsg || input?.mode !== "conversation") {
+          if (typeof origOnRewind === "function") {
+            return (origOnRewind as (arg: unknown) => Promise<unknown>)(input);
+          }
+          return;
+        }
+        await handler.onRewind({
+          agentId: agent.agentId,
+          serverId: agent.serverId,
+          workspaceId: agent.workspaceId,
+          provider: agent.provider,
+          messageId: userMsg.messageId,
+          timestamp: userMsg.timestamp,
+          rewoundText:
+            typeof input.rewoundText === "string" ? input.rewoundText : userMsg.message,
+          toast: agent.toast,
+        });
+      },
+      [handler, agent, userMsg, origOnRewind],
+    );
+
+    return origJsx(OrigType, {
+      ...props,
+      onRewind: handler ? handleRewind : origOnRewind,
+    });
+  }
+
+  function ForklyPluginTileWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, ...props } = rawProps;
+    const iconUri = useSyncExternalStore(subscribeIcon, getIconSnapshot, getIconSnapshot);
+    return origJsx(OrigType, iconUri ? { ...props, icon: iconUri } : props);
+  }
+
+  return {
+    ForklyAgentProvider,
+    ForklyBoundaryProvider,
+    ForklyNativeTrigger,
+    ForklyUserMessageWrapper,
+    ForklyRewindMenuWrapper,
+    ForklyPluginTileWrapper,
+  };
 }
 
 /**
- * Intercepts Paseo's built-in "Fork chat from here" icon on React Native (iOS/Android) by wrapping
- * the shared react/jsx-runtime exports to inject context around AgentStreamView and turn footers
- * and override Pressable[testID="assistant-fork-menu-trigger"].
+ * Wraps the shared react/jsx-runtime exports to:
+ * - Enable Paseo's native RewindMenu on Antigravity, Codex, and Claude Code across Desktop, Web, iOS, and Android.
+ * - Override Paseo's built-in fork icon natively on iOS and Android (Desktop/Web uses client/web.ts DOM capture).
+ * - Display Forkly's icon on local PluginTile instances in Settings -> Plugins.
  *
  * Returns a cleanup function on success, or null if jsx-runtime is frozen/unpatchable.
  */
-export function installNativeReactForkOverride(
+export function installNativeReactOverrides(
   options: RegisteredForkHandler,
 ): (() => void) | null {
-  // Desktop and web use the DOM capture interceptor in client/web.ts.
-  if (Platform.OS === "web") return null;
-
   const runtime = resolveMutableJsxRuntime();
   if (!runtime) return null;
 
@@ -258,16 +418,25 @@ export function installNativeReactForkOverride(
       origJsxs,
       handlers: new Set(),
     };
-    const { ForklyAgentProvider, ForklyBoundaryProvider, ForklyNativeTrigger } =
-      createForklyRuntimeComponents(state);
+    const {
+      ForklyAgentProvider,
+      ForklyBoundaryProvider,
+      ForklyNativeTrigger,
+      ForklyUserMessageWrapper,
+      ForklyRewindMenuWrapper,
+      ForklyPluginTileWrapper,
+    } = createForklyRuntimeComponents(state);
+
+    const isNativeMobile = Platform.OS !== "web";
 
     const wrapCall = (orig: JsxFn): JsxFn =>
       function forklyJsx(type: unknown, props: Record<string, unknown>, key?: unknown): unknown {
         if (props && typeof props === "object" && state!.handlers.size > 0) {
           const resolvedKey = key !== undefined ? key : props.key;
 
-          // 1. Built-in fork icon Pressable rendered by MenuTrigger.
+          // 1. Mobile fork icon Pressable rendered by MenuTrigger (Desktop/Web uses client/web.ts DOM capture).
           if (
+            isNativeMobile &&
             props.testID === "assistant-fork-menu-trigger" &&
             typeof props.onPress === "function" &&
             type !== ForklyNativeTrigger
@@ -275,7 +444,39 @@ export function installNativeReactForkOverride(
             return origJsx(ForklyNativeTrigger, { ...props, __forklyOrigType: type }, resolvedKey);
           }
 
-          // 2. Completed turn footer (CompletedTurnFooterRow).
+          // 2. RewindMenu rendered inside UserMessage (all platforms).
+          if (
+            typeof props.onRewind === "function" &&
+            typeof props.rewoundText === "string" &&
+            props.capabilities !== null &&
+            typeof props.capabilities === "object" &&
+            type !== ForklyRewindMenuWrapper
+          ) {
+            return origJsx(
+              ForklyRewindMenuWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          // 3. UserMessage rendered inside AgentStreamView (all platforms).
+          if (
+            typeof props.itemId === "string" &&
+            typeof props.agentId === "string" &&
+            typeof props.message === "string" &&
+            typeof props.timestamp === "number" &&
+            typeof props.isFirstInGroup === "boolean" &&
+            typeof props.isLastInGroup === "boolean" &&
+            type !== ForklyUserMessageWrapper
+          ) {
+            return origJsx(
+              ForklyUserMessageWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          // 4. Completed turn footer (CompletedTurnFooterRow).
           if (
             typeof props.onForkAssistantTurn === "function" &&
             Array.isArray(props.items) &&
@@ -295,7 +496,7 @@ export function installNativeReactForkOverride(
             );
           }
 
-          // 3. In-flight turn footer (TurnFooter while running).
+          // 5. In-flight turn footer (TurnFooter while running).
           if (
             typeof props.onForkInFlightTurn === "function" &&
             (props.isRunning === true || ("inFlightTurnStartedAt" in props && !("host" in props)))
@@ -308,7 +509,7 @@ export function installNativeReactForkOverride(
             );
           }
 
-          // 4. AgentStreamView root carries agentId, serverId, context (Agent), and toast.
+          // 6. AgentStreamView root carries agentId, serverId, context (Agent), and toast.
           if (
             props.streamItems !== undefined &&
             typeof props.agentId === "string" &&
@@ -345,6 +546,19 @@ export function installNativeReactForkOverride(
                 resolvedKey,
               );
             }
+          }
+
+          // 7. Local PluginTile for Forkly in Settings -> Plugins (replaces placeholder "F" with icon.png).
+          if (
+            type !== ForklyPluginTileWrapper &&
+            typeof type === "function" &&
+            isForklyLocalPluginTileProps(props)
+          ) {
+            return origJsx(
+              ForklyPluginTileWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
           }
         }
         return orig(type, props, key);

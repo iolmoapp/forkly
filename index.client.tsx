@@ -1,9 +1,19 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
 import { createMobileFallbackPill, openForkedAgent } from "./client/fork-ui";
-import { installNativeReactForkOverride } from "./client/native";
+import {
+  installNativeReactOverrides,
+  setForklyIconUri,
+  type NativeRewindRequest,
+} from "./client/native";
+import { ForklyShowcaseScreen } from "./client/settings-showcase";
 import { installNativeForkOverride, type NativeForkClickTarget } from "./client/web";
-import { forkAtTurnRpc, isSupportedProvider } from "./shared/contracts";
+import {
+  forkAtTurnRpc,
+  getListingAssetsRpc,
+  isSupportedProvider,
+  rewindToMessageRpc,
+} from "./shared/contracts";
 
 function parseSlashArgs(raw: string): { cutoffTurn?: number; prompt?: string } {
   const trimmed = raw.trim();
@@ -20,14 +30,59 @@ function parseSlashArgs(raw: string): { cutoffTurn?: number; prompt?: string } {
   return { prompt: trimmed };
 }
 
+function restoreComposerPrompt(
+  client: PluginClientContext,
+  agentId: string,
+  text: string,
+  pendingTimers: Set<ReturnType<typeof setTimeout>>,
+) {
+  let attempts = 0;
+  const maxAttempts = 20;
+
+  const tryRestore = () => {
+    const composer = client.composers({ agentId })[0];
+    if (composer) {
+      if (text) {
+        composer.setPrompt(text);
+      }
+      void composer
+        .focus(text ? { selection: { start: text.length, end: text.length } } : undefined)
+        .catch(() => undefined);
+      return;
+    }
+    attempts += 1;
+    if (attempts >= maxAttempts) return;
+    const timer = setTimeout(() => {
+      pendingTimers.delete(timer);
+      tryRestore();
+    }, 90);
+    pendingTimers.add(timer);
+  };
+
+  const initial = setTimeout(() => {
+    pendingTimers.delete(initial);
+    tryRestore();
+  }, 80);
+  pendingTimers.add(initial);
+}
+
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   let ownServerId: string | null = null;
 
   void client.paseo.hosts
     .list()
     .then((directory) => {
       ownServerId = directory.self.serverId;
+    })
+    .catch(() => undefined);
+
+  // Preload Forkly's icon so Settings -> Plugins replaces the placeholder "F" tile immediately.
+  void client
+    .rpc(getListingAssetsRpc, {})
+    .then((assets) => {
+      if (assets.iconUri) setForklyIconUri(assets.iconUri);
     })
     .catch(() => undefined);
 
@@ -53,31 +108,111 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
+  const handleRewind = async (req: NativeRewindRequest) => {
+    try {
+      const targetWorkspaceId = req.workspaceId ?? null;
+      let oldTabId: string | null = null;
+      let oldPaneId: string | null = null;
+
+      if (targetWorkspaceId) {
+        try {
+          const layout = client.workspaceLayout(targetWorkspaceId);
+          const oldTab = layout
+            .get()
+            .tabs.find(
+              (tab) => tab.panelId === "paseo/agent" && tab.params?.agentId === req.agentId,
+            );
+          if (oldTab) {
+            oldTabId = oldTab.id;
+            oldPaneId = oldTab.paneId;
+          }
+        } catch {
+          // Layout may not be loaded on this workspace.
+        }
+      }
+
+      const res = await client.rpc(rewindToMessageRpc, {
+        agentId: req.agentId,
+        ...(req.messageId ? { messageId: req.messageId } : {}),
+        timestamp: req.timestamp,
+        rewoundText: req.rewoundText,
+      });
+
+      const resolvedWorkspaceId = res.workspaceId ?? targetWorkspaceId;
+      if (resolvedWorkspaceId) {
+        try {
+          const layout = client.workspaceLayout(resolvedWorkspaceId);
+          layout.open(
+            { panelId: "paseo/agent", params: { agentId: res.agentId } },
+            oldPaneId ? { placement: { type: "pane", paneId: oldPaneId } } : undefined,
+          );
+          if (oldTabId) {
+            layout.close(oldTabId);
+          }
+        } catch {
+          // New agent still appears in workspace list.
+        }
+      }
+
+      // Soft-archive the pre-rewind agent so the sidebar and tabs show only the rewound chat.
+      void client.paseo.agents
+        .ref(req.agentId)
+        .archive()
+        .catch(() => undefined);
+
+      restoreComposerPrompt(client, res.agentId, res.rewoundText, pendingTimers);
+
+      req.toast?.show?.(
+        res.keptTurns === 0
+          ? "Rewound to start of chat — edit and resend"
+          : `Rewound before message #${res.rewoundTurn} — ready to edit`,
+        { variant: "success" },
+      );
+    } catch (error) {
+      req.toast?.error?.(
+        error instanceof Error ? error.message : "Failed to rewind chat",
+      );
+      throw error;
+    }
+  };
+
+  // Run react/jsx-runtime overrides on all platforms (Rewind + local PluginTile everywhere, Fork icon on mobile).
+  const stopReactOverrides = installNativeReactOverrides({
+    getOwnServerId: () => ownServerId,
+    onFork: handleFork,
+    onRewind: handleRewind,
+  });
+  if (stopReactOverrides) {
+    cleanups.push(stopReactOverrides);
+  }
+
   if (Platform.OS === "web") {
+    // Desktop and web also install the DOM capture fork override for already-mounted chats & Alt+click escape hatch.
     cleanups.push(
       installNativeForkOverride({
         getOwnServerId: () => ownServerId,
         onFork: handleFork,
       }),
     );
-  } else {
-    const stopNative = installNativeReactForkOverride({
-      getOwnServerId: () => ownServerId,
-      onFork: handleFork,
-    });
-    if (stopNative) {
-      cleanups.push(stopNative);
-    } else {
-      // Only show the composer pill fallback if react/jsx-runtime cannot be wrapped on this host.
-      cleanups.push(
-        client.addComposerPillItem({
-          id: "forkly-pill",
-          title: "Forkly",
-          Component: createMobileFallbackPill(client),
-        }),
-      );
-    }
+  } else if (!stopReactOverrides) {
+    // Only show the composer pill fallback on mobile if react/jsx-runtime cannot be patched.
+    cleanups.push(
+      client.addComposerPillItem({
+        id: "forkly-pill",
+        title: "Forkly",
+        Component: createMobileFallbackPill(client),
+      }),
+    );
   }
+
+  cleanups.push(
+    client.addSettingsScreen({
+      id: "overview",
+      title: "Overview",
+      icon: "GitFork",
+      Component: ForklyShowcaseScreen,
+    }),
+  );
 
   cleanups.push(
     client.addSlashCommand({
@@ -132,6 +267,10 @@ export default function contribute(client: PluginClientContext) {
   );
 
   return () => {
+    for (const timer of pendingTimers) {
+      clearTimeout(timer);
+    }
+    pendingTimers.clear();
     for (const remove of cleanups) {
       remove();
     }

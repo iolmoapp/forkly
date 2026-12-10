@@ -1,8 +1,8 @@
 {
   "name": "forkly",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "Fork Antigravity, Pi, Codex, and Claude Code chats as native conversation copies up to any message instead of a summary attachment.",
+  "description": "Fork chats natively up to any message and rewind & edit messages across Antigravity, Pi, Codex, and Claude Code.",
   "license": "MIT",
   "repository": {
     "type": "git",

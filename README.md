@@ -1,32 +1,29 @@
 # Forkly
 
-Native chat forking for [Paseo](https://paseo.sh). Click Paseo's built-in **Fork chat from here** icon beneath any reply to create a real copy of the conversation up to that message instead of attaching a `Chat history` summary card.
+Native chat forking and Pi-style message rewind for [Paseo](https://paseo.sh). Fork any conversation up to any message without summary attachments, and rewind & edit past messages on Antigravity, Codex, Claude Code, and Pi across Desktop, Web, iOS, and Android.
 
 ![Forkly Hero](assets/hero.png)
 
-## Why Forkly?
-
-Paseo's default fork creates an empty draft tab with a `<chat-history-summary>` attachment on your first prompt. Forkly duplicates and truncates the provider's native session on disk under a fresh session ID, imports it directly into Paseo, mirrors your model, mode, thinking level, and provider options, and opens the forked chat right beside your original tab.
-
-Forked chats are named cleanly as `<chat name> #n`, where `n` is the number of user messages included before the fork point (e.g., forking a 4-message chat `"API Redesign"` after message 3 creates `"API Redesign #3"`).
-
-![Before and After](assets/before-after.png)
-
 ## Features
 
-- **Overrides Paseo's native fork icon everywhere (Desktop, Web, iOS & Android):** One click/tap on the built-in fork symbol clones the conversation up to that exact reply with zero extra UI clutter.
-- **Native escape hatch:** Hold **Option / Alt + click** (Desktop/Web) or **long-press** (iOS/Android) on the fork icon to open Paseo's original fork menu anytime (e.g. for "Fork in a new workspace").
+- **Overrides Paseo's native fork icon everywhere (Desktop, Web, iOS & Android):** One click/tap on the built-in fork symbol clones the conversation up to that exact reply and names the tab `<chat name> #n` (where `n` is the number of user messages prior to the fork point).
+- **Universal Rewind & Edit Message:** Enables Paseo's native `↩ Rewind conversation` menu beneath every user message on Antigravity, Codex, and Claude Code across Desktop, Web, iOS, and Android (Pi keeps its native built-in rewind). Rewinding truncates the provider session before that message, swaps the chat in place, safely archives the previous chat, and puts the message back into your composer ready to edit and resend.
+- **Native escape hatch:** Hold **Option / Alt + click** (Desktop/Web) or **long-press** (iOS/Android) on the fork icon to open Paseo's original fork menu anytime.
 - **Unsupported providers untouched:** Chats on other providers automatically fall through to Paseo's default fork menu.
 - **Slash command & Command Center:** Run `/forkly [message-number] [optional prompt]` or trigger **Forkly: native chat copy** via `Cmd+K` / `Ctrl+K`.
 
+![Universal Rewind & Edit](assets/rewind.png)
+
+![Before and After](assets/before-after.png)
+
 ## Supported Providers
 
-| Provider | Session Storage | Truncation |
-| --- | --- | --- |
-| **Antigravity** | `~/.gemini/antigravity-cli/conversations/*.db` | Exact user-step & metadata truncation + `.user_uploaded` preservation |
-| **Pi** | `~/.pi/agent/sessions/*/*.jsonl` | Walks active `parentId` branch cleanly & trims dangling tool calls |
-| **Codex** | `~/.codex/sessions`, `archived_sessions`, account-switcher homes | Exact turn truncation & writes active rollout under `sessions/YYYY/MM/DD` |
-| **Claude Code** | `~/.claude/projects/*/*.jsonl` | Exact turn truncation & closes any unfinished `tool_use` blocks |
+| Provider | Native Fork | Rewind & Edit | Session Storage |
+| --- | --- | --- | --- |
+| **Antigravity** | Yes | Yes (via Forkly) | `~/.gemini/antigravity-cli/conversations/*.db` |
+| **Codex** | Yes | Yes (via Forkly) | `~/.codex/sessions`, `archived_sessions`, account-switcher homes |
+| **Claude Code** | Yes | Yes (via Forkly) | `~/.claude/projects/*/*.jsonl` |
+| **Pi** | Yes | Built-in native | `~/.pi/agent/sessions/*/*.jsonl` |
 
 ## Requirements
 

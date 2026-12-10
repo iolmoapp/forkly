@@ -50,3 +50,40 @@ export const forkAtTurnRpc = defineRpc({
     title: z.string(),
   }),
 });
+
+export const rewindToMessageRpc = defineRpc({
+  name: "fork.rewind",
+  input: z.object({
+    agentId: z.string().min(1),
+    messageId: z.string().optional(),
+    timestamp: z.number().optional(),
+    rewoundText: z.string(),
+  }),
+  output: z.object({
+    agentId: z.string(),
+    workspaceId: z.string().nullable(),
+    keptTurns: z.number().int().nonnegative(),
+    totalTurns: z.number().int().positive(),
+    rewoundTurn: z.number().int().positive(),
+    rewoundText: z.string(),
+  }),
+});
+
+export const listingMediaItemSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  caption: z.string(),
+  uri: z.string(),
+});
+
+export const getListingAssetsRpc = defineRpc({
+  name: "fork.listing_assets",
+  input: z.object({}),
+  output: z.object({
+    iconUri: z.string().nullable(),
+    media: z.array(listingMediaItemSchema),
+    overview: z.string(),
+    version: z.string(),
+    description: z.string(),
+  }),
+});
