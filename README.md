@@ -14,10 +14,9 @@ Forked chats are named cleanly as `<chat name> #n`, where `n` is the number of u
 
 ## Features
 
-- **Overrides Paseo's native fork icon (Desktop & Web):** One click on the built-in fork symbol clones the conversation up to that exact reply.
-- **Native escape hatch:** Hold **Option / Alt + click** on the fork icon to open Paseo's original fork menu anytime (e.g. for "Fork in a new workspace").
+- **Overrides Paseo's native fork icon everywhere (Desktop, Web, iOS & Android):** One click/tap on the built-in fork symbol clones the conversation up to that exact reply with zero extra UI clutter.
+- **Native escape hatch:** Hold **Option / Alt + click** (Desktop/Web) or **long-press** (iOS/Android) on the fork icon to open Paseo's original fork menu anytime (e.g. for "Fork in a new workspace").
 - **Unsupported providers untouched:** Chats on other providers automatically fall through to Paseo's default fork menu.
-- **Mobile fallback:** Shows a compact **Forkly** composer pill with a turn picker on iOS and Android.
 - **Slash command & Command Center:** Run `/forkly [message-number] [optional prompt]` or trigger **Forkly: native chat copy** via `Cmd+K` / `Ctrl+K`.
 
 ## Supported Providers
