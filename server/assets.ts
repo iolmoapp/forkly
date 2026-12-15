@@ -79,9 +79,9 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.0.0",
+      version: "1.2.0",
       description:
-        "Fork chats natively up to any message and rewind & edit messages across Antigravity, Pi, Codex, and Claude Code.",
+        "Fork chats natively up to any message and rewind & edit messages across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
     };
   }
 
@@ -112,7 +112,8 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
     media.push({
       id: "rewind",
       title: "Rewind & Edit",
-      caption: "Brings Pi's native Rewind conversation menu to Antigravity, Codex, and Claude Code on Desktop, Web, and Mobile.",
+      caption:
+        "Brings Pi-style Rewind conversation to Antigravity, Codex, and Claude Code (plus built-in rewind on OpenCode and Pi) with zero archived duplicates.",
       uri: rewindUri,
     });
   }

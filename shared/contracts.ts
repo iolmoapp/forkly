@@ -1,7 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const SUPPORTED_PROVIDERS = ["antigravity", "pi", "codex", "claude"] as const;
+export const SUPPORTED_PROVIDERS = ["antigravity", "pi", "codex", "claude", "opencode"] as const;
 export type SupportedProvider = (typeof SUPPORTED_PROVIDERS)[number];
 
 export function isSupportedProvider(provider: string | null | undefined): boolean {
@@ -66,6 +66,16 @@ export const rewindToMessageRpc = defineRpc({
     totalTurns: z.number().int().positive(),
     rewoundTurn: z.number().int().positive(),
     rewoundText: z.string(),
+  }),
+});
+
+export const finalizeRewindRpc = defineRpc({
+  name: "fork.finalize_rewind",
+  input: z.object({
+    sourceAgentId: z.string().min(1),
+  }),
+  output: z.object({
+    deleted: z.boolean(),
   }),
 });
 

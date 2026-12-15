@@ -2,6 +2,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   isSupportedProvider,
+  type finalizeRewindRpc,
   type forkAtTurnRpc,
   type listTurnsRpc,
   type rewindToMessageRpc,
@@ -12,10 +13,24 @@ import {
   forkAntigravitySession,
   forkClaudeSession,
   forkCodexSession,
+  forkOpenCodeSession,
   forkPiSession,
+  renameOpenCodeSessionBestEffort,
   type NativeForkResult,
 } from "./forkers";
 import { withLocalDaemon } from "./local-daemon";
+
+// Scopes agent deletion strictly to source chats that rewindToMessage just replaced.
+const REWIND_DELETE_TTL_MS = 60_000;
+const pendingRewindDeletions = new Map<string, number>();
+
+function registerRewindDeletion(sourceAgentId: string): void {
+  const now = Date.now();
+  for (const [id, expiresAt] of pendingRewindDeletions) {
+    if (expiresAt <= now) pendingRewindDeletions.delete(id);
+  }
+  pendingRewindDeletions.set(sourceAgentId, now + REWIND_DELETE_TTL_MS);
+}
 
 interface TimelineEntryLike {
   seqStart?: number;
@@ -223,6 +238,8 @@ async function runNativeForker(
       return forkCodexSession(rawSid, cutoffTurn);
     case "claude":
       return forkClaudeSession(rawSid, cwd, cutoffTurn);
+    case "opencode":
+      return forkOpenCodeSession(rawSid, cutoffTurn);
     default:
       throw new Error(`Unsupported provider: ${provider}`);
   }
@@ -295,7 +312,7 @@ export async function listTurns(
     return {
       supported: false,
       provider: agent.provider,
-      reason: `Forkly supports Antigravity, Pi, Codex, and Claude Code (this chat uses ${agent.provider}).`,
+      reason: `Forkly supports Antigravity, Pi, Codex, Claude Code, and OpenCode (this chat uses ${agent.provider}).`,
       turns: [],
     };
   }
@@ -335,7 +352,7 @@ export async function forkAtTurn(
   const parent = refreshed.agent;
   if (!isSupportedProvider(parent.provider)) {
     throw new Error(
-      `Forkly does not support provider "${parent.provider}". Supported: antigravity, pi, codex, claude.`,
+      `Forkly does not support provider "${parent.provider}". Supported: antigravity, pi, codex, claude, opencode.`,
     );
   }
   const rawSid = extractRawSessionId(parent.provider, parent.persistence);
@@ -363,6 +380,10 @@ export async function forkAtTurn(
     .replace(/\s*\(fork(?:\s+#\d+)?\)$/i, "")
     .replace(/\s+#\d+$/, "");
   const forkTitle = title?.trim() || `${baseName} #${forkResult.keptTurns}`;
+
+  if (parent.provider === "opencode") {
+    await renameOpenCodeSessionBestEffort(forkResult.importSessionId, forkTitle);
+  }
 
   const importedId = await importAndMirrorAgent({
     provider: parent.provider,
@@ -403,7 +424,7 @@ export async function rewindToMessage(
   const parent = refreshed.agent;
   if (!isSupportedProvider(parent.provider)) {
     throw new Error(
-      `Forkly rewind does not support provider "${parent.provider}". Supported: antigravity, pi, codex, claude.`,
+      `Forkly rewind does not support provider "${parent.provider}". Supported: antigravity, pi, codex, claude, opencode.`,
     );
   }
 
@@ -456,6 +477,9 @@ export async function rewindToMessage(
       parent.persistence?.nativeHandle,
       keepTurns,
     );
+    if (parent.provider === "opencode" && parent.title) {
+      await renameOpenCodeSessionBestEffort(forkResult.importSessionId, parent.title);
+    }
     newAgentId = await importAndMirrorAgent({
       provider: parent.provider,
       importSessionId: forkResult.importSessionId,
@@ -471,6 +495,8 @@ export async function rewindToMessage(
     });
   }
 
+  registerRewindDeletion(parent.id);
+
   return {
     agentId: newAgentId,
     workspaceId: parent.workspaceId ?? null,
@@ -479,4 +505,17 @@ export async function rewindToMessage(
     rewoundTurn,
     rewoundText,
   };
+}
+
+export async function finalizeRewind(
+  { sourceAgentId }: RpcInput<typeof finalizeRewindRpc>,
+) {
+  const expiresAt = pendingRewindDeletions.get(sourceAgentId);
+  if (!expiresAt || expiresAt <= Date.now()) {
+    pendingRewindDeletions.delete(sourceAgentId);
+    return { deleted: false };
+  }
+  pendingRewindDeletions.delete(sourceAgentId);
+  await withLocalDaemon((daemon) => daemon.deleteAgent(sourceAgentId));
+  return { deleted: true };
 }

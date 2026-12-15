@@ -10,6 +10,7 @@ const PROVIDER_BADGES = [
   { label: "Antigravity", detail: "Native Fork + Rewind" },
   { label: "Codex", detail: "Native Fork + Rewind" },
   { label: "Claude Code", detail: "Native Fork + Rewind" },
+  { label: "OpenCode", detail: "Native Fork + Built-in Rewind" },
   { label: "Pi", detail: "Native Fork + Built-in Rewind" },
 ] as const;
 

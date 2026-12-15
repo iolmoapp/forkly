@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -565,4 +565,498 @@ export async function forkClaudeSession(
   });
 
   return { importSessionId: newSessionId, keptTurns, totalTurns };
+}
+
+// ============================================================================
+// OpenCode (v2 local HTTP service API + SQLite fallback for v2/v1 opencode.db)
+// ============================================================================
+
+const OPENCODE_ID_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+let lastOpenCodeIdTs = 0;
+let openCodeIdCounter = 0;
+
+function createOpenCodeId(prefix: "ses" | "msg" | "prt", descending: boolean): string {
+  const now = Date.now();
+  if (now !== lastOpenCodeIdTs) {
+    lastOpenCodeIdTs = now;
+    openCodeIdCounter = 0;
+  }
+  openCodeIdCounter += 1;
+  const current = BigInt(now) * 0x1000n + BigInt(openCodeIdCounter);
+  const value = descending ? ~current : current;
+  let timeHex = "";
+  for (let i = 0; i < 6; i += 1) {
+    timeHex += Number((value >> BigInt(40 - 8 * i)) & 0xffn)
+      .toString(16)
+      .padStart(2, "0");
+  }
+  const rand = randomBytes(14);
+  let suffix = "";
+  for (const byte of rand) {
+    suffix += OPENCODE_ID_CHARS[byte % 62];
+  }
+  return `${prefix}_${timeHex}${suffix}`;
+}
+
+interface OpenCodeServerInfo {
+  url: string;
+  password?: string;
+}
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0";
+  } catch {
+    return false;
+  }
+}
+
+async function discoverOpenCodeServer(): Promise<OpenCodeServerInfo | null> {
+  // 1. Explicit environment override (matches Paseo's OpenCode v2 resolution order).
+  if (process.env.PASEO_OPENCODE_SERVER_URL) {
+    return {
+      url: process.env.PASEO_OPENCODE_SERVER_URL.replace(/\/+$/, ""),
+      ...(process.env.PASEO_OPENCODE_SERVER_PASSWORD
+        ? { password: process.env.PASEO_OPENCODE_SERVER_PASSWORD }
+        : {}),
+    };
+  }
+
+  // 2. Paseo provider config env overrides in $PASEO_HOME/config.json.
+  let configuredStateHome: string | undefined;
+  try {
+    const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
+    const cfg = JSON.parse(await readFile(path.join(paseoHome, "config.json"), "utf8")) as {
+      providers?: { opencode?: { env?: Record<string, string> } };
+    };
+    const env = cfg.providers?.opencode?.env;
+    if (env?.PASEO_OPENCODE_SERVER_URL) {
+      return {
+        url: env.PASEO_OPENCODE_SERVER_URL.replace(/\/+$/, ""),
+        ...(env.PASEO_OPENCODE_SERVER_PASSWORD
+          ? { password: env.PASEO_OPENCODE_SERVER_PASSWORD }
+          : {}),
+      };
+    }
+    if (env?.XDG_STATE_HOME) configuredStateHome = env.XDG_STATE_HOME;
+  } catch {
+    // Ignore unreadable Paseo config.
+  }
+
+  // 3. Discovered local OpenCode background service ($XDG_STATE_HOME/opencode/service.json).
+  const stateHome =
+    configuredStateHome ?? process.env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state");
+  const serviceFile = path.join(stateHome, "opencode", "service.json");
+  if (!existsSync(serviceFile)) return null;
+  try {
+    const info = JSON.parse(await readFile(serviceFile, "utf8")) as {
+      url?: unknown;
+      password?: unknown;
+      auth?: { password?: unknown };
+    };
+    if (typeof info.url !== "string" || !isLoopbackUrl(info.url)) return null;
+    const password =
+      typeof info.password === "string"
+        ? info.password
+        : typeof info.auth?.password === "string"
+          ? info.auth.password
+          : undefined;
+    return {
+      url: info.url.replace(/\/+$/, ""),
+      ...(password ? { password } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function openCodeAuthHeaders(server: OpenCodeServerInfo, jsonBody = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (server.password) {
+    headers.Authorization = `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}`;
+  }
+  if (jsonBody) {
+    headers["Content-Type"] = "application/json";
+  }
+  return headers;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function forkOpenCodeViaHttp(
+  server: OpenCodeServerInfo,
+  sourceSessionId: string,
+  cutoffTurn?: number,
+): Promise<NativeForkResult | null> {
+  const headers = openCodeAuthHeaders(server);
+  const encSid = encodeURIComponent(sourceSessionId);
+
+  // Confirm session exists on this OpenCode v2 server; fall back to SQLite if unreachable.
+  let probe: Response;
+  try {
+    probe = await fetchWithTimeout(`${server.url}/api/session/${encSid}`, { headers }, 4000);
+  } catch {
+    return null;
+  }
+  if (!probe.ok) return null;
+
+  // Paginate ascending messages (OpenCode rejects combining cursor with order).
+  const allMessages: Array<{ id: string; type: string }> = [];
+  let cursor: string | undefined;
+  for (let pageIdx = 0; pageIdx < 100; pageIdx += 1) {
+    const qs = cursor
+      ? `cursor=${encodeURIComponent(cursor)}&limit=100`
+      : "order=asc&limit=100";
+    const resp = await fetchWithTimeout(
+      `${server.url}/api/session/${encSid}/message?${qs}`,
+      { headers },
+      8000,
+    );
+    if (!resp.ok) {
+      throw new Error(`OpenCode message list failed (${resp.status}).`);
+    }
+    const payload = (await resp.json()) as {
+      data?: Array<{ id?: unknown; type?: unknown }>;
+      cursor?: { next?: string | null };
+    };
+    for (const item of payload.data ?? []) {
+      if (typeof item.id === "string" && typeof item.type === "string") {
+        allMessages.push({ id: item.id, type: item.type });
+      }
+    }
+    cursor = payload.cursor?.next ?? undefined;
+    if (!cursor) break;
+  }
+
+  const userMessages = allMessages.filter((m) => m.type === "user");
+  const totalTurns = userMessages.length;
+  const keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+  const before = keptTurns < totalTurns ? userMessages[keptTurns]!.id : undefined;
+
+  const forkResp = await fetchWithTimeout(
+    `${server.url}/api/session/${encSid}/fork`,
+    {
+      method: "POST",
+      headers: openCodeAuthHeaders(server, true),
+      body: JSON.stringify(before ? { before } : {}),
+    },
+    15_000,
+  );
+  if (!forkResp.ok) {
+    const detail = await forkResp.text().catch(() => "");
+    throw new Error(`OpenCode session fork failed (${forkResp.status})${detail ? `: ${detail}` : ""}`);
+  }
+  const forked = (await forkResp.json()) as { data?: { id?: unknown }; id?: unknown };
+  const newSessionId =
+    typeof forked.data?.id === "string"
+      ? forked.data.id
+      : typeof forked.id === "string"
+        ? forked.id
+        : null;
+  if (!newSessionId) {
+    throw new Error("OpenCode session fork response did not include a session ID.");
+  }
+  return { importSessionId: newSessionId, keptTurns, totalTurns };
+}
+
+export async function renameOpenCodeSessionBestEffort(
+  sessionId: string,
+  title: string,
+): Promise<void> {
+  const server = await discoverOpenCodeServer();
+  if (!server) return;
+  try {
+    await fetchWithTimeout(
+      `${server.url}/api/session/${encodeURIComponent(sessionId)}`,
+      {
+        method: "PATCH",
+        headers: openCodeAuthHeaders(server, true),
+        body: JSON.stringify({ title }),
+      },
+      4000,
+    );
+  } catch {
+    // Best-effort title sync for OpenCode's own session list.
+  }
+}
+
+function sqliteTableExists(db: DatabaseSync, tableName: string): boolean {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(tableName) as { name?: string } | undefined;
+  return Boolean(row?.name);
+}
+
+function insertRowFromObject(
+  db: DatabaseSync,
+  table: string,
+  row: Record<string, unknown>,
+): void {
+  const cols = Object.keys(row);
+  const colList = cols.map((c) => `"${c}"`).join(", ");
+  const placeholders = cols.map(() => "?").join(", ");
+  const values = cols.map((c) => row[c] as string | number | Uint8Array | null);
+  db.prepare(`INSERT INTO "${table}" (${colList}) VALUES (${placeholders})`).run(...values);
+}
+
+function forkOpenCodeViaSqlite(
+  sourceSessionId: string,
+  cutoffTurn?: number,
+): NativeForkResult {
+  const dataHome = process.env.XDG_DATA_HOME ?? path.join(homedir(), ".local", "share");
+  const dbPath = path.join(dataHome, "opencode", "opencode.db");
+  if (!existsSync(dbPath)) {
+    throw new Error(`OpenCode database not found: ${dbPath}`);
+  }
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const now = Date.now();
+
+      // OpenCode v2 schema (`session_v2`, `session_message`, `session_part`).
+      if (sqliteTableExists(db, "session_v2")) {
+        const srcSession = db
+          .prepare("SELECT * FROM session_v2 WHERE id = ?")
+          .get(sourceSessionId) as Record<string, unknown> | undefined;
+        if (srcSession) {
+          const allMsgs = db
+            .prepare("SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC")
+            .all(sourceSessionId) as Array<Record<string, unknown>>;
+          const userMsgs = allMsgs.filter((m) => m.type === "user");
+          const totalTurns = userMsgs.length;
+          const keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+          const cutSeq =
+            keptTurns < totalTurns ? Number(userMsgs[keptTurns]!.seq) : Number.POSITIVE_INFINITY;
+          const keptMsgs = allMsgs.filter((m) => Number(m.seq) < cutSeq);
+
+          const newSessionId = createOpenCodeId("ses", true);
+          const forkBoundary =
+            keptTurns < totalTurns
+              ? JSON.stringify({ type: "before", messageID: String(userMsgs[keptTurns]!.id) })
+              : keptMsgs.length > 0
+                ? JSON.stringify({ type: "through", messageID: String(keptMsgs.at(-1)!.id) })
+                : null;
+
+          const nextSession: Record<string, unknown> = { ...srcSession };
+          nextSession.id = newSessionId;
+          nextSession.parent_id = null;
+          if ("fork_session_id" in nextSession) nextSession.fork_session_id = sourceSessionId;
+          if ("fork_boundary" in nextSession) nextSession.fork_boundary = forkBoundary;
+          if ("share_url" in nextSession) nextSession.share_url = null;
+          if ("revert" in nextSession) nextSession.revert = null;
+          if ("time_created" in nextSession) nextSession.time_created = now;
+          if ("time_updated" in nextSession) nextSession.time_updated = now;
+          if ("time_compacting" in nextSession) nextSession.time_compacting = null;
+          if ("time_archived" in nextSession) nextSession.time_archived = null;
+          if ("time_suspended" in nextSession) nextSession.time_suspended = null;
+          if ("time_busy" in nextSession) nextSession.time_busy = null;
+          if ("time_idle" in nextSession) nextSession.time_idle = now;
+          insertRowFromObject(db, "session_v2", nextSession);
+
+          const msgIdMap = new Map<string, string>();
+          let maxSeq = 0;
+          for (const msg of keptMsgs) {
+            const oldId = String(msg.id);
+            const seq = Number(msg.seq);
+            if (seq > maxSeq) maxSeq = seq;
+            const newMsgId = `${createOpenCodeId("msg", false)}_${seq}`;
+            msgIdMap.set(oldId, newMsgId);
+            insertRowFromObject(db, "session_message", {
+              ...msg,
+              id: newMsgId,
+              session_id: newSessionId,
+            });
+          }
+
+          if (sqliteTableExists(db, "session_part")) {
+            const parts = db
+              .prepare("SELECT * FROM session_part WHERE session_id = ? ORDER BY ordinal ASC")
+              .all(sourceSessionId) as Array<Record<string, unknown>>;
+            for (const part of parts) {
+              const mappedMsgId = msgIdMap.get(String(part.message_id));
+              if (!mappedMsgId) continue;
+              insertRowFromObject(db, "session_part", {
+                ...part,
+                message_id: mappedMsgId,
+                session_id: newSessionId,
+              });
+            }
+          }
+
+          if (sqliteTableExists(db, "blob_ref")) {
+            const refs = db
+              .prepare("SELECT * FROM blob_ref WHERE session_id = ?")
+              .all(sourceSessionId) as Array<Record<string, unknown>>;
+            for (const ref of refs) {
+              const mappedMsgId = msgIdMap.get(String(ref.message_id));
+              if (!mappedMsgId) continue;
+              insertRowFromObject(db, "blob_ref", {
+                ...ref,
+                session_id: newSessionId,
+                message_id: mappedMsgId,
+              });
+            }
+          }
+
+          if (sqliteTableExists(db, "instruction_entry")) {
+            const entries = db
+              .prepare("SELECT * FROM instruction_entry WHERE session_id = ?")
+              .all(sourceSessionId) as Array<Record<string, unknown>>;
+            for (const entry of entries) {
+              insertRowFromObject(db, "instruction_entry", {
+                ...entry,
+                session_id: newSessionId,
+              });
+            }
+          }
+
+          const nextSeq = maxSeq + 1;
+          if (sqliteTableExists(db, "instruction_state")) {
+            const st = db
+              .prepare("SELECT * FROM instruction_state WHERE session_id = ?")
+              .get(sourceSessionId) as Record<string, unknown> | undefined;
+            if (st) {
+              insertRowFromObject(db, "instruction_state", {
+                ...st,
+                session_id: newSessionId,
+                epoch_start: nextSeq,
+                through_seq: nextSeq,
+              });
+            }
+          }
+
+          if (sqliteTableExists(db, "event_sequence")) {
+            insertRowFromObject(db, "event_sequence", {
+              aggregate_id: newSessionId,
+              seq: nextSeq,
+              owner_id: null,
+            });
+          }
+
+          db.exec("COMMIT");
+          return { importSessionId: newSessionId, keptTurns, totalTurns };
+        }
+      }
+
+      // Legacy OpenCode v1 schema (`session`, `message`, `part`).
+      if (sqliteTableExists(db, "session")) {
+        const srcSession = db
+          .prepare("SELECT * FROM session WHERE id = ?")
+          .get(sourceSessionId) as Record<string, unknown> | undefined;
+        if (srcSession) {
+          const allMsgs = db
+            .prepare("SELECT * FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC")
+            .all(sourceSessionId) as Array<Record<string, unknown>>;
+
+          const userIndices: number[] = [];
+          for (let i = 0; i < allMsgs.length; i += 1) {
+            try {
+              const parsed = JSON.parse(String(allMsgs[i]!.data)) as { role?: unknown };
+              if (parsed.role === "user") userIndices.push(i);
+            } catch {
+              // Ignore malformed data rows.
+            }
+          }
+
+          const totalTurns = userIndices.length;
+          const keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+          const endIdx = keptTurns < totalTurns ? userIndices[keptTurns]! : allMsgs.length;
+          const keptMsgs = allMsgs.slice(0, endIdx);
+
+          const newSessionId = createOpenCodeId("ses", true);
+          const nextSession: Record<string, unknown> = { ...srcSession };
+          nextSession.id = newSessionId;
+          nextSession.parent_id = null;
+          if ("share_url" in nextSession) nextSession.share_url = null;
+          if ("revert" in nextSession) nextSession.revert = null;
+          if ("time_created" in nextSession) nextSession.time_created = now;
+          if ("time_updated" in nextSession) nextSession.time_updated = now;
+          if ("time_compacting" in nextSession) nextSession.time_compacting = null;
+          if ("time_archived" in nextSession) nextSession.time_archived = null;
+          insertRowFromObject(db, "session", nextSession);
+
+          const msgIdMap = new Map<string, string>();
+          for (const msg of keptMsgs) {
+            msgIdMap.set(String(msg.id), createOpenCodeId("msg", false));
+          }
+
+          for (const msg of keptMsgs) {
+            const oldId = String(msg.id);
+            const newId = msgIdMap.get(oldId)!;
+            let dataStr = String(msg.data);
+            try {
+              const parsed = JSON.parse(dataStr) as Record<string, unknown>;
+              if (typeof parsed.parentID === "string" && msgIdMap.has(parsed.parentID)) {
+                parsed.parentID = msgIdMap.get(parsed.parentID);
+                dataStr = JSON.stringify(parsed);
+              }
+            } catch {
+              // Keep raw data if non-JSON.
+            }
+            insertRowFromObject(db, "message", {
+              ...msg,
+              id: newId,
+              session_id: newSessionId,
+              data: dataStr,
+            });
+          }
+
+          if (sqliteTableExists(db, "part")) {
+            const parts = db
+              .prepare("SELECT * FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC")
+              .all(sourceSessionId) as Array<Record<string, unknown>>;
+            for (const part of parts) {
+              const mappedMsgId = msgIdMap.get(String(part.message_id));
+              if (!mappedMsgId) continue;
+              insertRowFromObject(db, "part", {
+                ...part,
+                id: createOpenCodeId("prt", false),
+                message_id: mappedMsgId,
+                session_id: newSessionId,
+              });
+            }
+          }
+
+          db.exec("COMMIT");
+          return { importSessionId: newSessionId, keptTurns, totalTurns };
+        }
+      }
+
+      throw new Error(`OpenCode session not found in ${dbPath}: ${sourceSessionId}`);
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export async function forkOpenCodeSession(
+  sourceSessionId: string,
+  cutoffTurn?: number,
+): Promise<NativeForkResult> {
+  const server = await discoverOpenCodeServer();
+  if (server) {
+    const viaHttp = await forkOpenCodeViaHttp(server, sourceSessionId, cutoffTurn);
+    if (viaHttp) return viaHttp;
+  }
+  return forkOpenCodeViaSqlite(sourceSessionId, cutoffTurn);
 }

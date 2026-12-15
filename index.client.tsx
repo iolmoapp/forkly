@@ -9,6 +9,7 @@ import {
 import { ForklyShowcaseScreen } from "./client/settings-showcase";
 import { installNativeForkOverride, type NativeForkClickTarget } from "./client/web";
 import {
+  finalizeRewindRpc,
   forkAtTurnRpc,
   getListingAssetsRpc,
   isSupportedProvider,
@@ -154,13 +155,12 @@ export default function contribute(client: PluginClientContext) {
         }
       }
 
-      // Soft-archive the pre-rewind agent so the sidebar and tabs show only the rewound chat.
-      void client.paseo.agents
-        .ref(req.agentId)
-        .archive()
-        .catch(() => undefined);
-
       restoreComposerPrompt(client, res.agentId, res.rewoundText, pendingTimers);
+
+      // Delete the replaced pre-rewind chat cleanly instead of leaving an archived duplicate behind.
+      await client
+        .rpc(finalizeRewindRpc, { sourceAgentId: req.agentId })
+        .catch(() => undefined);
 
       req.toast?.show?.(
         res.keptTurns === 0

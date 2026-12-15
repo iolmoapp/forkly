@@ -397,7 +397,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
 /**
  * Wraps the shared react/jsx-runtime exports to:
- * - Enable Paseo's native RewindMenu on Antigravity, Codex, and Claude Code across Desktop, Web, iOS, and Android.
+ * - Enable Paseo's native RewindMenu on Antigravity, Codex, Claude Code, and hibernated/v1 OpenCode across Desktop, Web, iOS, and Android.
  * - Override Paseo's built-in fork icon natively on iOS and Android (Desktop/Web uses client/web.ts DOM capture).
  * - Display Forkly's icon on local PluginTile instances in Settings -> Plugins.
  *

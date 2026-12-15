@@ -1,8 +1,8 @@
 {
   "name": "forkly",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
-  "description": "Fork chats natively up to any message and rewind & edit messages across Antigravity, Pi, Codex, and Claude Code.",
+  "description": "Fork chats natively up to any message and rewind & edit messages across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
   "license": "MIT",
   "repository": {
     "type": "git",
