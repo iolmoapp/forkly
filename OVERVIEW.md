@@ -13,7 +13,7 @@ Click or tap Paseo's built-in "Fork chat from here" icon beneath any reply on De
 
 ## Universal rewind and edit
 
-Forkly enables Paseo's native Rewind menu beneath every user message on Antigravity, Codex, and Claude Code across Desktop, Web, iOS, and Android (Pi and OpenCode v2 continue using their built-in in-place rewind).
+Forkly enables Paseo's native Rewind menu beneath every user message on Antigravity, Codex, and Claude Code across Desktop, Web, iOS, and Android. On Pi and OpenCode v2, active chats continue using Paseo's built-in in-place rewind first and automatically fall back to Forkly if the chat is hibernated, a message lacks a native ID, or native rewind fails.
 
 Click or tap the rewind icon under any user message and choose "Rewind conversation". Forkly truncates the native provider session before that message (or starts a clean matching session when rewinding message 1), swaps the chat in place, deletes the pre-rewind Paseo agent so no archived copy is left behind, and restores the rewound message text into the composer so you can edit and resend it.
 
@@ -24,8 +24,8 @@ No accounts, tokens, or external tools are required. Requires Paseo 0.20.3 or la
 Supported providers:
 
 - Antigravity (clones and truncates `~/.gemini/antigravity-cli/conversations/<sessionId>.db` and copies `.user_uploaded` attachments if present)
-- OpenCode (forks via the local OpenCode v2 HTTP service discovered from `service.json` or `PASEO_OPENCODE_SERVER_URL`, with direct SQLite fallback for `~/.local/share/opencode/opencode.db` v2 and v1 schemas; keeps native Paseo rewind on active OpenCode v2 chats)
-- Pi (walks the active `parentId` branch of `~/.pi/agent/sessions/*/*.jsonl` and drops unfinished trailing tool calls; keeps native Paseo rewind)
+- OpenCode (forks via the local OpenCode v2 HTTP service discovered from `service.json` or `PASEO_OPENCODE_SERVER_URL`, with direct SQLite fallback for `~/.local/share/opencode/opencode.db` v2 and v1 schemas; uses native Paseo rewind on active v2 chats with automatic Forkly fallback)
+- Pi (walks the active `parentId` branch of `~/.pi/agent/sessions/*/*.jsonl` and drops unfinished trailing tool calls; uses native Paseo rewind on active chats with automatic Forkly fallback)
 - Codex (clones and truncates rollout JSONL files from `~/.codex/sessions`, `archived_sessions`, and Paseo account-switcher Codex homes)
 - Claude Code (clones and truncates `~/.claude/projects/*/*.jsonl` and closes any unfinished tool calls)
 

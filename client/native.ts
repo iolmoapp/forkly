@@ -294,9 +294,9 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       props.capabilities && typeof props.capabilities === "object"
         ? (props.capabilities as Record<string, unknown>)
         : undefined;
-    const hasNativeRewind = Boolean(origCaps?.supportsRewindConversation);
+    const rawMessageId = typeof props.messageId === "string" && props.messageId ? props.messageId : undefined;
+    const hasNativeRewind = Boolean(origCaps?.supportsRewindConversation) && Boolean(rawMessageId);
     const handler =
-      !hasNativeRewind &&
       agent &&
       isSupportedProvider(agent.provider) &&
       props.isPending !== true &&
@@ -305,12 +305,12 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         ? pickHandler(state.handlers, agent.serverId)
         : null;
 
+    const shouldInject = Boolean(handler && !hasNativeRewind);
     const injectedCapabilities = useMemo(
-      () => (handler ? { ...(origCaps ?? {}), supportsRewindConversation: true } : origCaps),
-      [handler, origCaps],
+      () => (shouldInject ? { ...(origCaps ?? {}), supportsRewindConversation: true } : origCaps),
+      [shouldInject, origCaps],
     );
 
-    const rawMessageId = typeof props.messageId === "string" && props.messageId ? props.messageId : undefined;
     const itemId = String(props.itemId ?? "");
     const timestamp = typeof props.timestamp === "number" ? props.timestamp : Date.now();
     const message = typeof props.message === "string" ? props.message : "";
@@ -319,25 +319,30 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () =>
         handler
           ? {
-              injected: true,
+              injected: shouldInject,
               messageId: rawMessageId,
               itemId,
               timestamp,
               message,
             }
           : null,
-      [handler, rawMessageId, itemId, timestamp, message],
+      [handler, shouldInject, rawMessageId, itemId, timestamp, message],
     );
 
     if (!handler || !userMsgValue) {
       return origJsx(OrigType, props);
     }
 
-    const child = origJsx(OrigType, {
-      ...props,
-      messageId: rawMessageId ?? itemId,
-      capabilities: injectedCapabilities,
-    });
+    const child = origJsx(
+      OrigType,
+      shouldInject
+        ? {
+            ...props,
+            messageId: rawMessageId ?? itemId,
+            capabilities: injectedCapabilities,
+          }
+        : props,
+    );
     return origJsx(UserMsgCtx.Provider, { value: userMsgValue, children: child });
   }
 
@@ -346,7 +351,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const agent = useContext(AgentCtx);
     const userMsg = useContext(UserMsgCtx);
     const handler =
-      userMsg?.injected && agent && isSupportedProvider(agent.provider)
+      userMsg && agent && isSupportedProvider(agent.provider)
         ? pickHandler(state.handlers, agent.serverId)
         : null;
 
@@ -358,17 +363,30 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
           }
           return;
         }
-        await handler.onRewind({
-          agentId: agent.agentId,
-          serverId: agent.serverId,
-          workspaceId: agent.workspaceId,
-          provider: agent.provider,
-          messageId: userMsg.messageId,
-          timestamp: userMsg.timestamp,
-          rewoundText:
-            typeof input.rewoundText === "string" ? input.rewoundText : userMsg.message,
-          toast: agent.toast,
-        });
+        const runForklyRewind = () =>
+          handler.onRewind({
+            agentId: agent.agentId,
+            serverId: agent.serverId,
+            workspaceId: agent.workspaceId,
+            provider: agent.provider,
+            messageId: userMsg.messageId,
+            timestamp: userMsg.timestamp,
+            rewoundText:
+              typeof input.rewoundText === "string" ? input.rewoundText : userMsg.message,
+            toast: agent.toast,
+          });
+
+        if (userMsg.injected || typeof origOnRewind !== "function") {
+          await runForklyRewind();
+          return;
+        }
+
+        // Active Pi / OpenCode v2 chats use native in-place rewind first and fall back to Forkly on failure.
+        try {
+          await (origOnRewind as (arg: unknown) => Promise<unknown>)(input);
+        } catch {
+          await runForklyRewind();
+        }
       },
       [handler, agent, userMsg, origOnRewind],
     );
@@ -397,7 +415,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
 /**
  * Wraps the shared react/jsx-runtime exports to:
- * - Enable Paseo's native RewindMenu on Antigravity, Codex, Claude Code, and hibernated/v1 OpenCode across Desktop, Web, iOS, and Android.
+ * - Enable Paseo's native RewindMenu on Antigravity, Codex, and Claude Code, plus automatic Forkly fallback for Pi and OpenCode (hibernated/v1 chats, messages without IDs, or native rewind failures) across Desktop, Web, iOS, and Android.
  * - Override Paseo's built-in fork icon natively on iOS and Android (Desktop/Web uses client/web.ts DOM capture).
  * - Display Forkly's icon on local PluginTile instances in Settings -> Plugins.
  *

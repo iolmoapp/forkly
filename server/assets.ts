@@ -113,7 +113,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       id: "rewind",
       title: "Rewind & Edit",
       caption:
-        "Brings Pi-style Rewind conversation to Antigravity, Codex, and Claude Code (plus built-in rewind on OpenCode and Pi) with zero archived duplicates.",
+        "Brings Pi-style Rewind conversation to Antigravity, Codex, and Claude Code, plus automatic Forkly fallback for OpenCode and Pi, with zero archived duplicates.",
       uri: rewindUri,
     });
   }
