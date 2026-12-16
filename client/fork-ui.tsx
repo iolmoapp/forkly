@@ -14,6 +14,7 @@ import {
   isSupportedProvider,
   listTurnsRpc,
 } from "../shared/contracts";
+import { getLiveSelectedConfig, restoreAgentComposerState } from "./native";
 
 export function openForkedAgent(
   client: PluginClientContext,
@@ -60,12 +61,25 @@ function createTurnPickerPopover(client: PluginClientContext) {
     const forkMutation = useMutation({
       mutationFn: async (cutoffTurn?: number) => {
         setPendingTurn(cutoffTurn ?? "latest");
-        return runFork({ agentId, ...(cutoffTurn !== undefined ? { cutoffTurn } : {}) });
+        const selectedConfig = getLiveSelectedConfig(agentId);
+        return runFork({
+          agentId,
+          ...(cutoffTurn !== undefined ? { cutoffTurn } : {}),
+          ...(selectedConfig ? { selectedConfig } : {}),
+        });
       },
       onSuccess: (res) => {
         setPendingTurn(null);
         close();
         openForkedAgent(client, res.workspaceId ?? workspaceId, res.agentId);
+        if (res.stagedProviderSwitch) {
+          restoreAgentComposerState(
+            client,
+            res.agentId,
+            { providerSwitch: res.stagedProviderSwitch },
+            new Set(),
+          );
+        }
         toast.show(
           res.keptTurns < res.totalTurns
             ? `Forked chat up to message #${res.keptTurns} of ${res.totalTurns}`

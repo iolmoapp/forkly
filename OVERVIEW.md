@@ -1,6 +1,6 @@
 Forkly brings true native chat forking and Pi-style message rewind and editing to Antigravity, Codex, Claude Code, OpenCode, and Pi in Paseo.
 
-Instead of creating an empty draft chat with a Chat history attachment card, Forkly clones and truncates the underlying provider session up to any message, imports it into the same workspace, and mirrors the source agent's model, mode, thinking level, and provider options.
+Instead of creating an empty draft chat with a Chat history attachment card, Forkly clones and truncates the underlying provider session up to any message, imports it into the same workspace, and preserves your currently selected harness, model, permissions mode, thinking level, and provider options.
 
 ## Native chat forking
 
@@ -8,14 +8,15 @@ Click or tap Paseo's built-in "Fork chat from here" icon beneath any reply on De
 
 - Desktop and Web: click the fork icon to fork natively, or hold Option or Alt while clicking to open Paseo's original fork menu.
 - iOS and Android: tap the fork icon to fork natively, or long-press it to open Paseo's original fork sheet.
+- Multi-harness sessions: chats that switched harnesses mid-conversation resolve each turn against its exact provider segment and preserve your currently selected harness, model, permissions, and thinking level (staging a provider switch in the composer when the target turn belongs to an earlier harness).
 - Unsupported providers fall through to Paseo's original fork menu unchanged.
 - The `/forkly [message-number] [optional prompt]` slash command and Command Center action work on all platforms.
 
 ## Universal rewind and edit
 
-Forkly enables Paseo's native Rewind menu beneath every user message on Antigravity, Codex, and Claude Code across Desktop, Web, iOS, and Android. On Pi and OpenCode v2, active chats continue using Paseo's built-in in-place rewind first and automatically fall back to Forkly if the chat is hibernated, a message lacks a native ID, or native rewind fails.
+Forkly enables Paseo's native Rewind menu beneath every user message on Antigravity, Codex, and Claude Code across Desktop, Web, iOS, and Android. On Pi and OpenCode v2, active chats continue using Paseo's built-in in-place rewind first and automatically fall back to Forkly if the chat is hibernated, a message lacks a native ID, the target turn precedes a harness switch, or native rewind fails.
 
-Click or tap the rewind icon under any user message and choose "Rewind conversation". Forkly truncates the native provider session before that message (or starts a clean matching session when rewinding message 1), swaps the chat in place, deletes the pre-rewind Paseo agent so no archived copy is left behind, and restores the rewound message text into the composer so you can edit and resend it.
+Click or tap the rewind icon under any user message and choose "Rewind conversation". Forkly truncates the matching provider session segment before that message (or starts a clean matching session on your currently selected harness when rewinding message 1), swaps the chat in place, deletes the pre-rewind Paseo agent so no archived copy is left behind, restores both the rewound message text and its attachments (uploaded images, files, issues, pull requests, reviews, and text attachments) into the composer, and preserves your currently selected harness, model, thinking level, and permissions instead of reverting to earlier turn settings.
 
 ## Setup
 
@@ -33,6 +34,6 @@ Supported providers:
 
 Forkly runs locally on the daemon host and makes no external network requests. Its build step runs `npm ci --omit=dev --ignore-scripts` to install `@getpaseo/client`.
 
-To import cloned sessions, mirror model, mode, thinking option, and provider options, and delete the replaced pre-rewind Paseo agent without leaving an archived copy (operations the plugin SDK does not expose directly), the server handler reads `config.json` and `local-credential` from `$PASEO_HOME` and connects to the local daemon endpoint. Agent deletion is strictly scoped to the specific source agent ID that `fork.rewind` just replaced. For OpenCode, the server reads the loopback URL and local password from `$XDG_STATE_HOME/opencode/service.json` (or `PASEO_OPENCODE_SERVER_URL`) to call the local OpenCode session fork API, falling back to local SQLite if no service is reachable. Forked and rewound sessions continue talking to the same model provider as the source chat.
+To inspect full live agent settings, import cloned sessions, create clean rewound sessions on message 1, mirror model, mode, thinking option, and provider options (including syncing live settings after a native rewind via `fork.sync_settings`), and delete the replaced pre-rewind Paseo agent without leaving an archived copy (operations the plugin SDK does not expose directly), the server handler reads `config.json` and `local-credential` from `$PASEO_HOME` and connects to the local daemon endpoint. Agent deletion is strictly scoped to the specific source agent ID that `fork.rewind` just replaced. For OpenCode, the server reads the loopback URL and local password from `$XDG_STATE_HOME/opencode/service.json` (or `PASEO_OPENCODE_SERVER_URL`) to call the local OpenCode session fork API, falling back to local SQLite if no service is reachable. Forked and rewound sessions continue talking to the same model provider as the source chat.
 
-The built-in fork icon and rewind menu integrations rely on Paseo's internal component props and shared `react/jsx-runtime` (plus DOM capture on desktop and web). If a future Paseo release changes those internals, Paseo falls back cleanly to its default behavior and `/forkly` continues to work.
+The built-in fork icon, rewind menu, attachment restoration, and live control capture integrations rely on Paseo's internal component props and shared `react/jsx-runtime` (plus DOM capture on desktop and web). If a future Paseo release changes those internals, Paseo falls back cleanly to its default behavior and `/forkly` continues to work.

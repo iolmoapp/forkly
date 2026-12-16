@@ -79,7 +79,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.2.0",
+      version: "1.3.0",
       description:
         "Fork chats natively up to any message and rewind & edit messages across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
     };

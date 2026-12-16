@@ -1,3 +1,4 @@
+import type { PluginClientContext } from "@getpaseo/plugin/client";
 import {
   createContext,
   useCallback,
@@ -8,7 +9,11 @@ import {
 } from "react";
 import { Platform } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
-import { isSupportedProvider } from "../shared/contracts";
+import {
+  isSupportedProvider,
+  type SelectedAgentConfig,
+  type StagedProviderSwitch,
+} from "../shared/contracts";
 import type { HostToastLike, NativeForkClickTarget } from "./web";
 
 type JsxFn = (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
@@ -24,6 +29,8 @@ interface AgentContextValue {
   serverId?: string;
   workspaceId?: string;
   provider: string;
+  hasSupportedSegment: boolean;
+  preSwitchItemIds: ReadonlySet<string>;
   toast?: HostToastLike;
 }
 
@@ -40,6 +47,8 @@ interface UserMessageContextValue {
   itemId: string;
   timestamp: number;
   message: string;
+  images: readonly unknown[];
+  attachments: readonly unknown[];
 }
 
 export interface NativeRewindRequest {
@@ -50,13 +59,25 @@ export interface NativeRewindRequest {
   messageId?: string;
   timestamp: number;
   rewoundText: string;
+  composerAttachments: unknown[];
+  selectedConfig?: SelectedAgentConfig;
   toast?: HostToastLike;
+}
+
+export interface AfterNativeRewindInfo {
+  agentId: string;
+  serverId?: string;
+  provider: string;
+  rewoundText: string;
+  composerAttachments: unknown[];
+  selectedConfig?: SelectedAgentConfig;
 }
 
 interface RegisteredForkHandler {
   getOwnServerId: () => string | null;
   onFork: (target: NativeForkClickTarget) => Promise<void>;
   onRewind: (request: NativeRewindRequest) => Promise<void>;
+  onAfterNativeRewind?: (info: AfterNativeRewindInfo) => Promise<void>;
 }
 
 interface PatchedRuntimeState {
@@ -65,11 +86,206 @@ interface PatchedRuntimeState {
   handlers: Set<RegisteredForkHandler>;
 }
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v2");
+interface ComposerRestorePayload {
+  text: string;
+  attachments: unknown[];
+  providerSwitch?: StagedProviderSwitch | null;
+}
+
+type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
+type AttachmentsSetterFn = (attachments: unknown[]) => void;
+
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v3");
+const MAX_CACHED_AGENTS = 100;
 
 const AgentCtx = createContext<AgentContextValue | null>(null);
 const BoundaryCtx = createContext<BoundaryContextValue | null>(null);
 const UserMsgCtx = createContext<UserMessageContextValue | null>(null);
+
+// Live per-agent registries populated from Paseo's AgentControls and Composer props.
+const liveControlsByAgent = new Map<string, SelectedAgentConfig>();
+const composerRestoreByAgent = new Map<string, ComposerRestoreFn>();
+const composerAttachmentsSetterByAgent = new Map<string, AttachmentsSetterFn>();
+
+function setBoundedMap<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_CACHED_AGENTS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+export function getLiveSelectedConfig(agentId: string): SelectedAgentConfig | undefined {
+  const entry = liveControlsByAgent.get(agentId);
+  if (!entry) return undefined;
+  return {
+    ...entry,
+    ...(entry.options ? { options: { ...entry.options } } : {}),
+  };
+}
+
+/** Converts UserMessage or canonical timeline images & attachments into Paseo ComposerAttachment items. */
+export function buildComposerAttachments(
+  images?: readonly unknown[],
+  attachments?: readonly unknown[],
+): unknown[] {
+  const result: unknown[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushUnique = (key: string, item: unknown) => {
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    result.push(item);
+  };
+
+  if (Array.isArray(images)) {
+    for (const raw of images) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const img = raw as Record<string, unknown>;
+      if (
+        typeof img.id === "string" &&
+        typeof img.path === "string" &&
+        typeof img.fileName === "string"
+      ) {
+        // Daemon-uploaded image -> RestoredAttachmentPill renders thumbnail + lightbox and resends cleanly.
+        pushUnique(`uploaded_file:${img.id}`, {
+          kind: "agent_attachment",
+          attachment: {
+            type: "uploaded_file",
+            id: img.id,
+            fileName: img.fileName,
+            mimeType: typeof img.mimeType === "string" && img.mimeType ? img.mimeType : "image/png",
+            size: typeof img.size === "number" && Number.isFinite(img.size) ? img.size : 0,
+            path: img.path,
+            role: "image",
+          },
+        });
+      } else if (
+        typeof img.id === "string" &&
+        typeof img.storageType === "string" &&
+        typeof img.storageKey === "string"
+      ) {
+        pushUnique(`image:${img.id}`, {
+          kind: "image",
+          metadata: {
+            id: img.id,
+            mimeType: typeof img.mimeType === "string" ? img.mimeType : "image/png",
+            storageType: img.storageType,
+            storageKey: img.storageKey,
+            createdAt: typeof img.createdAt === "number" ? img.createdAt : Date.now(),
+            ...(typeof img.fileName === "string" || img.fileName === null
+              ? { fileName: img.fileName }
+              : {}),
+            ...(typeof img.byteSize === "number" || img.byteSize === null
+              ? { byteSize: img.byteSize }
+              : {}),
+          },
+        });
+      }
+    }
+  }
+
+  if (Array.isArray(attachments)) {
+    for (let i = 0; i < attachments.length; i += 1) {
+      const raw = attachments[i];
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const att = raw as Record<string, unknown>;
+      if (typeof att.type !== "string" || !att.type) continue;
+      const key =
+        att.type === "uploaded_file" && typeof att.id === "string"
+          ? `uploaded_file:${att.id}`
+          : `${att.type}:${typeof att.number === "number" ? att.number : typeof att.url === "string" ? att.url : i}`;
+      pushUnique(key, {
+        kind: "agent_attachment",
+        attachment: att,
+      });
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Restores prompt text, attachments, and/or staged provider switch into an agent's composer
+ * once it mounts, working across Desktop, Web, iOS, and Android.
+ */
+export function restoreAgentComposerState(
+  client: PluginClientContext,
+  agentId: string,
+  payload: {
+    text?: string;
+    attachments?: unknown[];
+    providerSwitch?: StagedProviderSwitch | null;
+    initialDelayMs?: number;
+  },
+  pendingTimers: Set<ReturnType<typeof setTimeout>>,
+): void {
+  const text = payload.text ?? "";
+  const attachments = payload.attachments ?? [];
+  const providerSwitch = payload.providerSwitch ?? null;
+
+  let attempts = 0;
+  let fallbackTextApplied = false;
+  let fallbackAttachmentsApplied = false;
+  const maxAttempts = 40;
+
+  const tryRestore = () => {
+    const onRestore = composerRestoreByAgent.get(agentId);
+    if (onRestore) {
+      onRestore({
+        text,
+        attachments,
+        ...(providerSwitch ? { providerSwitch } : {}),
+      });
+      return;
+    }
+
+    const composer = client.composers({ agentId })[0];
+    const setAttachments = composerAttachmentsSetterByAgent.get(agentId);
+
+    if (composer) {
+      if (text && !fallbackTextApplied) {
+        composer.setPrompt(text);
+        fallbackTextApplied = true;
+      }
+      if (attachments.length > 0 && setAttachments && !fallbackAttachmentsApplied) {
+        setAttachments(attachments);
+        fallbackAttachmentsApplied = true;
+      }
+
+      const attachmentsDone = attachments.length === 0 || fallbackAttachmentsApplied;
+      const switchDone = !providerSwitch;
+      if (attachmentsDone && switchDone) {
+        void composer
+          .focus(text ? { selection: { start: text.length, end: text.length } } : undefined)
+          .catch(() => undefined);
+        return;
+      }
+    }
+
+    attempts += 1;
+    if (attempts >= maxAttempts) {
+      if (composer && text) {
+        void composer
+          .focus({ selection: { start: text.length, end: text.length } })
+          .catch(() => undefined);
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      pendingTimers.delete(timer);
+      tryRestore();
+    }, 90);
+    pendingTimers.add(timer);
+  };
+
+  const initial = setTimeout(() => {
+    pendingTimers.delete(initial);
+    tryRestore();
+  }, payload.initialDelayMs ?? 80);
+  pendingTimers.add(initial);
+}
 
 // Shared reactive icon URI so local PluginTile("Forkly") renders the real icon immediately once fetched.
 let forklyIconUri: string | null = null;
@@ -118,6 +334,99 @@ function extractBoundary(items: readonly unknown[], startIndex: number): Boundar
     boundaryTimestamp = new Date(reply.timestamp).toISOString();
   }
   return { boundarySeq, boundaryMessageId, boundaryTimestamp };
+}
+
+function inspectStreamMultiHarness(
+  streamItems: unknown,
+  activeProvider: string,
+): { hasSupportedSegment: boolean; preSwitchItemIds: ReadonlySet<string> } {
+  let hasSupportedSegment = isSupportedProvider(activeProvider);
+  const preSwitchItemIds = new Set<string>();
+  if (!Array.isArray(streamItems) || streamItems.length === 0) {
+    return { hasSupportedSegment, preSwitchItemIds };
+  }
+
+  let lastSwitchIdx = -1;
+  for (let i = 0; i < streamItems.length; i += 1) {
+    const item = streamItems[i] as Record<string, unknown> | null | undefined;
+    if (!item || typeof item !== "object") continue;
+    if (item.kind === "provider_switch") {
+      lastSwitchIdx = i;
+      if (typeof item.fromProvider === "string" && isSupportedProvider(item.fromProvider)) {
+        hasSupportedSegment = true;
+      }
+      if (typeof item.toProvider === "string" && isSupportedProvider(item.toProvider)) {
+        hasSupportedSegment = true;
+      }
+    }
+  }
+
+  if (lastSwitchIdx > 0) {
+    for (let i = 0; i < lastSwitchIdx; i += 1) {
+      const item = streamItems[i] as Record<string, unknown> | null | undefined;
+      if (!item || typeof item !== "object") continue;
+      if (typeof item.id === "string" && item.id) preSwitchItemIds.add(item.id);
+      if (typeof item.itemId === "string" && item.itemId) preSwitchItemIds.add(item.itemId);
+      if (typeof item.messageId === "string" && item.messageId) preSwitchItemIds.add(item.messageId);
+    }
+  }
+
+  return { hasSupportedSegment, preSwitchItemIds };
+}
+
+function captureAgentControlsSnapshot(props: Record<string, unknown>): void {
+  const sourceId = props.sourceId;
+  const controls = props.controls as Record<string, unknown> | null | undefined;
+  if (typeof sourceId !== "string" || !sourceId.startsWith("agent:") || !controls || typeof controls !== "object") {
+    return;
+  }
+  const ownerKey =
+    typeof controls.ownerKey === "string" && controls.ownerKey
+      ? controls.ownerKey
+      : sourceId.slice(sourceId.indexOf(":", 6) + 1);
+  if (!ownerKey) return;
+
+  const provider =
+    typeof controls.provider === "string" && controls.provider.trim()
+      ? controls.provider.trim()
+      : undefined;
+  const models = controls.models as { selectedModelId?: unknown } | undefined;
+  const thinking = controls.thinking as { selectedId?: unknown } | undefined;
+  const modes = controls.modes as { selectedId?: unknown } | undefined;
+  const optionControls = controls.optionControls as { options?: unknown } | null | undefined;
+
+  const model =
+    typeof models?.selectedModelId === "string"
+      ? models.selectedModelId
+      : models?.selectedModelId === null
+        ? null
+        : undefined;
+  const thinkingOptionId =
+    typeof thinking?.selectedId === "string"
+      ? thinking.selectedId
+      : thinking?.selectedId === null
+        ? null
+        : undefined;
+  const modeId =
+    typeof modes?.selectedId === "string"
+      ? modes.selectedId
+      : modes?.selectedId === null
+        ? null
+        : undefined;
+  const options =
+    optionControls?.options &&
+    typeof optionControls.options === "object" &&
+    !Array.isArray(optionControls.options)
+      ? { ...(optionControls.options as Record<string, unknown>) }
+      : undefined;
+
+  setBoundedMap(liveControlsByAgent, ownerKey, {
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(modeId !== undefined ? { modeId } : {}),
+    ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
+    ...(options !== undefined ? { options } : {}),
+  });
 }
 
 function resolveMutableJsxRuntime(): MutableJsxRuntime | null {
@@ -181,13 +490,32 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     serverId?: string;
     workspaceId?: string;
     provider: string;
+    hasSupportedSegment: boolean;
+    preSwitchItemIds: ReadonlySet<string>;
     toast?: HostToastLike;
     children: unknown;
   }) {
-    const { agentId, serverId, workspaceId, provider, toast, children } = props;
+    const {
+      agentId,
+      serverId,
+      workspaceId,
+      provider,
+      hasSupportedSegment,
+      preSwitchItemIds,
+      toast,
+      children,
+    } = props;
     const value = useMemo<AgentContextValue>(
-      () => ({ agentId, serverId, workspaceId, provider, toast }),
-      [agentId, serverId, workspaceId, provider, toast],
+      () => ({
+        agentId,
+        serverId,
+        workspaceId,
+        provider,
+        hasSupportedSegment,
+        preSwitchItemIds,
+        toast,
+      }),
+      [agentId, serverId, workspaceId, provider, hasSupportedSegment, preSwitchItemIds, toast],
     );
     return origJsx(AgentCtx.Provider, { value, children });
   }
@@ -221,7 +549,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const [busy, setBusy] = useState(false);
 
     const handler =
-      agent && isSupportedProvider(agent.provider)
+      agent && agent.hasSupportedSegment
         ? pickHandler(state.handlers, agent.serverId)
         : null;
 
@@ -294,14 +622,26 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       props.capabilities && typeof props.capabilities === "object"
         ? (props.capabilities as Record<string, unknown>)
         : undefined;
-    const rawMessageId = typeof props.messageId === "string" && props.messageId ? props.messageId : undefined;
-    const hasNativeRewind = Boolean(origCaps?.supportsRewindConversation) && Boolean(rawMessageId);
-    const handler =
+    const rawMessageId =
+      typeof props.messageId === "string" && props.messageId ? props.messageId : undefined;
+    const itemId = String(props.itemId ?? "");
+    const timestamp = typeof props.timestamp === "number" ? props.timestamp : Date.now();
+    const message = typeof props.message === "string" ? props.message : "";
+    const images = Array.isArray(props.images) ? props.images : [];
+    const attachments = Array.isArray(props.attachments) ? props.attachments : [];
+    const hasContent = message.trim().length > 0 || images.length > 0 || attachments.length > 0;
+
+    // Pre-switch messages in multi-harness chats cannot be rewound natively by the active provider.
+    const isPreSwitch = Boolean(
       agent &&
-      isSupportedProvider(agent.provider) &&
-      props.isPending !== true &&
-      typeof props.message === "string" &&
-      props.message.trim().length > 0
+        (agent.preSwitchItemIds.has(itemId) ||
+          (rawMessageId !== undefined && agent.preSwitchItemIds.has(rawMessageId))),
+    );
+    const hasNativeRewind =
+      !isPreSwitch && Boolean(origCaps?.supportsRewindConversation) && Boolean(rawMessageId);
+
+    const handler =
+      agent && agent.hasSupportedSegment && props.isPending !== true && hasContent
         ? pickHandler(state.handlers, agent.serverId)
         : null;
 
@@ -310,10 +650,6 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () => (shouldInject ? { ...(origCaps ?? {}), supportsRewindConversation: true } : origCaps),
       [shouldInject, origCaps],
     );
-
-    const itemId = String(props.itemId ?? "");
-    const timestamp = typeof props.timestamp === "number" ? props.timestamp : Date.now();
-    const message = typeof props.message === "string" ? props.message : "";
 
     const userMsgValue = useMemo<UserMessageContextValue | null>(
       () =>
@@ -324,9 +660,11 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
               itemId,
               timestamp,
               message,
+              images,
+              attachments,
             }
           : null,
-      [handler, shouldInject, rawMessageId, itemId, timestamp, message],
+      [handler, shouldInject, rawMessageId, itemId, timestamp, message, images, attachments],
     );
 
     if (!handler || !userMsgValue) {
@@ -351,7 +689,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const agent = useContext(AgentCtx);
     const userMsg = useContext(UserMsgCtx);
     const handler =
-      userMsg && agent && isSupportedProvider(agent.provider)
+      userMsg && agent && agent.hasSupportedSegment
         ? pickHandler(state.handlers, agent.serverId)
         : null;
 
@@ -363,6 +701,12 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
           }
           return;
         }
+
+        const selectedConfig = getLiveSelectedConfig(agent.agentId);
+        const composerAttachments = buildComposerAttachments(userMsg.images, userMsg.attachments);
+        const rewoundText =
+          typeof input.rewoundText === "string" ? input.rewoundText : userMsg.message;
+
         const runForklyRewind = () =>
           handler.onRewind({
             agentId: agent.agentId,
@@ -371,8 +715,9 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
             provider: agent.provider,
             messageId: userMsg.messageId,
             timestamp: userMsg.timestamp,
-            rewoundText:
-              typeof input.rewoundText === "string" ? input.rewoundText : userMsg.message,
+            rewoundText,
+            composerAttachments,
+            selectedConfig,
             toast: agent.toast,
           });
 
@@ -381,12 +726,23 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
           return;
         }
 
-        // Active Pi / OpenCode v2 chats use native in-place rewind first and fall back to Forkly on failure.
+        // Active Pi / OpenCode v2 chats use native in-place rewind first, preserving attachments
+        // and live settings afterward, and automatically falling back to Forkly on failure.
         try {
           await (origOnRewind as (arg: unknown) => Promise<unknown>)(input);
         } catch {
           await runForklyRewind();
+          return;
         }
+
+        await handler.onAfterNativeRewind?.({
+          agentId: agent.agentId,
+          serverId: agent.serverId,
+          provider: agent.provider,
+          rewoundText,
+          composerAttachments,
+          selectedConfig,
+        });
       },
       [handler, agent, userMsg, origOnRewind],
     );
@@ -415,7 +771,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
 /**
  * Wraps the shared react/jsx-runtime exports to:
- * - Enable Paseo's native RewindMenu on Antigravity, Codex, and Claude Code, plus automatic Forkly fallback for Pi and OpenCode (hibernated/v1 chats, messages without IDs, or native rewind failures) across Desktop, Web, iOS, and Android.
+ * - Enable Paseo's native RewindMenu across all supported providers & multi-harness chats, preserving
+ *   rewound attachments and currently selected harness/model/thinking/permissions on all platforms.
  * - Override Paseo's built-in fork icon natively on iOS and Android (Desktop/Web uses client/web.ts DOM capture).
  * - Display Forkly's icon on local PluginTile instances in Settings -> Plugins.
  *
@@ -451,6 +808,44 @@ export function installNativeReactOverrides(
       function forklyJsx(type: unknown, props: Record<string, unknown>, key?: unknown): unknown {
         if (props && typeof props === "object" && state!.handlers.size > 0) {
           const resolvedKey = key !== undefined ? key : props.key;
+
+          // 0a. Observe live AgentControls snapshot (captures live + staged provider/model/mode/thinking/options).
+          if (
+            typeof props.sourceId === "string" &&
+            props.sourceId.startsWith("agent:") &&
+            props.controls &&
+            typeof props.controls === "object"
+          ) {
+            captureAgentControlsSnapshot(props);
+          }
+
+          // 0b. Observe ComposerQueueTrack onRestore (sets text + attachments + staged provider switch atomically).
+          if (
+            typeof props.onRestore === "function" &&
+            typeof props.agentId === "string" &&
+            typeof props.serverId === "string" &&
+            typeof props.onAlreadySending === "function"
+          ) {
+            setBoundedMap(
+              composerRestoreByAgent,
+              props.agentId,
+              props.onRestore as ComposerRestoreFn,
+            );
+          }
+
+          // 0c. Observe Composer onChangeAttachments as fallback attachment restorer.
+          if (
+            typeof props.agentId === "string" &&
+            typeof props.onChangeAttachments === "function" &&
+            Array.isArray(props.attachments) &&
+            typeof props.onChangeText === "function"
+          ) {
+            setBoundedMap(
+              composerAttachmentsSetterByAgent,
+              props.agentId,
+              props.onChangeAttachments as AttachmentsSetterFn,
+            );
+          }
 
           // 1. Mobile fork icon Pressable rendered by MenuTrigger (Desktop/Web uses client/web.ts DOM capture).
           if (
@@ -527,7 +922,7 @@ export function installNativeReactOverrides(
             );
           }
 
-          // 6. AgentStreamView root carries agentId, serverId, context (Agent), and toast.
+          // 6. AgentStreamView root carries agentId, serverId, context (Agent), streamItems, and toast.
           if (
             props.streamItems !== undefined &&
             typeof props.agentId === "string" &&
@@ -550,6 +945,10 @@ export function installNativeReactOverrides(
                 props.toast && typeof props.toast === "object"
                   ? (props.toast as HostToastLike)
                   : undefined;
+              const { hasSupportedSegment, preSwitchItemIds } = inspectStreamMultiHarness(
+                props.streamItems,
+                ctx.provider,
+              );
               const inner = orig(type, props);
               return origJsx(
                 ForklyAgentProvider,
@@ -558,6 +957,8 @@ export function installNativeReactOverrides(
                   serverId,
                   workspaceId,
                   provider: ctx.provider,
+                  hasSupportedSegment,
+                  preSwitchItemIds,
                   toast,
                   children: inner,
                 },

@@ -9,6 +9,26 @@ export function isSupportedProvider(provider: string | null | undefined): boolea
   return (SUPPORTED_PROVIDERS as readonly string[]).includes(provider);
 }
 
+export const selectedAgentConfigSchema = z.object({
+  provider: z.string().min(1).optional(),
+  model: z.string().nullable().optional(),
+  modeId: z.string().nullable().optional(),
+  thinkingOptionId: z.string().nullable().optional(),
+  options: z.record(z.string(), z.unknown()).nullable().optional(),
+});
+
+export type SelectedAgentConfig = z.infer<typeof selectedAgentConfigSchema>;
+
+export const stagedProviderSwitchSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().nullable(),
+  modeId: z.string().nullable(),
+  thinkingOptionId: z.string().nullable(),
+  providerOptions: z.record(z.string(), z.unknown()),
+});
+
+export type StagedProviderSwitch = z.infer<typeof stagedProviderSwitchSchema>;
+
 export const turnSummarySchema = z.object({
   turnNumber: z.number().int().positive(),
   preview: z.string(),
@@ -41,6 +61,7 @@ export const forkAtTurnRpc = defineRpc({
     boundaryTimestamp: z.string().min(1).optional(),
     prompt: z.string().optional(),
     title: z.string().optional(),
+    selectedConfig: selectedAgentConfigSchema.optional(),
   }),
   output: z.object({
     agentId: z.string(),
@@ -48,6 +69,7 @@ export const forkAtTurnRpc = defineRpc({
     keptTurns: z.number().int().positive(),
     totalTurns: z.number().int().positive(),
     title: z.string(),
+    stagedProviderSwitch: stagedProviderSwitchSchema.nullable().optional(),
   }),
 });
 
@@ -58,6 +80,7 @@ export const rewindToMessageRpc = defineRpc({
     messageId: z.string().optional(),
     timestamp: z.number().optional(),
     rewoundText: z.string(),
+    selectedConfig: selectedAgentConfigSchema.optional(),
   }),
   output: z.object({
     agentId: z.string(),
@@ -66,6 +89,9 @@ export const rewindToMessageRpc = defineRpc({
     totalTurns: z.number().int().positive(),
     rewoundTurn: z.number().int().positive(),
     rewoundText: z.string(),
+    rewoundImages: z.array(z.record(z.string(), z.unknown())).optional(),
+    rewoundAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
+    stagedProviderSwitch: stagedProviderSwitchSchema.nullable().optional(),
   }),
 });
 
@@ -76,6 +102,21 @@ export const finalizeRewindRpc = defineRpc({
   }),
   output: z.object({
     deleted: z.boolean(),
+  }),
+});
+
+export const syncSettingsRpc = defineRpc({
+  name: "fork.sync_settings",
+  input: z.object({
+    agentId: z.string().min(1),
+    expectedProvider: z.string().min(1),
+    model: z.string().nullable().optional(),
+    modeId: z.string().nullable().optional(),
+    thinkingOptionId: z.string().nullable().optional(),
+    options: z.record(z.string(), z.unknown()).nullable().optional(),
+  }),
+  output: z.object({
+    synced: z.boolean(),
   }),
 });
 

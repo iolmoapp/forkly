@@ -2,8 +2,12 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
 import { createMobileFallbackPill, openForkedAgent } from "./client/fork-ui";
 import {
+  buildComposerAttachments,
+  getLiveSelectedConfig,
   installNativeReactOverrides,
+  restoreAgentComposerState,
   setForklyIconUri,
+  type AfterNativeRewindInfo,
   type NativeRewindRequest,
 } from "./client/native";
 import { ForklyShowcaseScreen } from "./client/settings-showcase";
@@ -12,8 +16,9 @@ import {
   finalizeRewindRpc,
   forkAtTurnRpc,
   getListingAssetsRpc,
-  isSupportedProvider,
   rewindToMessageRpc,
+  syncSettingsRpc,
+  type StagedProviderSwitch,
 } from "./shared/contracts";
 
 function parseSlashArgs(raw: string): { cutoffTurn?: number; prompt?: string } {
@@ -29,42 +34,6 @@ function parseSlashArgs(raw: string): { cutoffTurn?: number; prompt?: string } {
     };
   }
   return { prompt: trimmed };
-}
-
-function restoreComposerPrompt(
-  client: PluginClientContext,
-  agentId: string,
-  text: string,
-  pendingTimers: Set<ReturnType<typeof setTimeout>>,
-) {
-  let attempts = 0;
-  const maxAttempts = 20;
-
-  const tryRestore = () => {
-    const composer = client.composers({ agentId })[0];
-    if (composer) {
-      if (text) {
-        composer.setPrompt(text);
-      }
-      void composer
-        .focus(text ? { selection: { start: text.length, end: text.length } } : undefined)
-        .catch(() => undefined);
-      return;
-    }
-    attempts += 1;
-    if (attempts >= maxAttempts) return;
-    const timer = setTimeout(() => {
-      pendingTimers.delete(timer);
-      tryRestore();
-    }, 90);
-    pendingTimers.add(timer);
-  };
-
-  const initial = setTimeout(() => {
-    pendingTimers.delete(initial);
-    tryRestore();
-  }, 80);
-  pendingTimers.add(initial);
 }
 
 export default function contribute(client: PluginClientContext) {
@@ -89,13 +58,23 @@ export default function contribute(client: PluginClientContext) {
 
   const handleFork = async (target: NativeForkClickTarget) => {
     try {
+      const selectedConfig = getLiveSelectedConfig(target.agentId);
       const res = await client.rpc(forkAtTurnRpc, {
         agentId: target.agentId,
         ...(target.boundarySeq !== undefined ? { boundarySeq: target.boundarySeq } : {}),
         ...(target.boundaryMessageId ? { boundaryMessageId: target.boundaryMessageId } : {}),
         ...(target.boundaryTimestamp ? { boundaryTimestamp: target.boundaryTimestamp } : {}),
+        ...(selectedConfig ? { selectedConfig } : {}),
       });
       openForkedAgent(client, res.workspaceId ?? target.workspaceId, res.agentId);
+      if (res.stagedProviderSwitch) {
+        restoreAgentComposerState(
+          client,
+          res.agentId,
+          { providerSwitch: res.stagedProviderSwitch },
+          pendingTimers,
+        );
+      }
       target.toast?.show?.(
         res.keptTurns < res.totalTurns
           ? `Forked chat up to message #${res.keptTurns} of ${res.totalTurns}`
@@ -112,6 +91,7 @@ export default function contribute(client: PluginClientContext) {
   const handleRewind = async (req: NativeRewindRequest) => {
     try {
       const targetWorkspaceId = req.workspaceId ?? null;
+      const selectedConfig = req.selectedConfig ?? getLiveSelectedConfig(req.agentId);
       let oldTabId: string | null = null;
       let oldPaneId: string | null = null;
 
@@ -137,6 +117,7 @@ export default function contribute(client: PluginClientContext) {
         ...(req.messageId ? { messageId: req.messageId } : {}),
         timestamp: req.timestamp,
         rewoundText: req.rewoundText,
+        ...(selectedConfig ? { selectedConfig } : {}),
       });
 
       const resolvedWorkspaceId = res.workspaceId ?? targetWorkspaceId;
@@ -155,7 +136,24 @@ export default function contribute(client: PluginClientContext) {
         }
       }
 
-      restoreComposerPrompt(client, res.agentId, res.rewoundText, pendingTimers);
+      // Prefer client-captured attachments and fall back to canonical server timeline attachments.
+      const serverAttachments = buildComposerAttachments(
+        res.rewoundImages,
+        res.rewoundAttachments,
+      );
+      const restoredAttachments =
+        req.composerAttachments.length > 0 ? req.composerAttachments : serverAttachments;
+
+      restoreAgentComposerState(
+        client,
+        res.agentId,
+        {
+          text: res.rewoundText,
+          attachments: restoredAttachments,
+          providerSwitch: res.stagedProviderSwitch ?? null,
+        },
+        pendingTimers,
+      );
 
       // Delete the replaced pre-rewind chat cleanly instead of leaving an archived duplicate behind.
       await client
@@ -176,11 +174,60 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
+  const handleAfterNativeRewind = async (info: AfterNativeRewindInfo) => {
+    const selected = info.selectedConfig;
+    const isStagedSwitch = Boolean(selected?.provider && selected.provider !== info.provider);
+
+    // Re-apply pre-rewind model, thinking level, and permissions so native rewind (e.g. Pi navigateTree)
+    // does not revert the chat back to settings from an earlier turn.
+    if (selected && !isStagedSwitch) {
+      await client
+        .rpc(syncSettingsRpc, {
+          agentId: info.agentId,
+          expectedProvider: info.provider,
+          ...(selected.model !== undefined ? { model: selected.model } : {}),
+          ...(selected.modeId !== undefined ? { modeId: selected.modeId } : {}),
+          ...(selected.thinkingOptionId !== undefined
+            ? { thinkingOptionId: selected.thinkingOptionId }
+            : {}),
+          ...(selected.options !== undefined ? { options: selected.options } : {}),
+        })
+        .catch(() => undefined);
+    }
+
+    const stagedProviderSwitch: StagedProviderSwitch | null =
+      isStagedSwitch && selected?.provider
+        ? {
+            provider: selected.provider,
+            model: selected.model ?? null,
+            modeId: selected.modeId ?? null,
+            thinkingOptionId: selected.thinkingOptionId ?? null,
+            providerOptions: selected.options ? { ...selected.options } : {},
+          }
+        : null;
+
+    if (info.composerAttachments.length > 0 || stagedProviderSwitch) {
+      // Run slightly after Paseo's native completeRewind(text) so attachments & staged switch stick cleanly.
+      restoreAgentComposerState(
+        client,
+        info.agentId,
+        {
+          text: info.rewoundText,
+          attachments: info.composerAttachments,
+          providerSwitch: stagedProviderSwitch,
+          initialDelayMs: 120,
+        },
+        pendingTimers,
+      );
+    }
+  };
+
   // Run react/jsx-runtime overrides on all platforms (Rewind + local PluginTile everywhere, Fork icon on mobile).
   const stopReactOverrides = installNativeReactOverrides({
     getOwnServerId: () => ownServerId,
     onFork: handleFork,
     onRewind: handleRewind,
+    onAfterNativeRewind: handleAfterNativeRewind,
   });
   if (stopReactOverrides) {
     cleanups.push(stopReactOverrides);
@@ -221,23 +268,31 @@ export default function contribute(client: PluginClientContext) {
       argumentHint: "[message-number] [optional follow-up prompt]",
       context: "agent",
       async onSubmit({ args, agent, workspaceLayout, rpc, composers }) {
-        if (!isSupportedProvider(agent.provider)) {
-          throw new Error(`Forkly does not support provider "${agent.provider}".`);
-        }
         const { cutoffTurn, prompt } = parseSlashArgs(args);
+        const selectedConfig = getLiveSelectedConfig(agent.id);
         const res = await rpc(forkAtTurnRpc, {
           agentId: agent.id,
           ...(cutoffTurn !== undefined ? { cutoffTurn } : {}),
           ...(prompt ? { prompt } : {}),
+          ...(selectedConfig ? { selectedConfig } : {}),
         });
         workspaceLayout.open({
           panelId: "paseo/agent",
           params: { agentId: res.agentId },
         });
-        setTimeout(() => {
-          const target = composers({ agentId: res.agentId })[0];
-          if (target) void target.focus().catch(() => undefined);
-        }, 150);
+        if (res.stagedProviderSwitch) {
+          restoreAgentComposerState(
+            client,
+            res.agentId,
+            { providerSwitch: res.stagedProviderSwitch },
+            pendingTimers,
+          );
+        } else {
+          setTimeout(() => {
+            const target = composers({ agentId: res.agentId })[0];
+            if (target) void target.focus().catch(() => undefined);
+          }, 150);
+        }
       },
     }),
   );
@@ -250,18 +305,28 @@ export default function contribute(client: PluginClientContext) {
       keywords: ["fork", "forkly", "branch", "clone", "copy"],
       context: "agent",
       async onSelect({ agent, workspaceLayout, rpc, composers }) {
-        if (!isSupportedProvider(agent.provider)) {
-          throw new Error(`Forkly does not support provider "${agent.provider}".`);
-        }
-        const res = await rpc(forkAtTurnRpc, { agentId: agent.id });
+        const selectedConfig = getLiveSelectedConfig(agent.id);
+        const res = await rpc(forkAtTurnRpc, {
+          agentId: agent.id,
+          ...(selectedConfig ? { selectedConfig } : {}),
+        });
         workspaceLayout.open({
           panelId: "paseo/agent",
           params: { agentId: res.agentId },
         });
-        setTimeout(() => {
-          const target = composers({ agentId: res.agentId })[0];
-          if (target) void target.focus().catch(() => undefined);
-        }, 150);
+        if (res.stagedProviderSwitch) {
+          restoreAgentComposerState(
+            client,
+            res.agentId,
+            { providerSwitch: res.stagedProviderSwitch },
+            pendingTimers,
+          );
+        } else {
+          setTimeout(() => {
+            const target = composers({ agentId: res.agentId })[0];
+            if (target) void target.focus().catch(() => undefined);
+          }, 150);
+        }
       },
     }),
   );

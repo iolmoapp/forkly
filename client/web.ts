@@ -42,6 +42,7 @@ export interface NativeForkClickTarget {
   serverId?: string;
   workspaceId?: string;
   provider: string;
+  hasSupportedSegment?: boolean;
   boundarySeq?: number;
   boundaryMessageId?: string;
   boundaryTimestamp?: string;
@@ -96,6 +97,7 @@ function extractForkTargetFromFiber(trigger: DomElementLike): NativeForkClickTar
   let serverId: string | undefined;
   let workspaceId: string | undefined;
   let provider: string | undefined;
+  let hasSupportedSegment = false;
   let toast: HostToastLike | undefined;
 
   for (let depth = 0; fiber && depth < 120; depth += 1, fiber = fiber.return ?? null) {
@@ -129,7 +131,7 @@ function extractForkTargetFromFiber(trigger: DomElementLike): NativeForkClickTar
       }
     }
 
-    // 2. AgentStreamView props carry agentId, serverId, context (agent object), and toast.
+    // 2. AgentStreamView props carry agentId, serverId, context (agent object), streamItems, and toast.
     if (
       !agentId &&
       typeof props.agentId === "string" &&
@@ -148,6 +150,20 @@ function extractForkTargetFromFiber(trigger: DomElementLike): NativeForkClickTar
       }
       if (typeof ctx.provider === "string" && ctx.provider) {
         provider = ctx.provider;
+        hasSupportedSegment = isSupportedProvider(provider);
+      }
+      if (!hasSupportedSegment && Array.isArray(props.streamItems)) {
+        for (const raw of props.streamItems) {
+          const item = raw as Record<string, unknown> | null | undefined;
+          if (item?.kind !== "provider_switch") continue;
+          if (
+            (typeof item.fromProvider === "string" && isSupportedProvider(item.fromProvider)) ||
+            (typeof item.toProvider === "string" && isSupportedProvider(item.toProvider))
+          ) {
+            hasSupportedSegment = true;
+            break;
+          }
+        }
       }
       if (props.toast && typeof props.toast === "object") {
         toast = props.toast as HostToastLike;
@@ -162,6 +178,7 @@ function extractForkTargetFromFiber(trigger: DomElementLike): NativeForkClickTar
     serverId,
     workspaceId,
     provider,
+    hasSupportedSegment,
     boundarySeq,
     boundaryMessageId,
     boundaryTimestamp,
@@ -193,7 +210,7 @@ export function installNativeForkOverride({
     const trigger = findTriggerElement(event.target);
     if (!trigger) return null;
     const info = extractForkTargetFromFiber(trigger);
-    if (!info || !isSupportedProvider(info.provider)) return null;
+    if (!info || (!isSupportedProvider(info.provider) && !info.hasSupportedSegment)) return null;
     const ownServerId = getOwnServerId();
     if (ownServerId && info.serverId && info.serverId !== ownServerId) return null;
     return { trigger, info };
