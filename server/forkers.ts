@@ -112,70 +112,104 @@ export async function forkAntigravitySession(
     const db = new DatabaseSync(dstDb);
     let keptTurns = 0;
     let totalTurns = 0;
-    try {
-      const metaRow = db
-        .prepare("SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 1")
-        .get() as { trajectory_id: string; cascade_id: string } | undefined;
-      if (!metaRow) {
-        throw new Error("Antigravity DB is missing trajectory_meta.");
-      }
-
-      const userRows = db
-        .prepare("SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC")
-        .all() as Array<{ idx: number }>;
-      totalTurns = userRows.length;
-      keptTurns = resolveCutoff(totalTurns, cutoffTurn);
-
-      if (keptTurns < totalTurns) {
-        const cutIdx = userRows[keptTurns]!.idx;
-        db.prepare("DELETE FROM steps WHERE idx >= ?").run(cutIdx);
-        const plannerRow = db
-          .prepare("SELECT count(*) AS cnt FROM steps WHERE step_type = 15")
-          .get() as { cnt: number };
-        db.prepare("DELETE FROM gen_metadata WHERE idx >= ?").run(plannerRow.cnt);
-        db.prepare("DELETE FROM executor_metadata WHERE idx >= ?").run(keptTurns);
-        db.prepare("DELETE FROM parent_references WHERE idx >= ?").run(cutIdx);
-        db.prepare("DELETE FROM battle_mode_infos WHERE idx >= ?").run(cutIdx);
-      }
-
-      db.prepare("UPDATE trajectory_meta SET trajectory_id = ?, cascade_id = ?").run(
-        newTrajId,
-        newSessionId,
-      );
-
-      // Same 36-byte ASCII UUID length keeps protobuf wire framing valid.
-      const replacements: Array<[Buffer, Buffer]> = [
-        [Buffer.from(metaRow.cascade_id, "utf8"), Buffer.from(newSessionId, "utf8")],
-        [Buffer.from(metaRow.trajectory_id, "utf8"), Buffer.from(newTrajId, "utf8")],
-      ];
-
-      const rewriteBlobColumn = (table: string, pkCol: string, blobCol: string) => {
-        const rows = db
-          .prepare(`SELECT ${pkCol} AS pk, ${blobCol} AS data FROM ${table} WHERE ${blobCol} IS NOT NULL`)
-          .all() as Array<{ pk: string | number; data: Uint8Array }>;
-        const update = db.prepare(`UPDATE ${table} SET ${blobCol} = ? WHERE ${pkCol} = ?`);
-        for (const row of rows) {
-          const next = replaceFixedLengthBytes(row.data, replacements);
-          if (next) update.run(next, row.pk);
+      let cascadeId = sourceSessionId;
+      const discoveredUploadDirs = new Set<string>([
+        path.join(baseDir, "brain", sourceSessionId, ".user_uploaded"),
+      ]);
+      try {
+        const metaRow = db
+          .prepare("SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 1")
+          .get() as { trajectory_id: string; cascade_id: string } | undefined;
+        if (!metaRow) {
+          throw new Error("Antigravity DB is missing trajectory_meta.");
         }
-      };
+        cascadeId = metaRow.cascade_id;
 
-      rewriteBlobColumn("trajectory_metadata_blob", "id", "data");
-      rewriteBlobColumn("steps", "idx", "step_payload");
-      rewriteBlobColumn("steps", "idx", "metadata");
+        const userRows = db
+          .prepare("SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC")
+          .all() as Array<{ idx: number }>;
+        totalTurns = userRows.length;
+        keptTurns = resolveCutoff(totalTurns, cutoffTurn);
 
-      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-    } finally {
-      db.close();
-    }
+        if (keptTurns < totalTurns) {
+          const cutIdx = userRows[keptTurns]!.idx;
+          db.prepare("DELETE FROM steps WHERE idx >= ?").run(cutIdx);
+          const plannerRow = db
+            .prepare("SELECT count(*) AS cnt FROM steps WHERE step_type = 15")
+            .get() as { cnt: number };
+          db.prepare("DELETE FROM gen_metadata WHERE idx >= ?").run(plannerRow.cnt);
+          db.prepare("DELETE FROM executor_metadata WHERE idx >= ?").run(keptTurns);
+          db.prepare("DELETE FROM parent_references WHERE idx >= ?").run(cutIdx);
+          db.prepare("DELETE FROM battle_mode_infos WHERE idx >= ?").run(cutIdx);
+        }
 
-    // Preserve any uploaded images referenced by steps in the copied conversation.
-    const srcUploads = path.join(baseDir, "brain", sourceSessionId, ".user_uploaded");
-    if (existsSync(srcUploads)) {
-      const dstUploads = path.join(baseDir, "brain", newSessionId, ".user_uploaded");
-      await mkdir(path.dirname(dstUploads), { recursive: true });
-      await cp(srcUploads, dstUploads, { recursive: true }).catch(() => undefined);
-    }
+        // Discover any .user_uploaded directories referenced by kept user steps (including shadow AGY homes).
+        const idPattern = [metaRow.cascade_id, sourceSessionId]
+          .filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx)
+          .map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+          .join("|");
+        if (idPattern) {
+          const uploadDirRe = new RegExp(
+            `(?:[A-Za-z]:)?[\\\\/][^\\x00-\\x1f"'<>]*[\\\\/]brain[\\\\/](?:${idPattern})[\\\\/]\\.user_uploaded`,
+            "g",
+          );
+          const keptUserBlobs = db
+            .prepare("SELECT step_payload AS data FROM steps WHERE step_type = 14 AND step_payload IS NOT NULL")
+            .all() as Array<{ data: Uint8Array }>;
+          for (const row of keptUserBlobs) {
+            const latin1 = Buffer.from(
+              row.data.buffer,
+              row.data.byteOffset,
+              row.data.byteLength,
+            ).toString("latin1");
+            const matches = latin1.match(uploadDirRe);
+            if (matches) {
+              for (const m of matches) discoveredUploadDirs.add(m);
+            }
+          }
+        }
+
+        db.prepare("UPDATE trajectory_meta SET trajectory_id = ?, cascade_id = ?").run(
+          newTrajId,
+          newSessionId,
+        );
+
+        // Same 36-byte ASCII UUID length keeps protobuf wire framing valid.
+        const replacements: Array<[Buffer, Buffer]> = [
+          [Buffer.from(metaRow.cascade_id, "utf8"), Buffer.from(newSessionId, "utf8")],
+          [Buffer.from(metaRow.trajectory_id, "utf8"), Buffer.from(newTrajId, "utf8")],
+        ];
+
+        const rewriteBlobColumn = (table: string, pkCol: string, blobCol: string) => {
+          const rows = db
+            .prepare(`SELECT ${pkCol} AS pk, ${blobCol} AS data FROM ${table} WHERE ${blobCol} IS NOT NULL`)
+            .all() as Array<{ pk: string | number; data: Uint8Array }>;
+          const update = db.prepare(`UPDATE ${table} SET ${blobCol} = ? WHERE ${pkCol} = ?`);
+          for (const row of rows) {
+            const next = replaceFixedLengthBytes(row.data, replacements);
+            if (next) update.run(next, row.pk);
+          }
+        };
+
+        rewriteBlobColumn("trajectory_metadata_blob", "id", "data");
+        rewriteBlobColumn("steps", "idx", "step_payload");
+        rewriteBlobColumn("steps", "idx", "metadata");
+
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } finally {
+        db.close();
+      }
+
+      // Preserve uploaded images referenced by steps in both default and shadow Antigravity brain dirs.
+      for (const srcUploads of discoveredUploadDirs) {
+        if (!existsSync(srcUploads)) continue;
+        const dstUploads = srcUploads
+          .replaceAll(cascadeId, newSessionId)
+          .replaceAll(sourceSessionId, newSessionId);
+        if (dstUploads === srcUploads) continue;
+        await mkdir(path.dirname(dstUploads), { recursive: true });
+        await cp(srcUploads, dstUploads, { recursive: true }).catch(() => undefined);
+      }
 
     const importSessionId = `plugin:${JSON.stringify({
       version: 1,
@@ -1059,4 +1093,179 @@ export async function forkOpenCodeSession(
     if (viaHttp) return viaHttp;
   }
   return forkOpenCodeViaSqlite(sourceSessionId, cutoffTurn);
+}
+
+// ============================================================================
+// Paseo Timeline Attachment Restoration ($PASEO_HOME/paseo.db)
+// ============================================================================
+
+export interface UserTurnAttachments {
+  text: string;
+  images: readonly Record<string, unknown>[];
+  attachments: readonly Record<string, unknown>[];
+}
+
+interface ParsedTargetUserRow {
+  seqStart: number;
+  parsed: Record<string, unknown>;
+  item: Record<string, unknown>;
+  normText: string;
+}
+
+function normalizeTurnText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function pairUserTurns(
+  sourceTurns: readonly UserTurnAttachments[],
+  targetRows: readonly ParsedTargetUserRow[],
+): Array<{ source: UserTurnAttachments; target: ParsedTargetUserRow }> {
+  if (sourceTurns.length === targetRows.length) {
+    return targetRows.map((target, idx) => ({ source: sourceTurns[idx]!, target }));
+  }
+
+  // Monotonic text-based fallback if a provider skipped or inserted a turn on import.
+  const sourceNorms = sourceTurns.map((s) => normalizeTurnText(s.text));
+  const pairs: Array<{ source: UserTurnAttachments; target: ParsedTargetUserRow }> = [];
+  let cursor = 0;
+
+  for (const target of targetRows) {
+    if (cursor >= sourceTurns.length) break;
+    const tgtNorm = target.normText;
+    let matchIdx = -1;
+
+    if (tgtNorm.length > 0) {
+      for (let i = cursor; i < sourceTurns.length; i += 1) {
+        if (sourceNorms[i] === tgtNorm) {
+          matchIdx = i;
+          break;
+        }
+      }
+      if (matchIdx === -1) {
+        for (let i = cursor; i < sourceTurns.length; i += 1) {
+          const srcNorm = sourceNorms[i]!;
+          if (
+            (srcNorm.length >= 12 && tgtNorm.includes(srcNorm)) ||
+            (tgtNorm.length >= 12 && srcNorm.includes(tgtNorm))
+          ) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+    } else {
+      for (let i = cursor; i < sourceTurns.length; i += 1) {
+        if (sourceNorms[i] === "") {
+          matchIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (matchIdx !== -1) {
+      pairs.push({ source: sourceTurns[matchIdx]!, target });
+      cursor = matchIdx + 1;
+    }
+  }
+
+  return pairs;
+}
+
+/**
+ * Restores Paseo-persisted `item.images` (and `item.attachments` if present) onto imported
+ * `user_message` rows in `$PASEO_HOME/paseo.db` because provider session importers omit Paseo
+ * upload metadata. Leaves `text`, `messageId`, and `providerPromptText` untouched so provider
+ * history reconciliation never diverges.
+ */
+export function restoreTimelineUserAttachments(
+  targetAgentId: string,
+  sourceTurns: readonly UserTurnAttachments[],
+): number {
+  const hasAny = sourceTurns.some((t) => t.images.length > 0 || t.attachments.length > 0);
+  if (!hasAny) return 0;
+
+  const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
+  const dbPath = path.join(paseoHome, "paseo.db");
+  if (!existsSync(dbPath)) return 0;
+
+  const db = new DatabaseSync(dbPath, { timeout: 5000 });
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const scope = db
+        .prepare("SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
+        .get(targetAgentId) as { id?: number } | undefined;
+      if (!scope || typeof scope.id !== "number") {
+        db.exec("ROLLBACK");
+        return 0;
+      }
+
+      const rawRows = db
+        .prepare(
+          "SELECT seq_start, row FROM timeline_rows WHERE scope_id = ? AND item_type = 'user_message' AND retired_by IS NULL ORDER BY seq_start ASC",
+        )
+        .all(scope.id) as Array<{ seq_start: number; row: string }>;
+
+      const targetRows: ParsedTargetUserRow[] = [];
+      for (const raw of rawRows) {
+        try {
+          const parsed = JSON.parse(raw.row) as Record<string, unknown>;
+          const item = parsed.item as Record<string, unknown> | undefined;
+          if (!item || typeof item !== "object" || item.type !== "user_message") continue;
+          targetRows.push({
+            seqStart: raw.seq_start,
+            parsed,
+            item,
+            normText: normalizeTurnText(typeof item.text === "string" ? item.text : ""),
+          });
+        } catch {
+          // Skip malformed timeline row JSON.
+        }
+      }
+
+      if (targetRows.length === 0) {
+        db.exec("ROLLBACK");
+        return 0;
+      }
+
+      const updateStmt = db.prepare(
+        "UPDATE timeline_rows SET row = ? WHERE scope_id = ? AND seq_start = ?",
+      );
+      let patched = 0;
+
+      for (const { source, target } of pairUserTurns(sourceTurns, targetRows)) {
+        let changed = false;
+        if (
+          source.images.length > 0 &&
+          (!Array.isArray(target.item.images) || target.item.images.length === 0)
+        ) {
+          target.item.images = [...source.images];
+          changed = true;
+        }
+        if (
+          source.attachments.length > 0 &&
+          (!Array.isArray(target.item.attachments) || target.item.attachments.length === 0)
+        ) {
+          target.item.attachments = [...source.attachments];
+          changed = true;
+        }
+        if (changed) {
+          updateStmt.run(JSON.stringify(target.parsed), scope.id, target.seqStart);
+          patched += 1;
+        }
+      }
+
+      db.exec("COMMIT");
+      return patched;
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw error;
+    }
+  } finally {
+    db.close();
+  }
 }

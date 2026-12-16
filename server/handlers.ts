@@ -19,8 +19,10 @@ import {
   forkOpenCodeSession,
   forkPiSession,
   renameOpenCodeSessionBestEffort,
+  restoreTimelineUserAttachments,
   type AgentPersistenceLike,
   type NativeForkResult,
+  type UserTurnAttachments,
 } from "./forkers";
 import { type LocalDaemon, withLocalDaemon } from "./local-daemon";
 
@@ -512,6 +514,22 @@ async function mirrorAgentSettings(
   }
 }
 
+function extractSegmentUserAttachments(
+  entries: readonly TimelineEntryLike[],
+  segment: HarnessSegment,
+  localTurnCount: number,
+): UserTurnAttachments[] {
+  if (localTurnCount <= 0) return [];
+  const userEntries = entries.filter((e) => e.item.type === "user_message");
+  return userEntries
+    .slice(segment.globalStartTurn - 1, segment.globalStartTurn - 1 + localTurnCount)
+    .map((entry) => ({
+      text: entry.item.text ?? "",
+      images: toPlainRecordArray(entry.item.images),
+      attachments: toPlainRecordArray(entry.item.attachments),
+    }));
+}
+
 async function importAndMirrorAgent(params: {
   provider: string;
   importSessionId: string;
@@ -526,6 +544,7 @@ async function importAndMirrorAgent(params: {
   } | null;
   title: string | null | undefined;
   labelKey: string;
+  sourceTurnAttachments?: readonly UserTurnAttachments[];
 }): Promise<string> {
   return withLocalDaemon(async (daemon) => {
     const baseImport = {
@@ -547,6 +566,14 @@ async function importAndMirrorAgent(params: {
       }
     } else {
       imported = await daemon.importAgent(baseImport);
+    }
+
+    if (params.sourceTurnAttachments && params.sourceTurnAttachments.length > 0) {
+      try {
+        restoreTimelineUserAttachments(imported.id, params.sourceTurnAttachments);
+      } catch {
+        // Non-fatal if the daemon runs with an in-memory or custom timeline store.
+      }
     }
 
     if (params.mirrorSettings) {
@@ -712,6 +739,7 @@ export async function forkAtTurn(
     mirrorSettings: sameAsLiveHarness ? liveSelection : null,
     title: forkTitle,
     labelKey: "forkly.source-agent-id",
+    sourceTurnAttachments: extractSegmentUserAttachments(entries, segment, localTurn),
   });
 
   const stagedProviderSwitch = sameAsLiveHarness ? null : toStagedProviderSwitch(liveSelection);
@@ -800,6 +828,7 @@ export async function rewindToMessage(
       mirrorSettings: sameAsLiveHarness ? liveSelection : null,
       title: parent.title,
       labelKey: "forkly.rewound-from-agent-id",
+      sourceTurnAttachments: extractSegmentUserAttachments(entries, segment, localTurn),
     });
 
     if (!sameAsLiveHarness) {

@@ -1,6 +1,6 @@
 Forkly brings true native chat forking and Pi-style message rewind and editing to Antigravity, Codex, Claude Code, OpenCode, and Pi in Paseo.
 
-Instead of creating an empty draft chat with a Chat history attachment card, Forkly clones and truncates the underlying provider session up to any message, imports it into the same workspace, and preserves your currently selected harness, model, permissions mode, thinking level, and provider options.
+Instead of creating an empty draft chat with a Chat history attachment card, Forkly clones and truncates the underlying provider session up to any message, imports it into the same workspace, preserves attachments on all previous messages in the conversation, and keeps your currently selected harness, model, permissions mode, thinking level, and provider options.
 
 ## Native chat forking
 
@@ -24,7 +24,7 @@ No accounts, tokens, or external tools are required. Requires Paseo 0.20.3 or la
 
 Supported providers:
 
-- Antigravity (clones and truncates `~/.gemini/antigravity-cli/conversations/<sessionId>.db` and copies `.user_uploaded` attachments if present)
+- Antigravity (clones and truncates `~/.gemini/antigravity-cli/conversations/<sessionId>.db` and copies `.user_uploaded` attachments from both default and shadow Antigravity brain directories)
 - OpenCode (forks via the local OpenCode v2 HTTP service discovered from `service.json` or `PASEO_OPENCODE_SERVER_URL`, with direct SQLite fallback for `~/.local/share/opencode/opencode.db` v2 and v1 schemas; uses native Paseo rewind on active v2 chats with automatic Forkly fallback)
 - Pi (walks the active `parentId` branch of `~/.pi/agent/sessions/*/*.jsonl` and drops unfinished trailing tool calls; uses native Paseo rewind on active chats with automatic Forkly fallback)
 - Codex (clones and truncates rollout JSONL files from `~/.codex/sessions`, `archived_sessions`, and Paseo account-switcher Codex homes)
@@ -34,6 +34,6 @@ Supported providers:
 
 Forkly runs locally on the daemon host and makes no external network requests. Its build step runs `npm ci --omit=dev --ignore-scripts` to install `@getpaseo/client`.
 
-To inspect full live agent settings, import cloned sessions, create clean rewound sessions on message 1, mirror model, mode, thinking option, and provider options (including syncing live settings after a native rewind via `fork.sync_settings`), and delete the replaced pre-rewind Paseo agent without leaving an archived copy (operations the plugin SDK does not expose directly), the server handler reads `config.json` and `local-credential` from `$PASEO_HOME` and connects to the local daemon endpoint. Agent deletion is strictly scoped to the specific source agent ID that `fork.rewind` just replaced. For OpenCode, the server reads the loopback URL and local password from `$XDG_STATE_HOME/opencode/service.json` (or `PASEO_OPENCODE_SERVER_URL`) to call the local OpenCode session fork API, falling back to local SQLite if no service is reachable. Forked and rewound sessions continue talking to the same model provider as the source chat.
+To inspect full live agent settings, import cloned sessions, create clean rewound sessions on message 1, mirror model, mode, thinking option, and provider options (including syncing live settings after a native rewind via `fork.sync_settings`), and delete the replaced pre-rewind Paseo agent without leaving an archived copy (operations the plugin SDK does not expose directly), the server handler reads `config.json` and `local-credential` from `$PASEO_HOME` and connects to the local daemon endpoint. After importing a cloned session, the server also restores Paseo-persisted image and attachment metadata onto the newly imported agent's `user_message` rows in `$PASEO_HOME/paseo.db` so attachments on earlier conversation messages remain visible after forking and rewinding. Agent deletion is strictly scoped to the specific source agent ID that `fork.rewind` just replaced. For OpenCode, the server reads the loopback URL and local password from `$XDG_STATE_HOME/opencode/service.json` (or `PASEO_OPENCODE_SERVER_URL`) to call the local OpenCode session fork API, falling back to local SQLite if no service is reachable. Forked and rewound sessions continue talking to the same model provider as the source chat.
 
 The built-in fork icon, rewind menu, attachment restoration, and live control capture integrations rely on Paseo's internal component props and shared `react/jsx-runtime` (plus DOM capture on desktop and web). If a future Paseo release changes those internals, Paseo falls back cleanly to its default behavior and `/forkly` continues to work.
