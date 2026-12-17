@@ -37,6 +37,7 @@ import {
   findCodexRollout,
   findPiSessionFile,
   findPreResetBackup,
+  type OpenCodePreResetBackup,
 } from "./forkers";
 import { withLocalDaemon } from "./local-daemon";
 
@@ -1131,6 +1132,350 @@ function sqliteTableExists(db: DatabaseSync, tableName: string): boolean {
   return Boolean(row);
 }
 
+function parseOpenCodeV2Turns(
+  msgs: ReadonlyArray<{ id: string; type: string; time_created: number; data: string }>,
+  partRows: ReadonlyArray<{ message_id: string; type: string; data: string }>,
+): NativeTurnStats[] {
+  if (msgs.length === 0) return [];
+  const partsByMsg = new Map<string, Array<{ type: string; data: Record<string, unknown> }>>();
+  for (const pr of partRows) {
+    try {
+      const parsed = JSON.parse(pr.data) as Record<string, unknown>;
+      const list = partsByMsg.get(pr.message_id) ?? [];
+      list.push({ type: pr.type, data: parsed });
+      partsByMsg.set(pr.message_id, list);
+    } catch {
+      // Ignore malformed part row.
+    }
+  }
+
+  const hasIdle = msgs.some((m) => m.type === "idle");
+  interface OcTurnAcc {
+    userId?: string;
+    userText: string;
+    startedAtMs: number | null;
+    steps: Array<{ id: string; data: Record<string, unknown> }>;
+  }
+  const grouped: OcTurnAcc[] = [];
+  let cur: OcTurnAcc | null = null;
+  for (const m of msgs) {
+    let data: Record<string, unknown> = {};
+    try {
+      data = JSON.parse(m.data) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (m.type === "user" && (!hasIdle || !cur)) {
+      const time = data.time as { created?: unknown } | undefined;
+      cur = {
+        userId: m.id,
+        userText: typeof data.text === "string" ? data.text : "",
+        startedAtMs: numOrNull(time?.created) ?? numOrNull(m.time_created),
+        steps: [],
+      };
+      grouped.push(cur);
+    } else if (m.type === "assistant" && cur) {
+      cur.steps.push({ id: m.id, data });
+    } else if (m.type === "idle") {
+      cur = null;
+    }
+  }
+
+  const turns: NativeTurnStats[] = [];
+  for (let t = 0; t < grouped.length; t += 1) {
+    const g = grouped[t]!;
+    let modelMs = 0;
+    let hasModelMs = false;
+    const toolIntervals: Array<[number, number]> = [];
+    let ttftSum = 0;
+    let ttftCount = 0;
+    let inTok = 0;
+    let outTok = 0;
+    let crTok = 0;
+    let cwTok = 0;
+    let hasUsage = false;
+    let firstStepPromptTokens: number | null = null;
+    let lastStepContextTokens: number | null = null;
+    let lastStepCacheHitPct: number | null = null;
+    let costUsd = 0;
+    let hasCost = false;
+    let lastEndMs: number | null = null;
+    let model: string | null = null;
+    let effort: string | null = null;
+
+    for (const st of g.steps) {
+      const time = st.data.time as { created?: unknown; firstToken?: unknown; completed?: unknown } | undefined;
+      const created = numOrNull(time?.created);
+      const firstToken = numOrNull(time?.firstToken);
+      const completed = numOrNull(time?.completed);
+      if (completed !== null && (lastEndMs === null || completed > lastEndMs)) {
+        lastEndMs = completed;
+      }
+      const stepToolIntervals: Array<[number, number]> = [];
+      for (const part of partsByMsg.get(st.id) ?? []) {
+        if (part.type !== "tool") continue;
+        const pTime = part.data.time as { ran?: unknown; completed?: unknown } | undefined;
+        const ran = numOrNull(pTime?.ran);
+        const ended = numOrNull(pTime?.completed);
+        if (ran !== null && ended !== null && ended >= ran) {
+          stepToolIntervals.push([ran, ended]);
+          toolIntervals.push([ran, ended]);
+        }
+      }
+      const stepToolMs = totalIntervalsMs(stepToolIntervals);
+      if (created !== null && completed !== null && completed >= created) {
+        modelMs += Math.max(0, completed - created - stepToolMs);
+        hasModelMs = true;
+        if (firstToken !== null && firstToken > created && firstToken <= completed) {
+          ttftSum += firstToken - created;
+          ttftCount += 1;
+        }
+      }
+
+      const mObj = st.data.model as { id?: unknown; variant?: unknown } | undefined;
+      if (typeof mObj?.id === "string" && mObj.id) model = mObj.id;
+      if (typeof mObj?.variant === "string") effort = normalizeEffortTag(mObj.variant);
+
+      const tok = st.data.tokens as {
+        input?: unknown;
+        output?: unknown;
+        reasoning?: unknown;
+        cache?: { read?: unknown; write?: unknown };
+      } | undefined;
+      if (tok && typeof tok === "object") {
+        const uIn = numOrNull(tok.input);
+        const uOut = numOrNull(tok.output);
+        if (uIn !== null && uOut !== null) {
+          hasUsage = true;
+          const sOut = uOut + (numOrNull(tok.reasoning) ?? 0);
+          const sCR = numOrNull(tok.cache?.read) ?? 0;
+          const sCW = numOrNull(tok.cache?.write) ?? 0;
+          inTok += uIn;
+          outTok += sOut;
+          crTok += sCR;
+          cwTok += sCW;
+          const stepPrompt = uIn + sCR + sCW;
+          const stepContext = stepPrompt + sOut;
+          if (firstStepPromptTokens === null && stepPrompt > 0) {
+            firstStepPromptTokens = stepPrompt;
+          }
+          if (stepContext > 0) {
+            lastStepContextTokens = stepContext;
+          }
+          const stepCachePct = computeCacheHitPercent({ input: uIn, cacheRead: sCR, cacheWrite: sCW });
+          if (stepCachePct !== null) {
+            lastStepCacheHitPct = stepCachePct;
+          }
+        }
+      }
+      const c = numOrNull(st.data.cost);
+      if (c !== null && c > 0) {
+        costUsd += c;
+        hasCost = true;
+      }
+    }
+
+    const toolMs = toolIntervals.length > 0 ? totalIntervalsMs(toolIntervals) : null;
+    const elapsedMs =
+      g.startedAtMs !== null && lastEndMs !== null && lastEndMs >= g.startedAtMs
+        ? lastEndMs - g.startedAtMs
+        : null;
+
+    turns.push({
+      turnIndex: t,
+      userText: g.userText,
+      userMessageId: g.userId,
+      startedAtMs: g.startedAtMs,
+      endedAtMs: lastEndMs,
+      hasOutput: g.steps.length > 0,
+      lastStepContextTokens,
+      firstStepPromptTokens,
+      lastStepCacheHitPct,
+      data: {
+        model,
+        effort,
+        elapsedMs,
+        modelMs: hasModelMs ? modelMs : null,
+        toolMs,
+        ttftMs: ttftCount > 0 ? ttftSum / ttftCount : null,
+        ttftCount: ttftCount > 0 ? ttftCount : null,
+        steps: g.steps.length > 0 ? g.steps.length : null,
+        inputTokens: hasUsage ? inTok : null,
+        outputTokens: hasUsage ? outTok : null,
+        cacheReadTokens: hasUsage ? crTok : null,
+        cacheWriteTokens: hasUsage ? cwTok : null,
+        costUsd: hasCost ? costUsd : null,
+      },
+    });
+  }
+  return turns;
+}
+
+function parseOpenCodeV1Turns(
+  msgs: ReadonlyArray<{ id: string; time_created: number; data: string }>,
+  partRows: ReadonlyArray<{ message_id: string; data: string }>,
+): NativeTurnStats[] {
+  if (msgs.length === 0) return [];
+  const partsByMsg = new Map<string, Array<Record<string, unknown>>>();
+  for (const pr of partRows) {
+    try {
+      const parsed = JSON.parse(pr.data) as Record<string, unknown>;
+      const list = partsByMsg.get(pr.message_id) ?? [];
+      list.push(parsed);
+      partsByMsg.set(pr.message_id, list);
+    } catch {
+      // Ignore malformed part row.
+    }
+  }
+
+  interface V1Turn {
+    userId: string;
+    userText: string;
+    startedAtMs: number | null;
+    steps: Array<{ id: string; data: Record<string, unknown> }>;
+  }
+  const grouped: V1Turn[] = [];
+  let cur: V1Turn | null = null;
+  for (const m of msgs) {
+    let data: Record<string, unknown> = {};
+    try {
+      data = JSON.parse(m.data) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (data.role === "user") {
+      const textParts = (partsByMsg.get(m.id) ?? [])
+        .filter((p) => p.type === "text" && typeof p.text === "string")
+        .map((p) => p.text as string)
+        .join("\n");
+      const time = data.time as { created?: unknown } | undefined;
+      cur = {
+        userId: m.id,
+        userText: textParts,
+        startedAtMs: numOrNull(time?.created) ?? numOrNull(m.time_created),
+        steps: [],
+      };
+      grouped.push(cur);
+    } else if (data.role === "assistant" && cur) {
+      cur.steps.push({ id: m.id, data });
+    }
+  }
+
+  const turns: NativeTurnStats[] = [];
+  for (let t = 0; t < grouped.length; t += 1) {
+    const g = grouped[t]!;
+    let modelMs = 0;
+    let hasModelMs = false;
+    const toolIntervals: Array<[number, number]> = [];
+    let inTok = 0;
+    let outTok = 0;
+    let crTok = 0;
+    let cwTok = 0;
+    let hasUsage = false;
+    let firstStepPromptTokens: number | null = null;
+    let lastStepContextTokens: number | null = null;
+    let lastStepCacheHitPct: number | null = null;
+    let costUsd = 0;
+    let hasCost = false;
+    let lastEndMs: number | null = null;
+    let model: string | null = null;
+    let effort: string | null = null;
+
+    for (const st of g.steps) {
+      const time = st.data.time as { created?: unknown; completed?: unknown } | undefined;
+      const created = numOrNull(time?.created);
+      const completed = numOrNull(time?.completed);
+      if (completed !== null && (lastEndMs === null || completed > lastEndMs)) lastEndMs = completed;
+      const stepToolIntervals: Array<[number, number]> = [];
+      for (const part of partsByMsg.get(st.id) ?? []) {
+        if (part.type !== "tool") continue;
+        const stateTime = (part.state as { time?: { start?: unknown; end?: unknown } } | undefined)?.time;
+        const ran = numOrNull(stateTime?.start);
+        const ended = numOrNull(stateTime?.end);
+        if (ran !== null && ended !== null && ended >= ran) {
+          stepToolIntervals.push([ran, ended]);
+          toolIntervals.push([ran, ended]);
+        }
+      }
+      const stepToolMs = totalIntervalsMs(stepToolIntervals);
+      if (created !== null && completed !== null && completed >= created) {
+        modelMs += Math.max(0, completed - created - stepToolMs);
+        hasModelMs = true;
+      }
+      if (typeof st.data.modelID === "string" && st.data.modelID) model = st.data.modelID;
+      if (typeof st.data.variant === "string") effort = normalizeEffortTag(st.data.variant);
+      const tok = st.data.tokens as {
+        input?: unknown;
+        output?: unknown;
+        reasoning?: unknown;
+        cache?: { read?: unknown; write?: unknown };
+      } | undefined;
+      if (tok) {
+        const uIn = numOrNull(tok.input);
+        const uOut = numOrNull(tok.output);
+        if (uIn !== null && uOut !== null) {
+          hasUsage = true;
+          const sOut = uOut + (numOrNull(tok.reasoning) ?? 0);
+          const sCR = numOrNull(tok.cache?.read) ?? 0;
+          const sCW = numOrNull(tok.cache?.write) ?? 0;
+          inTok += uIn;
+          outTok += sOut;
+          crTok += sCR;
+          cwTok += sCW;
+          const stepPrompt = uIn + sCR + sCW;
+          const stepContext = stepPrompt + sOut;
+          if (firstStepPromptTokens === null && stepPrompt > 0) {
+            firstStepPromptTokens = stepPrompt;
+          }
+          if (stepContext > 0) {
+            lastStepContextTokens = stepContext;
+          }
+          const stepCachePct = computeCacheHitPercent({ input: uIn, cacheRead: sCR, cacheWrite: sCW });
+          if (stepCachePct !== null) {
+            lastStepCacheHitPct = stepCachePct;
+          }
+        }
+      }
+      const c = numOrNull(st.data.cost);
+      if (c !== null && c > 0) {
+        costUsd += c;
+        hasCost = true;
+      }
+    }
+
+    const toolMs = toolIntervals.length > 0 ? totalIntervalsMs(toolIntervals) : null;
+    const elapsedMs =
+      g.startedAtMs !== null && lastEndMs !== null && lastEndMs >= g.startedAtMs
+        ? lastEndMs - g.startedAtMs
+        : null;
+    turns.push({
+      turnIndex: t,
+      userText: g.userText,
+      userMessageId: g.userId,
+      startedAtMs: g.startedAtMs,
+      endedAtMs: lastEndMs,
+      hasOutput: g.steps.length > 0,
+      lastStepContextTokens,
+      firstStepPromptTokens,
+      lastStepCacheHitPct,
+      data: {
+        model,
+        effort,
+        elapsedMs,
+        modelMs: hasModelMs ? modelMs : null,
+        toolMs,
+        steps: g.steps.length > 0 ? g.steps.length : null,
+        inputTokens: hasUsage ? inTok : null,
+        outputTokens: hasUsage ? outTok : null,
+        cacheReadTokens: hasUsage ? crTok : null,
+        cacheWriteTokens: hasUsage ? cwTok : null,
+        costUsd: hasCost ? costUsd : null,
+      },
+    });
+  }
+  return turns;
+}
+
 function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
   const dataHome = process.env.XDG_DATA_HOME ?? path.join(homedir(), ".local", "share");
   const dbPath = path.join(dataHome, "opencode", "opencode.db");
@@ -1143,7 +1488,7 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    const turns: NativeTurnStats[] = [];
+    let turns: NativeTurnStats[] = [];
 
     if (sqliteTableExists(db, "session_message")) {
       const msgs = db
@@ -1153,181 +1498,12 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
         .all(sessionId) as Array<{ id: string; type: string; time_created: number; data: string }>;
 
       if (msgs.length > 0) {
-        const partsByMsg = new Map<string, Array<{ type: string; data: Record<string, unknown> }>>();
-        if (sqliteTableExists(db, "session_part")) {
-          const partRows = db
-            .prepare("SELECT message_id, type, data FROM session_part WHERE session_id = ? ORDER BY ordinal ASC")
-            .all(sessionId) as Array<{ message_id: string; type: string; data: string }>;
-          for (const pr of partRows) {
-            try {
-              const parsed = JSON.parse(pr.data) as Record<string, unknown>;
-              const list = partsByMsg.get(pr.message_id) ?? [];
-              list.push({ type: pr.type, data: parsed });
-              partsByMsg.set(pr.message_id, list);
-            } catch {
-              // Ignore malformed part row.
-            }
-          }
-        }
-
-        const hasIdle = msgs.some((m) => m.type === "idle");
-        interface OcTurnAcc {
-          userId?: string;
-          userText: string;
-          startedAtMs: number | null;
-          steps: Array<{ id: string; data: Record<string, unknown> }>;
-        }
-        const grouped: OcTurnAcc[] = [];
-        let cur: OcTurnAcc | null = null;
-        for (const m of msgs) {
-          let data: Record<string, unknown> = {};
-          try {
-            data = JSON.parse(m.data) as Record<string, unknown>;
-          } catch {
-            continue;
-          }
-          if (m.type === "user" && (!hasIdle || !cur)) {
-            const time = data.time as { created?: unknown } | undefined;
-            cur = {
-              userId: m.id,
-              userText: typeof data.text === "string" ? data.text : "",
-              startedAtMs: numOrNull(time?.created) ?? numOrNull(m.time_created),
-              steps: [],
-            };
-            grouped.push(cur);
-          } else if (m.type === "assistant" && cur) {
-            cur.steps.push({ id: m.id, data });
-          } else if (m.type === "idle") {
-            cur = null;
-          }
-        }
-
-        for (let t = 0; t < grouped.length; t += 1) {
-          const g = grouped[t]!;
-          let modelMs = 0;
-          let hasModelMs = false;
-          const toolIntervals: Array<[number, number]> = [];
-          let ttftSum = 0;
-          let ttftCount = 0;
-          let inTok = 0;
-          let outTok = 0;
-          let crTok = 0;
-          let cwTok = 0;
-          let hasUsage = false;
-          let firstStepPromptTokens: number | null = null;
-          let lastStepContextTokens: number | null = null;
-          let lastStepCacheHitPct: number | null = null;
-          let costUsd = 0;
-          let hasCost = false;
-          let lastEndMs: number | null = null;
-          let model: string | null = null;
-          let effort: string | null = null;
-
-          for (const st of g.steps) {
-            const time = st.data.time as { created?: unknown; firstToken?: unknown; completed?: unknown } | undefined;
-            const created = numOrNull(time?.created);
-            const firstToken = numOrNull(time?.firstToken);
-            const completed = numOrNull(time?.completed);
-            if (completed !== null && (lastEndMs === null || completed > lastEndMs)) {
-              lastEndMs = completed;
-            }
-            const stepToolIntervals: Array<[number, number]> = [];
-            for (const part of partsByMsg.get(st.id) ?? []) {
-              if (part.type !== "tool") continue;
-              const pTime = part.data.time as { ran?: unknown; completed?: unknown } | undefined;
-              const ran = numOrNull(pTime?.ran);
-              const ended = numOrNull(pTime?.completed);
-              if (ran !== null && ended !== null && ended >= ran) {
-                stepToolIntervals.push([ran, ended]);
-                toolIntervals.push([ran, ended]);
-              }
-            }
-            const stepToolMs = totalIntervalsMs(stepToolIntervals);
-            if (created !== null && completed !== null && completed >= created) {
-              modelMs += Math.max(0, completed - created - stepToolMs);
-              hasModelMs = true;
-              if (firstToken !== null && firstToken > created && firstToken <= completed) {
-                ttftSum += firstToken - created;
-                ttftCount += 1;
-              }
-            }
-
-            const mObj = st.data.model as { id?: unknown; variant?: unknown } | undefined;
-            if (typeof mObj?.id === "string" && mObj.id) model = mObj.id;
-            if (typeof mObj?.variant === "string") effort = normalizeEffortTag(mObj.variant);
-
-            const tok = st.data.tokens as {
-              input?: unknown;
-              output?: unknown;
-              reasoning?: unknown;
-              cache?: { read?: unknown; write?: unknown };
-            } | undefined;
-            if (tok && typeof tok === "object") {
-              const uIn = numOrNull(tok.input);
-              const uOut = numOrNull(tok.output);
-              if (uIn !== null && uOut !== null) {
-                hasUsage = true;
-                const sOut = uOut + (numOrNull(tok.reasoning) ?? 0);
-                const sCR = numOrNull(tok.cache?.read) ?? 0;
-                const sCW = numOrNull(tok.cache?.write) ?? 0;
-                inTok += uIn;
-                outTok += sOut;
-                crTok += sCR;
-                cwTok += sCW;
-                const stepPrompt = uIn + sCR + sCW;
-                const stepContext = stepPrompt + sOut;
-                if (firstStepPromptTokens === null && stepPrompt > 0) {
-                  firstStepPromptTokens = stepPrompt;
-                }
-                if (stepContext > 0) {
-                  lastStepContextTokens = stepContext;
-                }
-                const stepCachePct = computeCacheHitPercent({ input: uIn, cacheRead: sCR, cacheWrite: sCW });
-                if (stepCachePct !== null) {
-                  lastStepCacheHitPct = stepCachePct;
-                }
-              }
-            }
-            const c = numOrNull(st.data.cost);
-            if (c !== null && c > 0) {
-              costUsd += c;
-              hasCost = true;
-            }
-          }
-
-          const toolMs = toolIntervals.length > 0 ? totalIntervalsMs(toolIntervals) : null;
-          const elapsedMs =
-            g.startedAtMs !== null && lastEndMs !== null && lastEndMs >= g.startedAtMs
-              ? lastEndMs - g.startedAtMs
-              : null;
-
-          turns.push({
-            turnIndex: t,
-            userText: g.userText,
-            userMessageId: g.userId,
-            startedAtMs: g.startedAtMs,
-            endedAtMs: lastEndMs,
-            hasOutput: g.steps.length > 0,
-            lastStepContextTokens,
-            firstStepPromptTokens,
-            lastStepCacheHitPct,
-            data: {
-              model,
-              effort,
-              elapsedMs,
-              modelMs: hasModelMs ? modelMs : null,
-              toolMs,
-              ttftMs: ttftCount > 0 ? ttftSum / ttftCount : null,
-              ttftCount: ttftCount > 0 ? ttftCount : null,
-              steps: g.steps.length > 0 ? g.steps.length : null,
-              inputTokens: hasUsage ? inTok : null,
-              outputTokens: hasUsage ? outTok : null,
-              cacheReadTokens: hasUsage ? crTok : null,
-              cacheWriteTokens: hasUsage ? cwTok : null,
-              costUsd: hasCost ? costUsd : null,
-            },
-          });
-        }
+        const partRows = sqliteTableExists(db, "session_part")
+          ? (db
+              .prepare("SELECT message_id, type, data FROM session_part WHERE session_id = ? ORDER BY ordinal ASC")
+              .all(sessionId) as Array<{ message_id: string; type: string; data: string }>)
+          : [];
+        turns = parseOpenCodeV2Turns(msgs, partRows);
       }
     }
 
@@ -1336,167 +1512,13 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
       const msgs = db
         .prepare("SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC")
         .all(sessionId) as Array<{ id: string; time_created: number; data: string }>;
-      const partsByMsg = new Map<string, Array<Record<string, unknown>>>();
-      if (msgs.length > 0 && sqliteTableExists(db, "part")) {
-        const partRows = db
-          .prepare("SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC")
-          .all(sessionId) as Array<{ message_id: string; data: string }>;
-        for (const pr of partRows) {
-          try {
-            const parsed = JSON.parse(pr.data) as Record<string, unknown>;
-            const list = partsByMsg.get(pr.message_id) ?? [];
-            list.push(parsed);
-            partsByMsg.set(pr.message_id, list);
-          } catch {
-            // Ignore malformed part row.
-          }
-        }
-      }
-
-      interface V1Turn {
-        userId: string;
-        userText: string;
-        startedAtMs: number | null;
-        steps: Array<{ id: string; data: Record<string, unknown> }>;
-      }
-      const grouped: V1Turn[] = [];
-      let cur: V1Turn | null = null;
-      for (const m of msgs) {
-        let data: Record<string, unknown> = {};
-        try {
-          data = JSON.parse(m.data) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (data.role === "user") {
-          const textParts = (partsByMsg.get(m.id) ?? [])
-            .filter((p) => p.type === "text" && typeof p.text === "string")
-            .map((p) => p.text as string)
-            .join("\n");
-          const time = data.time as { created?: unknown } | undefined;
-          cur = {
-            userId: m.id,
-            userText: textParts,
-            startedAtMs: numOrNull(time?.created) ?? numOrNull(m.time_created),
-            steps: [],
-          };
-          grouped.push(cur);
-        } else if (data.role === "assistant" && cur) {
-          cur.steps.push({ id: m.id, data });
-        }
-      }
-
-      for (let t = 0; t < grouped.length; t += 1) {
-        const g = grouped[t]!;
-        let modelMs = 0;
-        let hasModelMs = false;
-        const toolIntervals: Array<[number, number]> = [];
-        let inTok = 0;
-        let outTok = 0;
-        let crTok = 0;
-        let cwTok = 0;
-        let hasUsage = false;
-        let firstStepPromptTokens: number | null = null;
-        let lastStepContextTokens: number | null = null;
-        let lastStepCacheHitPct: number | null = null;
-        let costUsd = 0;
-        let hasCost = false;
-        let lastEndMs: number | null = null;
-        let model: string | null = null;
-        let effort: string | null = null;
-
-        for (const st of g.steps) {
-          const time = st.data.time as { created?: unknown; completed?: unknown } | undefined;
-          const created = numOrNull(time?.created);
-          const completed = numOrNull(time?.completed);
-          if (completed !== null && (lastEndMs === null || completed > lastEndMs)) lastEndMs = completed;
-          const stepToolIntervals: Array<[number, number]> = [];
-          for (const part of partsByMsg.get(st.id) ?? []) {
-            if (part.type !== "tool") continue;
-            const stateTime = (part.state as { time?: { start?: unknown; end?: unknown } } | undefined)?.time;
-            const ran = numOrNull(stateTime?.start);
-            const ended = numOrNull(stateTime?.end);
-            if (ran !== null && ended !== null && ended >= ran) {
-              stepToolIntervals.push([ran, ended]);
-              toolIntervals.push([ran, ended]);
-            }
-          }
-          const stepToolMs = totalIntervalsMs(stepToolIntervals);
-          if (created !== null && completed !== null && completed >= created) {
-            modelMs += Math.max(0, completed - created - stepToolMs);
-            hasModelMs = true;
-          }
-          if (typeof st.data.modelID === "string" && st.data.modelID) model = st.data.modelID;
-          if (typeof st.data.variant === "string") effort = normalizeEffortTag(st.data.variant);
-          const tok = st.data.tokens as {
-            input?: unknown;
-            output?: unknown;
-            reasoning?: unknown;
-            cache?: { read?: unknown; write?: unknown };
-          } | undefined;
-          if (tok) {
-            const uIn = numOrNull(tok.input);
-            const uOut = numOrNull(tok.output);
-            if (uIn !== null && uOut !== null) {
-              hasUsage = true;
-              const sOut = uOut + (numOrNull(tok.reasoning) ?? 0);
-              const sCR = numOrNull(tok.cache?.read) ?? 0;
-              const sCW = numOrNull(tok.cache?.write) ?? 0;
-              inTok += uIn;
-              outTok += sOut;
-              crTok += sCR;
-              cwTok += sCW;
-              const stepPrompt = uIn + sCR + sCW;
-              const stepContext = stepPrompt + sOut;
-              if (firstStepPromptTokens === null && stepPrompt > 0) {
-                firstStepPromptTokens = stepPrompt;
-              }
-              if (stepContext > 0) {
-                lastStepContextTokens = stepContext;
-              }
-              const stepCachePct = computeCacheHitPercent({ input: uIn, cacheRead: sCR, cacheWrite: sCW });
-              if (stepCachePct !== null) {
-                lastStepCacheHitPct = stepCachePct;
-              }
-            }
-          }
-          const c = numOrNull(st.data.cost);
-          if (c !== null && c > 0) {
-            costUsd += c;
-            hasCost = true;
-          }
-        }
-
-        const toolMs = toolIntervals.length > 0 ? totalIntervalsMs(toolIntervals) : null;
-        const elapsedMs =
-          g.startedAtMs !== null && lastEndMs !== null && lastEndMs >= g.startedAtMs
-            ? lastEndMs - g.startedAtMs
-            : null;
-        turns.push({
-          turnIndex: t,
-          userText: g.userText,
-          userMessageId: g.userId,
-          startedAtMs: g.startedAtMs,
-          endedAtMs: lastEndMs,
-          hasOutput: g.steps.length > 0,
-          lastStepContextTokens,
-          firstStepPromptTokens,
-          lastStepCacheHitPct,
-          data: {
-            model,
-            effort,
-            elapsedMs,
-            modelMs: hasModelMs ? modelMs : null,
-            toolMs,
-            steps: g.steps.length > 0 ? g.steps.length : null,
-            inputTokens: hasUsage ? inTok : null,
-            outputTokens: hasUsage ? outTok : null,
-            cacheReadTokens: hasUsage ? crTok : null,
-            cacheWriteTokens: hasUsage ? cwTok : null,
-            costUsd: hasCost ? costUsd : null,
-          },
-        });
-      }
+      const partRows =
+        msgs.length > 0 && sqliteTableExists(db, "part")
+          ? (db
+              .prepare("SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC")
+              .all(sessionId) as Array<{ message_id: string; data: string }>)
+          : [];
+      turns = parseOpenCodeV1Turns(msgs, partRows);
     }
 
     setCached(cacheKey, sig, turns);
@@ -1509,6 +1531,52 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
     } catch {
       // Ignore close failure.
     }
+  }
+}
+
+async function readOpenCodeBackupTurns(backupPath: string): Promise<NativeTurnStats[]> {
+  if (!existsSync(backupPath)) return [];
+  const sig = getFileSignature(backupPath);
+  const cacheKey = `opencode-bak:${backupPath}`;
+  const cached = getCached(cacheKey, sig);
+  if (cached) return cached;
+
+  try {
+    const raw = await readFile(backupPath, "utf8");
+    const parsed = JSON.parse(raw) as OpenCodePreResetBackup;
+    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.messages)) return [];
+
+    let turns: NativeTurnStats[] = [];
+    if (parsed.schema === "v2") {
+      const msgs = parsed.messages.map((m) => ({
+        id: String(m.id ?? ""),
+        type: String(m.type ?? ""),
+        time_created: Number(m.time_created ?? 0),
+        data: String(m.data ?? "{}"),
+      }));
+      const parts = (parsed.parts ?? []).map((p) => ({
+        message_id: String(p.message_id ?? ""),
+        type: String(p.type ?? ""),
+        data: String(p.data ?? "{}"),
+      }));
+      turns = parseOpenCodeV2Turns(msgs, parts);
+    } else if (parsed.schema === "v1") {
+      const msgs = parsed.messages.map((m) => ({
+        id: String(m.id ?? ""),
+        time_created: Number(m.time_created ?? 0),
+        data: String(m.data ?? "{}"),
+      }));
+      const parts = (parsed.parts ?? []).map((p) => ({
+        message_id: String(p.message_id ?? ""),
+        data: String(p.data ?? "{}"),
+      }));
+      turns = parseOpenCodeV1Turns(msgs, parts);
+    }
+
+    setCached(cacheKey, sig, turns);
+    return turns;
+  } catch {
+    return [];
   }
 }
 
@@ -1774,7 +1842,8 @@ async function readNativeSegmentSplitTurns(params: {
 
   if (provider === "opencode") {
     const live = readOpenCodeDbTurns(rawSessionId);
-    return { merged: live, live, backup: [] };
+    const backup = backupFile ? await readOpenCodeBackupTurns(backupFile) : [];
+    return { merged: mergeWithBackup(live, backup), live, backup };
   }
 
   if (provider === "pi") {

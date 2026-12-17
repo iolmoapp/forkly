@@ -993,10 +993,106 @@ function insertRowFromObject(
   db.prepare(`INSERT INTO "${table}" (${colList}) VALUES (${placeholders})`).run(...values);
 }
 
+export interface OpenCodePreResetBackup {
+  version: 1;
+  schema: "v2" | "v1";
+  sessionId: string;
+  backedUpAt: string;
+  session: Record<string, unknown>;
+  messages: Array<Record<string, unknown>>;
+  parts: Array<Record<string, unknown>>;
+  blobRefs: Array<Record<string, unknown>>;
+  instructionEntries: Array<Record<string, unknown>>;
+  instructionState: Record<string, unknown> | null;
+}
+
+function readOpenCodeSessionSnapshot(
+  db: DatabaseSync,
+  rawSessionId: string,
+): OpenCodePreResetBackup | null {
+  if (sqliteTableExists(db, "session_v2")) {
+    const session = db
+      .prepare("SELECT * FROM session_v2 WHERE id = ?")
+      .get(rawSessionId) as Record<string, unknown> | undefined;
+    if (session) {
+      const messages = sqliteTableExists(db, "session_message")
+        ? (db
+            .prepare("SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC")
+            .all(rawSessionId) as Array<Record<string, unknown>>)
+        : [];
+      const parts = sqliteTableExists(db, "session_part")
+        ? (db
+            .prepare("SELECT * FROM session_part WHERE session_id = ? ORDER BY ordinal ASC")
+            .all(rawSessionId) as Array<Record<string, unknown>>)
+        : [];
+      const blobRefs = sqliteTableExists(db, "blob_ref")
+        ? (db
+            .prepare("SELECT * FROM blob_ref WHERE session_id = ?")
+            .all(rawSessionId) as Array<Record<string, unknown>>)
+        : [];
+      const instructionEntries = sqliteTableExists(db, "instruction_entry")
+        ? (db
+            .prepare("SELECT * FROM instruction_entry WHERE session_id = ?")
+            .all(rawSessionId) as Array<Record<string, unknown>>)
+        : [];
+      const instructionState = sqliteTableExists(db, "instruction_state")
+        ? ((db
+            .prepare("SELECT * FROM instruction_state WHERE session_id = ?")
+            .get(rawSessionId) as Record<string, unknown> | undefined) ?? null)
+        : null;
+      return {
+        version: 1,
+        schema: "v2",
+        sessionId: rawSessionId,
+        backedUpAt: new Date().toISOString(),
+        session,
+        messages,
+        parts,
+        blobRefs,
+        instructionEntries,
+        instructionState,
+      };
+    }
+  }
+
+  if (sqliteTableExists(db, "session")) {
+    const session = db
+      .prepare("SELECT * FROM session WHERE id = ?")
+      .get(rawSessionId) as Record<string, unknown> | undefined;
+    if (session) {
+      const messages = sqliteTableExists(db, "message")
+        ? (db
+            .prepare("SELECT * FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC")
+            .all(rawSessionId) as Array<Record<string, unknown>>)
+        : [];
+      const parts = sqliteTableExists(db, "part")
+        ? (db
+            .prepare("SELECT * FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC")
+            .all(rawSessionId) as Array<Record<string, unknown>>)
+        : [];
+      return {
+        version: 1,
+        schema: "v1",
+        sessionId: rawSessionId,
+        backedUpAt: new Date().toISOString(),
+        session,
+        messages,
+        parts,
+        blobRefs: [],
+        instructionEntries: [],
+        instructionState: null,
+      };
+    }
+  }
+
+  return null;
+}
+
 function forkOpenCodeViaSqlite(
   sourceSessionId: string,
   cutoffTurn?: number,
   hint?: NativeCutoffHint,
+  backup?: OpenCodePreResetBackup | null,
 ): NativeForkResult {
   const dataHome = process.env.XDG_DATA_HOME ?? path.join(homedir(), ".local", "share");
   const dbPath = path.join(dataHome, "opencode", "opencode.db");
@@ -1011,14 +1107,19 @@ function forkOpenCodeViaSqlite(
       const now = Date.now();
 
       // OpenCode v2 schema (`session_v2`, `session_message`, `session_part`).
-      if (sqliteTableExists(db, "session_v2")) {
-        const srcSession = db
-          .prepare("SELECT * FROM session_v2 WHERE id = ?")
-          .get(sourceSessionId) as Record<string, unknown> | undefined;
+      const useV2Backup = backup?.schema === "v2";
+      if (sqliteTableExists(db, "session_v2") && (!backup || useV2Backup)) {
+        const srcSession = useV2Backup
+          ? backup.session
+          : (db
+              .prepare("SELECT * FROM session_v2 WHERE id = ?")
+              .get(sourceSessionId) as Record<string, unknown> | undefined);
         if (srcSession) {
-          const allMsgs = db
-            .prepare("SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC")
-            .all(sourceSessionId) as Array<Record<string, unknown>>;
+          const allMsgs = useV2Backup
+            ? backup.messages
+            : (db
+                .prepare("SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC")
+                .all(sourceSessionId) as Array<Record<string, unknown>>);
           const userMsgs = allMsgs.filter((m) => m.type === "user");
           const totalTurns = userMsgs.length;
           const nativeTurns: NativeTurnDescriptor[] = userMsgs.map((m) => ({ id: String(m.id) }));
@@ -1067,9 +1168,11 @@ function forkOpenCodeViaSqlite(
           }
 
           if (sqliteTableExists(db, "session_part")) {
-            const parts = db
-              .prepare("SELECT * FROM session_part WHERE session_id = ? ORDER BY ordinal ASC")
-              .all(sourceSessionId) as Array<Record<string, unknown>>;
+            const parts = useV2Backup
+              ? backup.parts
+              : (db
+                  .prepare("SELECT * FROM session_part WHERE session_id = ? ORDER BY ordinal ASC")
+                  .all(sourceSessionId) as Array<Record<string, unknown>>);
             for (const part of parts) {
               const mappedMsgId = msgIdMap.get(String(part.message_id));
               if (!mappedMsgId) continue;
@@ -1082,12 +1185,20 @@ function forkOpenCodeViaSqlite(
           }
 
           if (sqliteTableExists(db, "blob_ref")) {
-            const refs = db
-              .prepare("SELECT * FROM blob_ref WHERE session_id = ?")
-              .all(sourceSessionId) as Array<Record<string, unknown>>;
+            const refs = useV2Backup
+              ? backup.blobRefs
+              : (db
+                  .prepare("SELECT * FROM blob_ref WHERE session_id = ?")
+                  .all(sourceSessionId) as Array<Record<string, unknown>>);
+            const hasBlobTable = sqliteTableExists(db, "blob");
             for (const ref of refs) {
               const mappedMsgId = msgIdMap.get(String(ref.message_id));
               if (!mappedMsgId) continue;
+              if (useV2Backup && hasBlobTable && typeof ref.hash === "string") {
+                // Skip orphaned blob references if OpenCode pruned the underlying blob after reset.
+                const blobExists = db.prepare("SELECT 1 FROM blob WHERE hash = ?").get(ref.hash);
+                if (!blobExists) continue;
+              }
               insertRowFromObject(db, "blob_ref", {
                 ...ref,
                 session_id: newSessionId,
@@ -1097,9 +1208,11 @@ function forkOpenCodeViaSqlite(
           }
 
           if (sqliteTableExists(db, "instruction_entry")) {
-            const entries = db
-              .prepare("SELECT * FROM instruction_entry WHERE session_id = ?")
-              .all(sourceSessionId) as Array<Record<string, unknown>>;
+            const entries = useV2Backup
+              ? backup.instructionEntries
+              : (db
+                  .prepare("SELECT * FROM instruction_entry WHERE session_id = ?")
+                  .all(sourceSessionId) as Array<Record<string, unknown>>);
             for (const entry of entries) {
               insertRowFromObject(db, "instruction_entry", {
                 ...entry,
@@ -1110,9 +1223,11 @@ function forkOpenCodeViaSqlite(
 
           const nextSeq = maxSeq + 1;
           if (sqliteTableExists(db, "instruction_state")) {
-            const st = db
-              .prepare("SELECT * FROM instruction_state WHERE session_id = ?")
-              .get(sourceSessionId) as Record<string, unknown> | undefined;
+            const st = useV2Backup
+              ? (backup.instructionState ?? undefined)
+              : (db
+                  .prepare("SELECT * FROM instruction_state WHERE session_id = ?")
+                  .get(sourceSessionId) as Record<string, unknown> | undefined);
             if (st) {
               insertRowFromObject(db, "instruction_state", {
                 ...st,
@@ -1137,14 +1252,19 @@ function forkOpenCodeViaSqlite(
       }
 
       // Legacy OpenCode v1 schema (`session`, `message`, `part`).
-      if (sqliteTableExists(db, "session")) {
-        const srcSession = db
-          .prepare("SELECT * FROM session WHERE id = ?")
-          .get(sourceSessionId) as Record<string, unknown> | undefined;
+      const useV1Backup = backup?.schema === "v1";
+      if (sqliteTableExists(db, "session") && (!backup || useV1Backup)) {
+        const srcSession = useV1Backup
+          ? backup.session
+          : (db
+              .prepare("SELECT * FROM session WHERE id = ?")
+              .get(sourceSessionId) as Record<string, unknown> | undefined);
         if (srcSession) {
-          const allMsgs = db
-            .prepare("SELECT * FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC")
-            .all(sourceSessionId) as Array<Record<string, unknown>>;
+          const allMsgs = useV1Backup
+            ? backup.messages
+            : (db
+                .prepare("SELECT * FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC")
+                .all(sourceSessionId) as Array<Record<string, unknown>>);
 
           const userIndices: number[] = [];
           for (let i = 0; i < allMsgs.length; i += 1) {
@@ -1201,9 +1321,11 @@ function forkOpenCodeViaSqlite(
           }
 
           if (sqliteTableExists(db, "part")) {
-            const parts = db
-              .prepare("SELECT * FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC")
-              .all(sourceSessionId) as Array<Record<string, unknown>>;
+            const parts = useV1Backup
+              ? backup.parts
+              : (db
+                  .prepare("SELECT * FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC")
+                  .all(sourceSessionId) as Array<Record<string, unknown>>);
             for (const part of parts) {
               const mappedMsgId = msgIdMap.get(String(part.message_id));
               if (!mappedMsgId) continue;
@@ -1236,6 +1358,19 @@ export async function forkOpenCodeSession(
   cutoffTurn?: number,
   hint?: NativeCutoffHint,
 ): Promise<NativeForkResult> {
+  if (hint?.overrideSourceFile && existsSync(hint.overrideSourceFile)) {
+    const raw = await readFile(hint.overrideSourceFile, "utf8");
+    const parsed = JSON.parse(raw) as OpenCodePreResetBackup;
+    if (
+      parsed &&
+      parsed.version === 1 &&
+      (parsed.schema === "v2" || parsed.schema === "v1") &&
+      parsed.session &&
+      Array.isArray(parsed.messages)
+    ) {
+      return forkOpenCodeViaSqlite(sourceSessionId, cutoffTurn, hint, parsed);
+    }
+  }
   const server = await discoverOpenCodeServer();
   if (server) {
     const viaHttp = await forkOpenCodeViaHttp(server, sourceSessionId, cutoffTurn, hint);
@@ -1995,7 +2130,8 @@ function getPaseoHome(): string {
 function getBackupFilePath(agentId: string, provider: string, rawSessionId: string): string {
   const safeAgent = agentId.replace(/[^a-zA-Z0-9._-]/g, "_");
   const safeSid = rawSessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const ext = provider === "antigravity" ? ".db" : ".jsonl";
+  const ext =
+    provider === "antigravity" ? ".db" : provider === "opencode" ? ".json" : ".jsonl";
   return path.join(getPaseoHome(), "plugin-data", "forkly", "backups", safeAgent, `${provider}_${safeSid}${ext}`);
 }
 
@@ -2004,7 +2140,6 @@ export function findPreResetBackup(
   provider: string,
   rawSessionId: string,
 ): string | undefined {
-  if (provider === "opencode") return undefined;
   const candidate = getBackupFilePath(agentId, provider, rawSessionId);
   return existsSync(candidate) ? candidate : undefined;
 }
@@ -2183,6 +2318,23 @@ export async function resetProviderSessionToEmpty(params: {
     const dataHome = process.env.XDG_DATA_HOME ?? path.join(homedir(), ".local", "share");
     const dbPath = path.join(dataHome, "opencode", "opencode.db");
     if (!existsSync(dbPath)) return false;
+
+    const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
+    if (!existsSync(bakPath)) {
+      const readDb = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+      let snapshot: OpenCodePreResetBackup | null = null;
+      try {
+        snapshot = readOpenCodeSessionSnapshot(readDb, rawSessionId);
+      } finally {
+        readDb.close();
+      }
+      if (!snapshot) return false;
+      // Save one-time pre-reset JSON snapshot atomically before deleting any rows.
+      await mkdir(path.dirname(bakPath), { recursive: true });
+      const tmp = `${bakPath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmp, `${JSON.stringify(snapshot)}\n`, { mode: 0o600 });
+      await rename(tmp, bakPath);
+    }
 
     const db = new DatabaseSync(dbPath, { timeout: 5000 });
     try {
