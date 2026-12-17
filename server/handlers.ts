@@ -23,6 +23,7 @@ import {
   setAgentContextAnchor,
 } from "./context-window";
 import {
+  extractAppendedTextAttachments,
   extractRawSessionId,
   findPreResetBackup,
   forkAntigravitySession,
@@ -33,11 +34,14 @@ import {
   loadStoredAgentPreviousSessions,
   patchStoredAgentTimestamps,
   preserveMultiHarnessTimeline,
+  readSourceTurnPromptMetadata,
   renameOpenCodeSessionBestEffort,
   restoreTimelineUserAttachments,
+  splitFlattenedTextAttachments,
   type AgentPersistenceLike,
   type NativeCutoffHint,
   type NativeForkResult,
+  type SourceTurnPromptMeta,
   type UserTurnAttachments,
 } from "./forkers";
 import { type LocalDaemon, withLocalDaemon } from "./local-daemon";
@@ -763,16 +767,22 @@ function extractSegmentUserAttachments(
   logicalTurns: readonly LogicalUserTurn[],
   segment: HarnessSegment,
   localTurnCount: number,
+  promptMetaBySeq?: ReadonlyMap<number, SourceTurnPromptMeta>,
 ): UserTurnAttachments[] {
   if (localTurnCount <= 0) return [];
   return logicalTurns
     .slice(segment.globalStartTurn - 1, segment.globalStartTurn - 1 + localTurnCount)
-    .map((turn) => ({
-      text: turn.text,
-      timestamp: turn.timestamp,
-      images: turn.images,
-      attachments: turn.attachments,
-    }));
+    .map((turn) => {
+      const meta = turn.seqStart !== undefined ? promptMetaBySeq?.get(turn.seqStart) : undefined;
+      return {
+        seqStart: turn.seqStart,
+        text: turn.text,
+        providerPromptText: meta?.providerPromptText ?? null,
+        timestamp: turn.timestamp,
+        images: turn.images,
+        attachments: turn.attachments,
+      };
+    });
 }
 
 function buildCutoffHint(
@@ -1108,6 +1118,7 @@ export async function forkAtTurn(
     previousSessions,
   );
   const sameAsLiveHarness = segment.provider === liveSelection.provider;
+  const promptMetaBySeq = readSourceTurnPromptMetadata(agentId);
   const importedId = await importAndMirrorAgent({
     provider: segment.provider,
     importSessionId: forkResult.importSessionId,
@@ -1122,7 +1133,12 @@ export async function forkAtTurn(
       ? { preserveHistoryFrom: { sourceAgentId: parent.id, switchSeq: segment.switchSeq } }
       : {}),
     ...(priorPreviousSessions.length > 0 ? { priorPreviousSessions } : {}),
-    sourceTurnAttachments: extractSegmentUserAttachments(logicalTurns, segment, localTurn),
+    sourceTurnAttachments: extractSegmentUserAttachments(
+      logicalTurns,
+      segment,
+      localTurn,
+      promptMetaBySeq,
+    ),
   });
 
   const cutoffMaxSeq = logicalTurns[resolvedCutoff - 1]?.seqEnd;
@@ -1168,9 +1184,28 @@ export async function rewindToMessage(
     rewoundText,
   });
 
+  const promptMetaBySeq = readSourceTurnPromptMetadata(agentId);
+  const matchedPromptMeta =
+    matchedTurn.seqStart !== undefined ? promptMetaBySeq.get(matchedTurn.seqStart) : undefined;
   const rewoundImages = matchedTurn.images;
-  const rewoundAttachments = matchedTurn.attachments;
-  const effectiveRewoundText = rewoundText || matchedTurn.text || "";
+  const rewoundAttachments = [...matchedTurn.attachments];
+  let effectiveRewoundText = rewoundText || matchedTurn.text || "";
+
+  if (rewoundAttachments.length === 0) {
+    const recoveredFromProvider = extractAppendedTextAttachments(
+      matchedTurn.text,
+      matchedPromptMeta?.providerPromptText,
+    );
+    if (recoveredFromProvider.length > 0) {
+      rewoundAttachments.push(...recoveredFromProvider);
+    } else if (effectiveRewoundText) {
+      const split = splitFlattenedTextAttachments(effectiveRewoundText);
+      if (split && split.attachments.length > 0) {
+        effectiveRewoundText = split.cleanText;
+        rewoundAttachments.push(...split.attachments);
+      }
+    }
+  }
 
   const inheritedTimestamps = extractInheritedTimestamps(parent);
   const keepTurns = rewoundTurn - 1;
@@ -1232,7 +1267,12 @@ export async function rewindToMessage(
         ? { preserveHistoryFrom: { sourceAgentId: parent.id, switchSeq: segment.switchSeq } }
         : {}),
       ...(priorPreviousSessions.length > 0 ? { priorPreviousSessions } : {}),
-      sourceTurnAttachments: extractSegmentUserAttachments(logicalTurns, segment, localTurn),
+      sourceTurnAttachments: extractSegmentUserAttachments(
+        logicalTurns,
+        segment,
+        localTurn,
+        promptMetaBySeq,
+      ),
     });
 
     const keptMaxSeq = logicalTurns[keepTurns - 1]?.seqEnd;

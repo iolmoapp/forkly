@@ -1249,10 +1249,185 @@ export async function forkOpenCodeSession(
 // ============================================================================
 
 export interface UserTurnAttachments {
+  seqStart?: number;
   text: string;
+  providerPromptText?: string | null;
   timestamp?: string | null;
   images: readonly Record<string, unknown>[];
   attachments: readonly Record<string, unknown>[];
+}
+
+export interface SourceTurnPromptMeta {
+  seqStart: number;
+  text: string;
+  providerPromptText: string | null;
+  timestamp: string | null;
+}
+
+const WORKSPACE_FILE_BLOCK_RE = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/;
+const QUOTED_MESSAGE_BLOCK_RE =
+  /^Quoted from (assistant message|user message|conversation)(?: \(@(quote-\d+)\))?:\n([\s\S]+)$/;
+const PROMPT_ATTACHMENT_BOUNDARY_RE =
+  /(?:^|\n\n)(?=Workspace file: |Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n)/g;
+
+function baseNameOfPath(rawPath: string): string {
+  const trimmed = rawPath.replace(/[\\/]+$/, "");
+  if (!trimmed) return rawPath || "/";
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? trimmed;
+}
+
+function buildQuotePreviewTitle(body: string, quoteRef: string | null): string {
+  const normalized = body.replace(/\s+/g, " ").replace(/"/g, "'").trim();
+  let preview = normalized || "Selected text";
+  if (preview.length > 28) {
+    const sliced = preview.slice(0, 27);
+    const lastSpace = sliced.lastIndexOf(" ");
+    const cut = lastSpace >= 15 ? sliced.slice(0, lastSpace) : sliced;
+    preview = `${cut.trimEnd()}…`;
+  }
+  const numMatch = quoteRef ? /^quote-(\d+)$/.exec(quoteRef) : null;
+  return numMatch ? `Quote #${numMatch[1]} · ${preview}` : preview;
+}
+
+function parseSingleAppendedTextAttachment(block: string): Record<string, unknown> | null {
+  const trimmed = block.trim();
+  if (!trimmed) return null;
+  const quoteMatch = QUOTED_MESSAGE_BLOCK_RE.exec(trimmed);
+  if (quoteMatch) {
+    const quoteRef = quoteMatch[2] ?? null;
+    const body = quoteMatch[3] ?? "";
+    return {
+      type: "text",
+      mimeType: "text/plain",
+      title: buildQuotePreviewTitle(body, quoteRef),
+      text: trimmed,
+    };
+  }
+  const wsMatch = WORKSPACE_FILE_BLOCK_RE.exec(trimmed);
+  if (wsMatch?.[1]) {
+    const wsPath = wsMatch[1].trim();
+    if (!wsPath) return null;
+    return {
+      type: "text",
+      mimeType: "text/plain",
+      title: baseNameOfPath(wsPath),
+      text: trimmed,
+    };
+  }
+  return null;
+}
+
+function parseAppendedTextAttachmentSuffix(suffix: string): Record<string, unknown>[] {
+  const trimmed = suffix.trim();
+  if (!trimmed) return [];
+  const starts: number[] = [];
+  PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PROMPT_ATTACHMENT_BOUNDARY_RE.exec(trimmed)) !== null) {
+    const blockStart = match.index + match[0].length;
+    starts.push(blockStart);
+    PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = blockStart + 1;
+  }
+  if (starts.length === 0 || starts[0] !== 0) return [];
+
+  const result: Record<string, unknown>[] = [];
+  for (let i = 0; i < starts.length; i += 1) {
+    const start = starts[i]!;
+    const end = i + 1 < starts.length ? starts[i + 1]! - 2 : trimmed.length;
+    const parsed = parseSingleAppendedTextAttachment(trimmed.slice(start, end));
+    if (!parsed) return [];
+    result.push(parsed);
+  }
+  return result;
+}
+
+/**
+ * Extracts workspace-file/folder and message-quote text attachments appended inside Paseo's
+ * `providerPromptText` beyond the clean `displayText`.
+ */
+export function extractAppendedTextAttachments(
+  displayText: string,
+  providerPromptText: string | null | undefined,
+): Record<string, unknown>[] {
+  if (!providerPromptText) return [];
+  const clean = displayText.trim();
+  const full = providerPromptText.trim();
+  if (!full || full === clean) return [];
+  if (!clean) return parseAppendedTextAttachmentSuffix(full);
+  const prefix = `${clean}\n\n`;
+  if (!full.startsWith(prefix)) return [];
+  return parseAppendedTextAttachmentSuffix(full.slice(prefix.length));
+}
+
+export function splitFlattenedTextAttachments(rawText: string): {
+  cleanText: string;
+  attachments: Record<string, unknown>[];
+} | null {
+  const full = rawText.trim();
+  if (!full) return null;
+  PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PROMPT_ATTACHMENT_BOUNDARY_RE.exec(full)) !== null) {
+    const blockStart = match.index + match[0].length;
+    const attachments = parseAppendedTextAttachmentSuffix(full.slice(blockStart));
+    if (attachments.length > 0) {
+      return {
+        cleanText: full.slice(0, match.index).trimEnd(),
+        attachments,
+      };
+    }
+    PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = blockStart + 1;
+  }
+  return null;
+}
+
+/** Reads source `user_message` rows from `$PASEO_HOME/paseo.db` to recover `providerPromptText`. */
+export function readSourceTurnPromptMetadata(sourceAgentId: string): Map<number, SourceTurnPromptMeta> {
+  const out = new Map<number, SourceTurnPromptMeta>();
+  const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
+  const dbPath = path.join(paseoHome, "paseo.db");
+  if (!existsSync(dbPath)) return out;
+
+  const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 3000 });
+  try {
+    const scope = db
+      .prepare("SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
+      .get(sourceAgentId) as { id?: number } | undefined;
+    if (!scope || typeof scope.id !== "number") return out;
+
+    const rows = db
+      .prepare(
+        "SELECT seq_start, row FROM timeline_rows WHERE scope_id = ? AND item_type = 'user_message' AND retired_by IS NULL ORDER BY seq_start ASC",
+      )
+      .all(scope.id) as Array<{ seq_start: number; row: string }>;
+
+    for (const raw of rows) {
+      try {
+        const parsed = JSON.parse(raw.row) as Record<string, unknown>;
+        const item = parsed.item as Record<string, unknown> | undefined;
+        if (!item || typeof item !== "object" || item.type !== "user_message") continue;
+        out.set(raw.seq_start, {
+          seqStart: raw.seq_start,
+          text: typeof item.text === "string" ? item.text : "",
+          providerPromptText:
+            typeof parsed.providerPromptText === "string" ? parsed.providerPromptText : null,
+          timestamp: typeof parsed.timestamp === "string" ? parsed.timestamp : null,
+        });
+      } catch {
+        // Skip malformed timeline row JSON.
+      }
+    }
+    return out;
+  } catch {
+    return out;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close error.
+    }
+  }
 }
 
 interface ParsedTargetUserRow {
@@ -1275,7 +1450,10 @@ function pairUserTurns(
   }
 
   // Monotonic text-based fallback if a provider skipped or inserted a turn on import.
-  const sourceNorms = sourceTurns.map((s) => normalizeTurnText(s.text));
+  const sourceNorms = sourceTurns.map((s) => ({
+    text: normalizeTurnText(s.text),
+    provider: normalizeTurnText(s.providerPromptText ?? ""),
+  }));
   const pairs: Array<{ source: UserTurnAttachments; target: ParsedTargetUserRow }> = [];
   let cursor = 0;
 
@@ -1286,17 +1464,22 @@ function pairUserTurns(
 
     if (tgtNorm.length > 0) {
       for (let i = cursor; i < sourceTurns.length; i += 1) {
-        if (sourceNorms[i] === tgtNorm) {
+        const src = sourceNorms[i]!;
+        if ((src.provider && src.provider === tgtNorm) || src.text === tgtNorm) {
           matchIdx = i;
           break;
         }
       }
       if (matchIdx === -1) {
         for (let i = cursor; i < sourceTurns.length; i += 1) {
-          const srcNorm = sourceNorms[i]!;
+          const src = sourceNorms[i]!;
+          const candidates = src.provider ? [src.provider, src.text] : [src.text];
           if (
-            (srcNorm.length >= 12 && tgtNorm.includes(srcNorm)) ||
-            (tgtNorm.length >= 12 && srcNorm.includes(tgtNorm))
+            candidates.some(
+              (c) =>
+                (c.length >= 12 && tgtNorm.includes(c)) ||
+                (tgtNorm.length >= 12 && c.includes(tgtNorm)),
+            )
           ) {
             matchIdx = i;
             break;
@@ -1305,7 +1488,7 @@ function pairUserTurns(
       }
     } else {
       for (let i = cursor; i < sourceTurns.length; i += 1) {
-        if (sourceNorms[i] === "") {
+        if (sourceNorms[i]!.text === "") {
           matchIdx = i;
           break;
         }
@@ -1322,19 +1505,16 @@ function pairUserTurns(
 }
 
 /**
- * Restores Paseo-persisted `item.images` (and `item.attachments` if present) onto imported
- * `user_message` rows in `$PASEO_HOME/paseo.db` because provider session importers omit Paseo
- * upload metadata. Leaves `text`, `messageId`, and `providerPromptText` untouched so provider
- * history reconciliation never diverges.
+ * Restores Paseo-persisted `item.images`, `item.attachments`, original timestamps, and clean
+ * `item.text` / `providerPromptText` separation onto imported `user_message` rows in
+ * `$PASEO_HOME/paseo.db` so text/folder/quote attachments never flatten into visible message text
+ * while provider history reconciliation (`row.providerPromptText ?? row.item.text`) stays exact.
  */
 export function restoreTimelineUserAttachments(
   targetAgentId: string,
   sourceTurns: readonly UserTurnAttachments[],
 ): number {
-  const hasAny = sourceTurns.some(
-    (t) => t.images.length > 0 || t.attachments.length > 0 || Boolean(t.timestamp),
-  );
-  if (!hasAny) return 0;
+  if (sourceTurns.length === 0) return 0;
 
   const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
   const dbPath = path.join(paseoHome, "paseo.db");
@@ -1406,6 +1586,47 @@ export function restoreTimelineUserAttachments(
           target.item.attachments = [...source.attachments];
           changed = true;
         }
+
+        // Separate Paseo's appended text attachments (`Workspace file:`, `Quoted from ...`) back into
+        // `providerPromptText` so imported bubbles show clean user text without breaking reconciliation.
+        const rawTargetText = typeof target.item.text === "string" ? target.item.text : "";
+        const hasTargetImages =
+          Array.isArray(target.item.images) && target.item.images.length > 0;
+        let resolvedCleanText: string | null = null;
+        if (rawTargetText && rawTargetText !== source.text) {
+          const srcProviderNorm = source.providerPromptText
+            ? normalizeTurnText(source.providerPromptText)
+            : "";
+          const matchesProviderPrompt = Boolean(
+            srcProviderNorm && srcProviderNorm === target.normText,
+          );
+          const startsWithSourcePrefix = Boolean(
+            source.text.trim().length > 0 &&
+              rawTargetText.trim().startsWith(`${source.text.trim()}\n\n`),
+          );
+          if (matchesProviderPrompt || startsWithSourcePrefix) {
+            resolvedCleanText = source.text;
+          }
+        }
+        if (resolvedCleanText === null && rawTargetText) {
+          const split = splitFlattenedTextAttachments(rawTargetText);
+          if (split && split.attachments.length > 0) {
+            resolvedCleanText = split.cleanText;
+          }
+        }
+        // Paseo's client drops user_message rows with empty text AND no images; only clean when safe.
+        if (
+          resolvedCleanText !== null &&
+          resolvedCleanText !== rawTargetText &&
+          (resolvedCleanText.trim().length > 0 || hasTargetImages)
+        ) {
+          if (typeof target.parsed.providerPromptText !== "string") {
+            target.parsed.providerPromptText = rawTargetText;
+          }
+          target.item.text = resolvedCleanText;
+          changed = true;
+        }
+
         if (source.timestamp && target.parsed.timestamp !== source.timestamp) {
           target.parsed.timestamp = source.timestamp;
           changed = true;

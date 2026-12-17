@@ -1,6 +1,6 @@
 {
   "name": "forkly",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "private": true,
   "description": "Native chat forking, universal message rewind & edit, and pinned Context Start across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
   "license": "MIT",

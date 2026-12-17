@@ -251,6 +251,25 @@ export function buildComposerAttachments(
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
       const att = raw as Record<string, unknown>;
       if (typeof att.type !== "string" || !att.type) continue;
+      // Restore workspace file/folder attachments as native `workspace_file` composer chips.
+      if (att.type === "text" && typeof att.text === "string") {
+        const wsMatch = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/.exec(att.text.trim());
+        if (wsMatch?.[1]) {
+          const wsPath = wsMatch[1].trim();
+          const startLine = wsMatch[2] ? Number(wsMatch[2]) : null;
+          const endLine = wsMatch[3] ? Number(wsMatch[3]) : null;
+          const selection =
+            startLine && endLine && Number.isInteger(startLine) && Number.isInteger(endLine)
+              ? { kind: "line_range", startLine, endLine }
+              : { kind: "whole_file" };
+          pushUnique(`workspace_file:${wsPath}:${startLine ?? ""}-${endLine ?? ""}`, {
+            kind: "workspace_file",
+            path: wsPath,
+            selection,
+          });
+          continue;
+        }
+      }
       const key =
         att.type === "uploaded_file" && typeof att.id === "string"
           ? `uploaded_file:${att.id}`
