@@ -9,6 +9,7 @@ import {
   finalizeRewind,
   forkAtTurn,
   getContextState,
+  getTurnMetrics,
   listTurns,
   rewindToMessage,
   setContextAnchor,
@@ -20,6 +21,7 @@ import {
   forkAtTurnRpc,
   getContextStateRpc,
   getListingAssetsRpc,
+  getTurnMetricsRpc,
   listTurnsRpc,
   rewindToMessageRpc,
   setContextAnchorRpc,
@@ -35,6 +37,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getContextStateRpc, getContextState);
   server.handle(setContextAnchorRpc, setContextAnchor);
   server.handle(applyContextWindowRpc, applyContextWindow);
+  server.handle(getTurnMetricsRpc, getTurnMetrics);
   server.handle(getListingAssetsRpc, getListingAssets);
 
   const stopOpenHook = server.addHook("agent.open.before", async ({ request }) => {

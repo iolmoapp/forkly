@@ -7,11 +7,11 @@ import { getListingAssetsRpc } from "../shared/contracts";
 import { setForklyIconUri } from "./native";
 
 const PROVIDER_BADGES = [
-  { label: "Antigravity", detail: "Fork + Rewind + Context Start" },
-  { label: "Codex", detail: "Fork + Rewind + Context Start" },
-  { label: "Claude Code", detail: "Fork + Rewind + Context Start" },
-  { label: "OpenCode", detail: "Fork + Native / Fallback Rewind + Context Start" },
-  { label: "Pi", detail: "Fork + Native / Fallback Rewind + Context Start" },
+  { label: "Antigravity", detail: "Fork + Rewind + Context Start + Pi-style Turn stats" },
+  { label: "Codex", detail: "Fork + Rewind + Context Start + Pi-style Turn stats" },
+  { label: "Claude Code", detail: "Fork + Rewind + Context Start + Pi-style Turn stats" },
+  { label: "OpenCode", detail: "Fork + Native / Fallback Rewind + Context Start + Pi-style Turn stats" },
+  { label: "Pi", detail: "Fork + Native / Fallback Rewind + Context Start + Turn stats" },
 ] as const;
 
 export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {

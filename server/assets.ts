@@ -79,9 +79,9 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.4.2",
+      version: "1.4.3",
       description:
-        "Native chat forking, universal message rewind & edit, and pinned Context Start across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+        "Native chat forking, universal message rewind & edit, pinned Context Start, and unified Pi-style Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
     };
   }
 

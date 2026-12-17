@@ -177,6 +177,34 @@ export const listingMediaItemSchema = z.object({
   uri: z.string(),
 });
 
+export const turnMetricRowSchema = z.object({
+  label: z.string().min(1),
+  value: z.string(),
+  tone: z.enum(["default", "ok", "warning", "danger"]).optional(),
+});
+
+export const turnMetricsEntrySchema = z.object({
+  turnNumber: z.number().int().positive(),
+  provider: z.string().min(1),
+  boundarySeq: z.number().int().nonnegative().optional(),
+  boundarySeqStart: z.number().int().nonnegative().optional(),
+  boundaryMessageId: z.string().min(1).optional(),
+  boundaryTimestamp: z.string().min(1).optional(),
+  metrics: z.array(turnMetricRowSchema),
+});
+
+export type TurnMetricsEntry = z.infer<typeof turnMetricsEntrySchema>;
+
+export const getTurnMetricsRpc = defineRpc({
+  name: "fork.turn_metrics",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    turns: z.array(turnMetricsEntrySchema),
+  }),
+});
+
 export const getListingAssetsRpc = defineRpc({
   name: "fork.listing_assets",
   input: z.object({}),

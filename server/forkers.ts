@@ -301,7 +301,7 @@ export async function forkAntigravitySession(
 // Pi (JSONL session tree in ~/.pi/agent/sessions)
 // ============================================================================
 
-async function findPiSessionFile(
+export async function findPiSessionFile(
   sessionId: string,
   nativeHandle?: string | null,
 ): Promise<string> {
@@ -470,7 +470,7 @@ async function walkFindFile(
   return null;
 }
 
-async function findCodexRollout(sessionId: string): Promise<{ filePath: string; codexHome: string }> {
+export async function findCodexRollout(sessionId: string): Promise<{ filePath: string; codexHome: string }> {
   const homes: string[] = [];
   if (process.env.CODEX_HOME) homes.push(process.env.CODEX_HOME);
   homes.push(path.join(homedir(), ".codex"));
@@ -590,7 +590,7 @@ export async function forkCodexSession(
 // Claude Code (JSONL transcript in ~/.claude/projects)
 // ============================================================================
 
-async function findClaudeTranscript(sessionId: string, cwd: string): Promise<string> {
+export async function findClaudeTranscript(sessionId: string, cwd: string): Promise<string> {
   const projectsDir = path.join(homedir(), ".claude", "projects");
   const encoded = cwd.replace(/[^a-zA-Z0-9-]/g, "-");
   const expected = path.join(projectsDir, encoded, `${sessionId}.jsonl`);

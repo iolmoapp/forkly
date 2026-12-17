@@ -2,7 +2,9 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import {
   Fragment,
+  cloneElement,
   createContext,
+  isValidElement,
   useCallback,
   useContext,
   useEffect,
@@ -10,6 +12,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactElement,
 } from "react";
 import { Platform, Pressable } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
@@ -18,7 +21,12 @@ import {
   type ContextAnchor,
   type SelectedAgentConfig,
   type StagedProviderSwitch,
+  type TurnMetricsEntry,
 } from "../shared/contracts";
+import {
+  mergePiTurnMetrics,
+  normalizeTurnMetricsToPi,
+} from "../shared/turn-metrics";
 import type { HostToastLike, NativeForkClickTarget } from "./web";
 
 type JsxFn = (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
@@ -103,6 +111,7 @@ interface RegisteredForkHandler {
     activeProvider: string | undefined,
     toast?: HostToastLike,
   ) => Promise<void>;
+  onLoadTurnMetrics?: (agentId: string) => Promise<{ turns: TurnMetricsEntry[] }>;
 }
 
 interface PatchedRuntimeState {
@@ -120,7 +129,7 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v5");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v6");
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -164,6 +173,94 @@ export function getCachedContextState(agentId: string): AgentContextAnchorState 
 export function setCachedContextState(agentId: string, state: AgentContextAnchorState): void {
   setBoundedMap(contextStateByAgent, agentId, state);
   notifyContextListeners();
+}
+
+// Reactive per-agent Pi-style turn metrics store populated by `fork.turn_metrics`.
+const EMPTY_TURN_METRICS: readonly TurnMetricsEntry[] = [];
+const turnMetricsByAgent = new Map<string, readonly TurnMetricsEntry[]>();
+const turnMetricsListeners = new Set<() => void>();
+
+function notifyTurnMetricsListeners(): void {
+  for (const listener of turnMetricsListeners) listener();
+}
+
+function subscribeTurnMetrics(listener: () => void): () => void {
+  turnMetricsListeners.add(listener);
+  return () => turnMetricsListeners.delete(listener);
+}
+
+function getCachedTurnMetrics(agentId: string): readonly TurnMetricsEntry[] {
+  return turnMetricsByAgent.get(agentId) ?? EMPTY_TURN_METRICS;
+}
+
+function setCachedTurnMetrics(agentId: string, turns: readonly TurnMetricsEntry[]): void {
+  setBoundedMap(turnMetricsByAgent, agentId, turns);
+  notifyTurnMetricsListeners();
+}
+
+function toSameDayTimeDate(date: Date): Date {
+  const now = new Date();
+  const sameDay = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    date.getHours(),
+    date.getMinutes(),
+    date.getSeconds(),
+    date.getMilliseconds(),
+  );
+  // Guard against DST spring-forward skipped hour shifting displayed clock time.
+  if (sameDay.getHours() === date.getHours() && sameDay.getMinutes() === date.getMinutes()) {
+    return sameDay;
+  }
+  return date;
+}
+
+function matchTurnMetricsEntry(
+  entries: readonly TurnMetricsEntry[],
+  boundary: BoundaryContextValue | null,
+  completedAt: Date | null,
+): TurnMetricsEntry | null {
+  if (entries.length === 0) return null;
+  if (boundary?.boundarySeq !== undefined) {
+    const seq = boundary.boundarySeq;
+    const bySeq = entries.find(
+      (e) =>
+        e.boundarySeq === seq ||
+        e.boundarySeqStart === seq ||
+        (e.boundarySeqStart !== undefined &&
+          e.boundarySeq !== undefined &&
+          seq >= e.boundarySeqStart &&
+          seq <= e.boundarySeq),
+    );
+    if (bySeq) return bySeq;
+  }
+  if (boundary?.boundaryMessageId) {
+    const byId = entries.find((e) => e.boundaryMessageId === boundary.boundaryMessageId);
+    if (byId) return byId;
+  }
+  const targetMs =
+    completedAt && Number.isFinite(completedAt.getTime())
+      ? completedAt.getTime()
+      : boundary?.boundaryTimestamp
+        ? Date.parse(boundary.boundaryTimestamp)
+        : Number.NaN;
+  if (Number.isFinite(targetMs)) {
+    let best: TurnMetricsEntry | null = null;
+    let bestDelta = 60_000;
+    for (const entry of entries) {
+      if (!entry.boundaryTimestamp) continue;
+      const entryMs = Date.parse(entry.boundaryTimestamp);
+      if (!Number.isFinite(entryMs)) continue;
+      const delta = Math.abs(entryMs - targetMs);
+      if (delta <= bestDelta) {
+        bestDelta = delta;
+        best = entry;
+      }
+    }
+    if (best) return best;
+  }
+  return null;
 }
 
 function setBoundedMap<V>(map: Map<string, V>, key: string, value: V): void {
@@ -396,7 +493,10 @@ function unwrapAssistantReply(raw: unknown): Record<string, unknown> | null {
 }
 
 function extractBoundary(items: readonly unknown[], startIndex: number): BoundaryContextValue {
-  const reply = unwrapAssistantReply(items[startIndex]);
+  const raw = items[startIndex];
+  const reply =
+    unwrapAssistantReply(raw) ??
+    (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null);
   if (!reply) return {};
   const cursor = reply.timelineCursor as { seq?: unknown } | undefined;
   const boundarySeq =
@@ -421,23 +521,36 @@ function extractBoundary(items: readonly unknown[], startIndex: number): Boundar
 function inspectStreamMultiHarness(
   streamItems: unknown,
   activeProvider: string,
+  agentStatus?: string,
 ): {
   hasSupportedSegment: boolean;
   preSwitchItemIds: ReadonlySet<string>;
   userSeqByItemId: ReadonlyMap<string, number>;
+  metricsRefreshKey: string;
+  isRunning: boolean;
 } {
   let hasSupportedSegment = isSupportedProvider(activeProvider);
   const preSwitchItemIds = new Set<string>();
   const userSeqByItemId = new Map<string, number>();
+  const isRunning = agentStatus === "running";
   if (!Array.isArray(streamItems) || streamItems.length === 0) {
-    return { hasSupportedSegment, preSwitchItemIds, userSeqByItemId };
+    return {
+      hasSupportedSegment,
+      preSwitchItemIds,
+      userSeqByItemId,
+      metricsRefreshKey: `${activeProvider}:${isRunning ? "r" : "i"}:0`,
+      isRunning,
+    };
   }
 
   let lastSwitchIdx = -1;
+  let userTurnCount = 0;
+  let lastBoundaryKey = "";
   for (let i = 0; i < streamItems.length; i += 1) {
     const item = streamItems[i] as Record<string, unknown> | null | undefined;
     if (!item || typeof item !== "object") continue;
     if (item.kind === "user_message") {
+      userTurnCount += 1;
       const cursor = item.timelineCursor as { seq?: unknown } | undefined;
       if (typeof cursor?.seq === "number" && Number.isFinite(cursor.seq)) {
         if (typeof item.id === "string" && item.id) userSeqByItemId.set(item.id, cursor.seq);
@@ -445,6 +558,14 @@ function inspectStreamMultiHarness(
           userSeqByItemId.set(item.messageId, cursor.seq);
         }
       }
+    } else if (item.kind === "assistant_message" || item.kind === "tool_call") {
+      const cursor = item.timelineCursor as { seq?: unknown } | undefined;
+      lastBoundaryKey =
+        typeof cursor?.seq === "number"
+          ? `seq:${cursor.seq}`
+          : typeof item.id === "string"
+            ? item.id
+            : String(i);
     }
     if (item.kind === "provider_switch") {
       lastSwitchIdx = i;
@@ -467,7 +588,12 @@ function inspectStreamMultiHarness(
     }
   }
 
-  return { hasSupportedSegment, preSwitchItemIds, userSeqByItemId };
+  // Exclude live streaming delta churn; only bump when turn count, boundary, or running->idle state changes.
+  const metricsRefreshKey = isRunning
+    ? `${activeProvider}:r:${userTurnCount}`
+    : `${activeProvider}:i:${userTurnCount}:${lastBoundaryKey}`;
+
+  return { hasSupportedSegment, preSwitchItemIds, userSeqByItemId, metricsRefreshKey, isRunning };
 }
 
 function captureAgentControlsSnapshot(props: Record<string, unknown>): void {
@@ -589,6 +715,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     hasSupportedSegment: boolean;
     preSwitchItemIds: ReadonlySet<string>;
     userSeqByItemId: ReadonlyMap<string, number>;
+    metricsRefreshKey: string;
+    isRunning: boolean;
     toast?: HostToastLike;
     children: unknown;
   }) {
@@ -600,6 +728,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       hasSupportedSegment,
       preSwitchItemIds,
       userSeqByItemId,
+      metricsRefreshKey,
+      isRunning,
       toast,
       children,
     } = props;
@@ -618,6 +748,40 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
           contextHydratedAgents.delete(agentId);
         });
     }, [agentId, serverId, provider, hasSupportedSegment, toast]);
+
+    useEffect(() => {
+      if (!hasSupportedSegment) return;
+      const handler = pickHandler(state.handlers, serverId);
+      if (!handler?.onLoadTurnMetrics) return;
+      let cancelled = false;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const load = (allowRetry: boolean) => {
+        void handler
+          .onLoadTurnMetrics!(agentId)
+          .then((res) => {
+            if (cancelled) return;
+            const turns = Array.isArray(res?.turns) ? res.turns : [];
+            setCachedTurnMetrics(agentId, turns);
+            const last = turns[turns.length - 1];
+            const needsFlushRetry =
+              allowRetry && !isRunning && (!last || last.metrics.length <= 1);
+            if (needsFlushRetry) {
+              // Retry once in case the provider flushes SQLite WAL / JSONL shortly after end_turn.
+              retryTimer = setTimeout(() => {
+                if (!cancelled) load(false);
+              }, 1000);
+            }
+          })
+          .catch(() => undefined);
+      };
+
+      load(true);
+      return () => {
+        cancelled = true;
+        if (retryTimer) clearTimeout(retryTimer);
+      };
+    }, [agentId, serverId, hasSupportedSegment, metricsRefreshKey, isRunning]);
 
     const value = useMemo<AgentContextValue>(
       () => ({
@@ -814,15 +978,97 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       { kind: "user" },
       "forkly-ctx-user",
     );
-    // Insert right beside RewindMenu (index 2: after timestamp + RewindMenu, before CopyButton).
-    const insertAt = childArr.length >= 2 ? childArr.length - 1 : childArr.length;
-    childArr.splice(insertAt, 0, contextBtn);
+
+    // Order user trailing row so Copy is the first button to the left: [timestamp, Copy, Rewind, Context Start].
+    let timestampEl: unknown = null;
+    let copyEl: unknown = null;
+    const otherEls: unknown[] = [];
+
+    for (const child of childArr) {
+      if (child === null || child === undefined || child === false) continue;
+      if (isValidElement(child)) {
+        const childProps = child.props as Record<string, unknown> | null | undefined;
+        if (!timestampEl && childProps?.testID === "user-message-timestamp") {
+          timestampEl = child;
+          continue;
+        }
+        if (!copyEl && typeof childProps?.getContent === "function") {
+          copyEl = child;
+          continue;
+        }
+      }
+      otherEls.push(child);
+    }
+
+    const willRenderContextBtn = Boolean(
+      agent && agent.hasSupportedSegment && anchor && pickHandler(state.handlers, agent.serverId),
+    );
+    const hasTrailingButtonsAfterCopy = otherEls.length > 0 || willRenderContextBtn;
+    if (hasTrailingButtonsAfterCopy && isValidElement(copyEl)) {
+      const copyProps = copyEl.props as { containerStyle?: unknown };
+      // Clear Paseo's negative right-edge margin when Copy sits left of Rewind and Context Start.
+      copyEl = cloneElement(copyEl as ReactElement<Record<string, unknown>>, {
+        containerStyle: [copyProps.containerStyle, { marginRight: 0 }],
+      });
+    }
+
+    const reordered: unknown[] = [];
+    if (timestampEl) reordered.push(timestampEl);
+    if (copyEl) reordered.push(copyEl);
+    for (const other of otherEls) reordered.push(other);
+    reordered.push(contextBtn);
 
     return origJsx(OrigType, {
       ...rest,
       style: isSelected ? [style, { opacity: 1 }] : style,
       pointerEvents: isSelected ? "auto" : pointerEvents,
-      children: childArr,
+      children: reordered,
+    });
+  }
+
+  function ForklyAssistantTurnFooterWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, completedAt, durationMs, metrics, ...rest } = rawProps;
+    const agent = useContext(AgentCtx);
+    const boundary = useContext(BoundaryCtx);
+    const agentId = agent?.agentId ?? "";
+
+    const cachedTurns = useSyncExternalStore(
+      subscribeTurnMetrics,
+      () => (agentId ? getCachedTurnMetrics(agentId) : EMPTY_TURN_METRICS),
+      () => EMPTY_TURN_METRICS,
+    );
+
+    const rawCompletedAt =
+      completedAt instanceof Date && Number.isFinite(completedAt.getTime()) ? completedAt : null;
+    const completedAtMs = rawCompletedAt?.getTime() ?? null;
+    const now = new Date();
+    const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+    const hasDuration = typeof durationMs === "number" && Number.isFinite(durationMs);
+
+    // Strip weekday/date prefix on "Worked for ..." hover so only the clock time is shown.
+    const displayCompletedAt = useMemo(() => {
+      if (!rawCompletedAt || !hasDuration) return completedAt;
+      return toSameDayTimeDate(rawCompletedAt);
+    }, [completedAt, rawCompletedAt, completedAtMs, hasDuration, todayKey]);
+
+    const resolvedMetrics = useMemo(() => {
+      const liveArr = Array.isArray(metrics) ? metrics : undefined;
+      if (!agent?.hasSupportedSegment) return metrics;
+      const matched = matchTurnMetricsEntry(cachedTurns, boundary, rawCompletedAt);
+      if (matched && matched.metrics.length > 0) {
+        return mergePiTurnMetrics(liveArr, matched.metrics);
+      }
+      if (liveArr && liveArr.length > 0) {
+        return normalizeTurnMetricsToPi(liveArr);
+      }
+      return metrics;
+    }, [agent?.hasSupportedSegment, metrics, cachedTurns, boundary, rawCompletedAt]);
+
+    return origJsx(OrigType, {
+      ...rest,
+      completedAt: displayCompletedAt,
+      durationMs,
+      metrics: resolvedMetrics,
     });
   }
 
@@ -1129,6 +1375,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     ForklyNativeTrigger,
     ForklyUserMessageWrapper,
     ForklyUserTrailingRowWrapper,
+    ForklyAssistantTurnFooterWrapper,
     ForklyAssistantForkSlotWrapper,
     ForklyMessageInputWrapper,
     ForklyRewindMenuWrapper,
@@ -1167,6 +1414,7 @@ export function installNativeReactOverrides(
       ForklyNativeTrigger,
       ForklyUserMessageWrapper,
       ForklyUserTrailingRowWrapper,
+      ForklyAssistantTurnFooterWrapper,
       ForklyAssistantForkSlotWrapper,
       ForklyMessageInputWrapper,
       ForklyRewindMenuWrapper,
@@ -1244,6 +1492,23 @@ export function installNativeReactOverrides(
             return origJsx(ForklyNativeTrigger, { ...props, __forklyOrigType: type }, resolvedKey);
           }
 
+          // 1a. AssistantTurnFooter -> time-only hover label on "Worked for ..." and Pi-style Turn stats.
+          if (
+            "completedAt" in props &&
+            "durationMs" in props &&
+            "metrics" in props &&
+            "onFork" in props &&
+            "getContent" in props &&
+            (typeof type === "function" || (typeof type === "object" && type !== null)) &&
+            type !== ForklyAssistantTurnFooterWrapper
+          ) {
+            return origJsx(
+              ForklyAssistantTurnFooterWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
           // 1b. AssistantForkMenu inside CompletedTurnFooterRow -> render Context Start button beside Fork.
           if (
             typeof props.onFork === "function" &&
@@ -1307,9 +1572,10 @@ export function installNativeReactOverrides(
 
           // 4. Completed turn footer (CompletedTurnFooterRow).
           if (
-            typeof props.onForkAssistantTurn === "function" &&
             Array.isArray(props.items) &&
-            typeof props.startIndex === "number"
+            typeof props.startIndex === "number" &&
+            "timing" in props &&
+            "supportsTimelineCursor" in props
           ) {
             const boundary = extractBoundary(props.items, props.startIndex);
             const inner = orig(type, props);
@@ -1362,8 +1628,14 @@ export function installNativeReactOverrides(
                 props.toast && typeof props.toast === "object"
                   ? (props.toast as HostToastLike)
                   : undefined;
-              const { hasSupportedSegment, preSwitchItemIds, userSeqByItemId } =
-                inspectStreamMultiHarness(props.streamItems, ctx.provider);
+              const agentStatus = typeof ctx.status === "string" ? ctx.status : undefined;
+              const {
+                hasSupportedSegment,
+                preSwitchItemIds,
+                userSeqByItemId,
+                metricsRefreshKey,
+                isRunning,
+              } = inspectStreamMultiHarness(props.streamItems, ctx.provider, agentStatus);
               const inner = orig(type, props);
               return origJsx(
                 ForklyAgentProvider,
@@ -1375,6 +1647,8 @@ export function installNativeReactOverrides(
                   hasSupportedSegment,
                   preSwitchItemIds,
                   userSeqByItemId,
+                  metricsRefreshKey,
+                  isRunning,
                   toast,
                   children: inner,
                 },

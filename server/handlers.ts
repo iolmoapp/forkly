@@ -6,6 +6,7 @@ import {
   type finalizeRewindRpc,
   type forkAtTurnRpc,
   type getContextStateRpc,
+  type getTurnMetricsRpc,
   type listTurnsRpc,
   type rewindToMessageRpc,
   type SelectedAgentConfig,
@@ -45,6 +46,7 @@ import {
   type UserTurnAttachments,
 } from "./forkers";
 import { type LocalDaemon, withLocalDaemon } from "./local-daemon";
+import { collectAgentTurnMetrics, type TimelineTurnTarget } from "./turn-metrics";
 
 // Scopes agent deletion strictly to source chats that rewindToMessage just replaced.
 const REWIND_DELETE_TTL_MS = 60_000;
@@ -65,6 +67,7 @@ interface TimelineEntryLike {
   timestamp?: string | null;
   rejected?: boolean;
   provider?: string | null;
+  turnMetrics?: readonly unknown[];
   item: {
     type: string;
     text?: string;
@@ -1352,4 +1355,166 @@ export async function applyContextWindow(
     entries,
     stagedProviderSwitch,
   });
+}
+
+function buildTimelineTurnTargets(
+  entries: readonly TimelineEntryLike[],
+  logicalTurns: readonly LogicalUserTurn[],
+  segments: readonly HarnessSegment[],
+): TimelineTurnTarget[] {
+  if (logicalTurns.length === 0) {
+    // Subagents or compacted histories may have assistant replies without user_message rows.
+    const fallbackProvider = segments[segments.length - 1]?.provider ?? "";
+    const fallbackSegIdx = Math.max(0, segments.length - 1);
+    const targets: TimelineTurnTarget[] = [];
+    for (const entry of entries) {
+      if (entry.rejected || entry.item.type !== "assistant_message") continue;
+      const boundarySeq =
+        typeof entry.seqEnd === "number"
+          ? entry.seqEnd
+          : typeof entry.seqStart === "number"
+            ? entry.seqStart
+            : undefined;
+      const tsMs = entry.timestamp ? Date.parse(entry.timestamp) : Number.NaN;
+      targets.push({
+        turnNumber: targets.length + 1,
+        provider: fallbackProvider,
+        segmentIndex: fallbackSegIdx,
+        ...(boundarySeq !== undefined ? { boundarySeq } : {}),
+        ...(typeof entry.seqStart === "number" ? { boundarySeqStart: entry.seqStart } : {}),
+        ...(typeof entry.item.messageId === "string" && entry.item.messageId
+          ? { boundaryMessageId: entry.item.messageId }
+          : {}),
+        ...(typeof entry.timestamp === "string" && entry.timestamp
+          ? { boundaryTimestamp: entry.timestamp }
+          : {}),
+        userText: "",
+        userMessageIds: [],
+        userTimestampMs: Number.isFinite(tsMs) ? tsMs : null,
+        ...(Array.isArray(entry.turnMetrics) && entry.turnMetrics.length > 0
+          ? { existingMetrics: entry.turnMetrics }
+          : {}),
+      });
+    }
+    return targets;
+  }
+
+  const targets: TimelineTurnTarget[] = [];
+  let turnIdx = -1;
+  let lastDedupKey: string | null = null;
+  let lastAssistant: TimelineEntryLike | null = null;
+  let lastTool: TimelineEntryLike | null = null;
+  let existingMetrics: readonly unknown[] | undefined;
+
+  const findSegmentIndex = (turnNumber: number): number => {
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      if (
+        seg.localTurnCount > 0 &&
+        turnNumber >= seg.globalStartTurn &&
+        turnNumber <= seg.globalEndTurn
+      ) {
+        return i;
+      }
+    }
+    return Math.max(0, segments.length - 1);
+  };
+
+  const flushCurrent = () => {
+    if (turnIdx < 0 || turnIdx >= logicalTurns.length) return;
+    const boundary = lastAssistant ?? lastTool;
+    if (!boundary) return;
+    const turn = logicalTurns[turnIdx]!;
+    const segIdx = findSegmentIndex(turn.turnNumber);
+    const seg = segments[segIdx];
+    const provider = seg?.provider ?? "";
+    const tsMs = turn.timestamp ? Date.parse(turn.timestamp) : Number.NaN;
+    const boundarySeq =
+      typeof boundary.seqEnd === "number"
+        ? boundary.seqEnd
+        : typeof boundary.seqStart === "number"
+          ? boundary.seqStart
+          : undefined;
+    targets.push({
+      turnNumber: turn.turnNumber,
+      provider,
+      segmentIndex: segIdx,
+      ...(boundarySeq !== undefined ? { boundarySeq } : {}),
+      ...(typeof boundary.seqStart === "number" ? { boundarySeqStart: boundary.seqStart } : {}),
+      ...(typeof boundary.item.messageId === "string" && boundary.item.messageId
+        ? { boundaryMessageId: boundary.item.messageId }
+        : {}),
+      ...(typeof boundary.timestamp === "string" && boundary.timestamp
+        ? { boundaryTimestamp: boundary.timestamp }
+        : {}),
+      userText: turn.text,
+      userMessageIds: turn.messageIds,
+      userTimestampMs: Number.isFinite(tsMs) ? tsMs : null,
+      ...(existingMetrics ? { existingMetrics } : {}),
+    });
+  };
+
+  for (const entry of entries) {
+    if (entry.item.type === "provider_switch") {
+      flushCurrent();
+      lastDedupKey = null;
+      lastAssistant = null;
+      lastTool = null;
+      existingMetrics = undefined;
+      continue;
+    }
+
+    if (entry.item.type === "user_message" && !entry.rejected) {
+      const dedupKey =
+        (typeof entry.item.clientMessageId === "string" && entry.item.clientMessageId) ||
+        (typeof entry.item.messageId === "string" && entry.item.messageId) ||
+        null;
+      if (!(dedupKey && dedupKey === lastDedupKey)) {
+        flushCurrent();
+        turnIdx += 1;
+        lastDedupKey = dedupKey;
+        lastAssistant = null;
+        lastTool = null;
+        existingMetrics = undefined;
+      }
+      continue;
+    }
+
+    if (turnIdx < 0 || entry.rejected) continue;
+    if (Array.isArray(entry.turnMetrics) && entry.turnMetrics.length > 0) {
+      existingMetrics = entry.turnMetrics;
+    }
+    if (entry.item.type === "assistant_message") {
+      lastAssistant = entry;
+    } else if (entry.item.type === "tool_call") {
+      lastTool = entry;
+    }
+  }
+
+  flushCurrent();
+  return targets;
+}
+
+export async function getTurnMetrics(
+  { agentId }: RpcInput<typeof getTurnMetricsRpc>,
+  { paseo }: PluginHandlerContext,
+) {
+  const [agent, entries, previousSessions] = await Promise.all([
+    fetchAuthoritativeAgent(agentId),
+    fetchCanonicalTimeline(paseo, agentId),
+    loadStoredAgentPreviousSessions(agentId),
+  ]);
+  const segments = buildHarnessSegments(entries, agent, previousSessions);
+  if (!segments.some((seg) => isSupportedProvider(seg.provider))) {
+    return { turns: [] };
+  }
+  const logicalTurns = extractLogicalUserTurns(entries);
+  const timelineTurns = buildTimelineTurnTargets(entries, logicalTurns, segments);
+  const turns = await collectAgentTurnMetrics({
+    agentId,
+    cwd: agent.cwd,
+    segments,
+    timelineTurns,
+  });
+  return { turns };
 }

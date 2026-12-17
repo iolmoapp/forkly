@@ -20,6 +20,7 @@ import {
   forkAtTurnRpc,
   getContextStateRpc,
   getListingAssetsRpc,
+  getTurnMetricsRpc,
   rewindToMessageRpc,
   setContextAnchorRpc,
   syncSettingsRpc,
@@ -236,6 +237,10 @@ export default function contribute(client: PluginClientContext) {
     return client.rpc(getContextStateRpc, { agentId });
   };
 
+  const handleLoadTurnMetrics = async (agentId: string) => {
+    return client.rpc(getTurnMetricsRpc, { agentId });
+  };
+
   const handleSetContextAnchor = async (
     agentId: string,
     anchor: ContextAnchor | null,
@@ -304,6 +309,7 @@ export default function contribute(client: PluginClientContext) {
     onLoadContextState: handleLoadContextState,
     onSetContextAnchor: handleSetContextAnchor,
     onApplyContextWindow: handleApplyContextWindow,
+    onLoadTurnMetrics: handleLoadTurnMetrics,
   });
   if (stopReactOverrides) {
     cleanups.push(stopReactOverrides);

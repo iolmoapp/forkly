@@ -1,6 +1,6 @@
 # Forkly
 
-Native chat forking, universal message rewind & edit, and pinned Context Start for [Paseo](https://paseo.sh). Fork any conversation up to any message without summary attachments, rewind & edit past messages, and pin where model context begins across Antigravity, Codex, Claude Code, OpenCode, and Pi on Desktop, Web, iOS, and Android.
+Native chat forking, universal message rewind & edit, pinned Context Start, and unified Pi-style Turn stats for [Paseo](https://paseo.sh). Fork any conversation up to any message without summary attachments, rewind & edit past messages, pin where model context begins, and view consistent Pi-style Turn stats across Antigravity, Codex, Claude Code, OpenCode, and Pi on Desktop, Web, iOS, and Android.
 
 ![Forkly Hero](assets/hero.png)
 
@@ -12,6 +12,8 @@ Native chat forking, universal message rewind & edit, and pinned Context Start f
 - **Preserves attachments across the whole conversation on Fork & Rewind:** Keeps uploaded images and attachments on every previous message in forked and rewound chats (both in Paseo's timeline and in Antigravity's `.user_uploaded` directories, including shadow plugin homes), and restores the rewound message's attachments right alongside its text in the composer across all providers (including native Pi & OpenCode rewinds).
 - **Preserves your current harness, model, thinking level, and permissions:** Keeps whatever harness, model, thinking option, permissions mode, and provider toggles you currently have selected before rewinding or forking instead of reverting to earlier turn settings.
 - **Bulletproof multi-harness session support:** Chats that switched harnesses multiple times deduplicate chunked/rejected timeline rows, recover prior session IDs from Paseo's stored `previousSessions`, and align cutoff turns by native ID/text before cloning or rewinding, staging your current harness & settings in the composer if you branch into an earlier segment.
+- **Unified Pi-style Turn stats across every supported harness:** Displays Pi's full Turn stats card (`Model (effort)`, `Speed`, `Elapsed`, `Model time`, `Tool time`, `TTFT` / `Average TTFT`, `Steps`, `Tokens`, `Cache`, and `Cost` when non-zero) for Antigravity, Codex, Claude Code, OpenCode, and Pi — on live, historical, forked, and multi-harness chats.
+- **Timeline action bar & hover polish:** Moves the Copy button beneath user prompts to the first button on the left (`time · Copy · Rewind · Context Start`) and shows only the clock time (without the weekday/date prefix) when hovering on `"Worked for ..."`.
 - **Native escape hatch:** Hold **Option / Alt + click** (Desktop/Web) or **long-press** (iOS/Android) on the fork icon to open Paseo's original fork menu anytime.
 - **Slash command & Command Center:** Run `/forkly [message-number] [optional prompt]` or trigger **Forkly: native chat copy** via `Cmd+K` / `Ctrl+K`.
 
@@ -23,13 +25,13 @@ Native chat forking, universal message rewind & edit, and pinned Context Start f
 
 ## Supported Providers
 
-| Provider | Native Fork | Rewind & Edit | Context Start | Session Storage |
-| --- | --- | --- | --- | --- |
-| **Antigravity** | Yes | Yes (via Forkly, no archived copy) | Yes | `~/.gemini/antigravity-cli/conversations/*.db` |
-| **Codex** | Yes | Yes (via Forkly, no archived copy) | Yes | `~/.codex/sessions`, `archived_sessions`, account-switcher homes |
-| **Claude Code** | Yes | Yes (via Forkly, no archived copy) | Yes | `~/.claude/projects/*/*.jsonl` |
-| **OpenCode** | Yes | Built-in native (v2) / Forkly fallback | Yes | Local OpenCode v2 HTTP API / `~/.local/share/opencode/opencode.db` |
-| **Pi** | Yes | Built-in native / Forkly fallback | Yes | `~/.pi/agent/sessions/*/*.jsonl` |
+| Provider | Native Fork | Rewind & Edit | Context Start | Pi-Style Turn Stats | Session Storage |
+| --- | --- | --- | --- | --- | --- |
+| **Antigravity** | Yes | Yes (via Forkly, no archived copy) | Yes | Yes | `~/.gemini/antigravity-cli/conversations/*.db` |
+| **Codex** | Yes | Yes (via Forkly, no archived copy) | Yes | Yes | `~/.codex/sessions`, `archived_sessions`, account-switcher homes |
+| **Claude Code** | Yes | Yes (via Forkly, no archived copy) | Yes | Yes | `~/.claude/projects/*/*.jsonl` |
+| **OpenCode** | Yes | Built-in native (v2) / Forkly fallback | Yes | Yes | Local OpenCode v2 HTTP API / `~/.local/share/opencode/opencode.db` |
+| **Pi** | Yes | Built-in native / Forkly fallback | Yes | Yes | `~/.pi/agent/sessions/*/*.jsonl` |
 
 ## Requirements
 
