@@ -3,9 +3,11 @@ import { Platform } from "react-native";
 import { createMobileFallbackPill, openForkedAgent } from "./client/fork-ui";
 import {
   buildComposerAttachments,
+  getCachedContextState,
   getLiveSelectedConfig,
   installNativeReactOverrides,
   restoreAgentComposerState,
+  setCachedContextState,
   setForklyIconUri,
   type AfterNativeRewindInfo,
   type NativeRewindRequest,
@@ -13,11 +15,15 @@ import {
 import { ForklyShowcaseScreen } from "./client/settings-showcase";
 import { installNativeForkOverride, type NativeForkClickTarget } from "./client/web";
 import {
+  applyContextWindowRpc,
   finalizeRewindRpc,
   forkAtTurnRpc,
+  getContextStateRpc,
   getListingAssetsRpc,
   rewindToMessageRpc,
+  setContextAnchorRpc,
   syncSettingsRpc,
+  type ContextAnchor,
   type StagedProviderSwitch,
 } from "./shared/contracts";
 
@@ -222,12 +228,78 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
-  // Run react/jsx-runtime overrides on all platforms (Rewind + local PluginTile everywhere, Fork icon on mobile).
+  const handleLoadContextState = async (agentId: string) => {
+    return client.rpc(getContextStateRpc, { agentId });
+  };
+
+  const handleSetContextAnchor = async (
+    agentId: string,
+    anchor: ContextAnchor | null,
+    toast?: { show?: (msg: string, opts?: { variant?: string }) => void; error?: (msg: string) => void },
+  ) => {
+    try {
+      const res = await client.rpc(setContextAnchorRpc, { agentId, anchor });
+      toast?.show?.(
+        res.anchor
+          ? "Context will start from this point for new messages"
+          : "Full conversation context restored",
+        { variant: "info" },
+      );
+      return res;
+    } catch (error) {
+      toast?.error?.(error instanceof Error ? error.message : "Failed to update context window");
+      throw error;
+    }
+  };
+
+  const handleApplyContextWindow = async (
+    agentId: string,
+    activeProvider: string | undefined,
+    toast?: { show?: (msg: string, opts?: { variant?: string }) => void; error?: (msg: string) => void },
+  ) => {
+    const selected = getLiveSelectedConfig(agentId);
+    const stagedProviderSwitch: StagedProviderSwitch | null =
+      selected?.provider && activeProvider && selected.provider !== activeProvider
+        ? {
+            provider: selected.provider,
+            model: selected.model ?? null,
+            modeId: selected.modeId ?? null,
+            thinkingOptionId: selected.thinkingOptionId ?? null,
+            providerOptions: selected.options ? { ...selected.options } : {},
+          }
+        : null;
+
+    const res = await client.rpc(applyContextWindowRpc, {
+      agentId,
+      ...(stagedProviderSwitch ? { stagedProviderSwitch } : {}),
+    });
+
+    const cur = getCachedContextState(agentId);
+    setCachedContextState(agentId, {
+      anchor: cur.anchor,
+      appliedAnchorKey: res.appliedAnchorKey,
+      needsSync: (cur.anchor?.anchorKey ?? null) !== res.appliedAnchorKey,
+    });
+
+    if (res.resetPerformed) {
+      toast?.show?.(
+        cur.anchor
+          ? "Active context trimmed to selected starting point"
+          : "Full conversation context restored",
+        { variant: "info" },
+      );
+    }
+  };
+
+  // Run react/jsx-runtime overrides on all platforms (Rewind + Context Start + local PluginTile everywhere, Fork icon on mobile).
   const stopReactOverrides = installNativeReactOverrides({
     getOwnServerId: () => ownServerId,
     onFork: handleFork,
     onRewind: handleRewind,
     onAfterNativeRewind: handleAfterNativeRewind,
+    onLoadContextState: handleLoadContextState,
+    onSetContextAnchor: handleSetContextAnchor,
+    onApplyContextWindow: handleApplyContextWindow,
   });
   if (stopReactOverrides) {
     cleanups.push(stopReactOverrides);

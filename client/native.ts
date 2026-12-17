@@ -1,16 +1,21 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import {
+  Fragment,
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
-import { Platform } from "react-native";
+import { Platform, Pressable } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import {
   isSupportedProvider,
+  type ContextAnchor,
   type SelectedAgentConfig,
   type StagedProviderSwitch,
 } from "../shared/contracts";
@@ -31,6 +36,7 @@ interface AgentContextValue {
   provider: string;
   hasSupportedSegment: boolean;
   preSwitchItemIds: ReadonlySet<string>;
+  userSeqByItemId: ReadonlyMap<string, number>;
   toast?: HostToastLike;
 }
 
@@ -38,17 +44,25 @@ interface BoundaryContextValue {
   boundarySeq?: number;
   boundaryMessageId?: string;
   boundaryTimestamp?: string;
+  boundaryPreview?: string;
   inFlight?: boolean;
 }
 
 interface UserMessageContextValue {
   injected: boolean;
+  seq?: number;
   messageId?: string;
   itemId: string;
   timestamp: number;
   message: string;
   images: readonly unknown[];
   attachments: readonly unknown[];
+}
+
+export interface AgentContextAnchorState {
+  anchor: ContextAnchor | null;
+  appliedAnchorKey: string | null;
+  needsSync: boolean;
 }
 
 export interface NativeRewindRequest {
@@ -78,6 +92,17 @@ interface RegisteredForkHandler {
   onFork: (target: NativeForkClickTarget) => Promise<void>;
   onRewind: (request: NativeRewindRequest) => Promise<void>;
   onAfterNativeRewind?: (info: AfterNativeRewindInfo) => Promise<void>;
+  onLoadContextState?: (agentId: string) => Promise<AgentContextAnchorState>;
+  onSetContextAnchor?: (
+    agentId: string,
+    anchor: ContextAnchor | null,
+    toast?: HostToastLike,
+  ) => Promise<AgentContextAnchorState>;
+  onApplyContextWindow?: (
+    agentId: string,
+    activeProvider: string | undefined,
+    toast?: HostToastLike,
+  ) => Promise<void>;
 }
 
 interface PatchedRuntimeState {
@@ -95,8 +120,12 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v3");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v4");
 const MAX_CACHED_AGENTS = 100;
+
+// Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
+const CONTEXT_START_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18"/><path d="M7 9v10"/><path d="m4 16 3 3 3-3"/><path d="M13 11h8"/><path d="M13 16h6"/></svg>';
 
 const AgentCtx = createContext<AgentContextValue | null>(null);
 const BoundaryCtx = createContext<BoundaryContextValue | null>(null);
@@ -104,8 +133,38 @@ const UserMsgCtx = createContext<UserMessageContextValue | null>(null);
 
 // Live per-agent registries populated from Paseo's AgentControls and Composer props.
 const liveControlsByAgent = new Map<string, SelectedAgentConfig>();
+const liveProviderByAgent = new Map<string, string>();
+const liveToastByAgent = new Map<string, HostToastLike>();
 const composerRestoreByAgent = new Map<string, ComposerRestoreFn>();
 const composerAttachmentsSetterByAgent = new Map<string, AttachmentsSetterFn>();
+
+// Reactive per-agent Context Start anchor state (shared across UserMessage, TurnFooter, and MessageInput).
+const EMPTY_CONTEXT_STATE: AgentContextAnchorState = {
+  anchor: null,
+  appliedAnchorKey: null,
+  needsSync: false,
+};
+const contextStateByAgent = new Map<string, AgentContextAnchorState>();
+const contextHydratedAgents = new Set<string>();
+const contextListeners = new Set<() => void>();
+
+function notifyContextListeners(): void {
+  for (const listener of contextListeners) listener();
+}
+
+function subscribeContextState(listener: () => void): () => void {
+  contextListeners.add(listener);
+  return () => contextListeners.delete(listener);
+}
+
+export function getCachedContextState(agentId: string): AgentContextAnchorState {
+  return contextStateByAgent.get(agentId) ?? EMPTY_CONTEXT_STATE;
+}
+
+export function setCachedContextState(agentId: string, state: AgentContextAnchorState): void {
+  setBoundedMap(contextStateByAgent, agentId, state);
+  notifyContextListeners();
+}
 
 function setBoundedMap<V>(map: Map<string, V>, key: string, value: V): void {
   if (map.has(key)) map.delete(key);
@@ -333,23 +392,41 @@ function extractBoundary(items: readonly unknown[], startIndex: number): Boundar
   } else if (typeof reply.timestamp === "number" && Number.isFinite(reply.timestamp)) {
     boundaryTimestamp = new Date(reply.timestamp).toISOString();
   }
-  return { boundarySeq, boundaryMessageId, boundaryTimestamp };
+  const boundaryPreview =
+    typeof reply.text === "string" && reply.text.trim()
+      ? reply.text.replace(/\s+/g, " ").trim().slice(0, 120)
+      : undefined;
+  return { boundarySeq, boundaryMessageId, boundaryTimestamp, boundaryPreview };
 }
 
 function inspectStreamMultiHarness(
   streamItems: unknown,
   activeProvider: string,
-): { hasSupportedSegment: boolean; preSwitchItemIds: ReadonlySet<string> } {
+): {
+  hasSupportedSegment: boolean;
+  preSwitchItemIds: ReadonlySet<string>;
+  userSeqByItemId: ReadonlyMap<string, number>;
+} {
   let hasSupportedSegment = isSupportedProvider(activeProvider);
   const preSwitchItemIds = new Set<string>();
+  const userSeqByItemId = new Map<string, number>();
   if (!Array.isArray(streamItems) || streamItems.length === 0) {
-    return { hasSupportedSegment, preSwitchItemIds };
+    return { hasSupportedSegment, preSwitchItemIds, userSeqByItemId };
   }
 
   let lastSwitchIdx = -1;
   for (let i = 0; i < streamItems.length; i += 1) {
     const item = streamItems[i] as Record<string, unknown> | null | undefined;
     if (!item || typeof item !== "object") continue;
+    if (item.kind === "user_message") {
+      const cursor = item.timelineCursor as { seq?: unknown } | undefined;
+      if (typeof cursor?.seq === "number" && Number.isFinite(cursor.seq)) {
+        if (typeof item.id === "string" && item.id) userSeqByItemId.set(item.id, cursor.seq);
+        if (typeof item.messageId === "string" && item.messageId) {
+          userSeqByItemId.set(item.messageId, cursor.seq);
+        }
+      }
+    }
     if (item.kind === "provider_switch") {
       lastSwitchIdx = i;
       if (typeof item.fromProvider === "string" && isSupportedProvider(item.fromProvider)) {
@@ -371,7 +448,7 @@ function inspectStreamMultiHarness(
     }
   }
 
-  return { hasSupportedSegment, preSwitchItemIds };
+  return { hasSupportedSegment, preSwitchItemIds, userSeqByItemId };
 }
 
 function captureAgentControlsSnapshot(props: Record<string, unknown>): void {
@@ -492,6 +569,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     provider: string;
     hasSupportedSegment: boolean;
     preSwitchItemIds: ReadonlySet<string>;
+    userSeqByItemId: ReadonlyMap<string, number>;
     toast?: HostToastLike;
     children: unknown;
   }) {
@@ -502,9 +580,26 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       provider,
       hasSupportedSegment,
       preSwitchItemIds,
+      userSeqByItemId,
       toast,
       children,
     } = props;
+
+    useEffect(() => {
+      setBoundedMap(liveProviderByAgent, agentId, provider);
+      if (toast) setBoundedMap(liveToastByAgent, agentId, toast);
+      if (!hasSupportedSegment || contextHydratedAgents.has(agentId)) return;
+      const handler = pickHandler(state.handlers, serverId);
+      if (!handler?.onLoadContextState) return;
+      contextHydratedAgents.add(agentId);
+      void handler
+        .onLoadContextState(agentId)
+        .then((res) => setCachedContextState(agentId, res))
+        .catch(() => {
+          contextHydratedAgents.delete(agentId);
+        });
+    }, [agentId, serverId, provider, hasSupportedSegment, toast]);
+
     const value = useMemo<AgentContextValue>(
       () => ({
         agentId,
@@ -513,9 +608,10 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         provider,
         hasSupportedSegment,
         preSwitchItemIds,
+        userSeqByItemId,
         toast,
       }),
-      [agentId, serverId, workspaceId, provider, hasSupportedSegment, preSwitchItemIds, toast],
+      [agentId, serverId, workspaceId, provider, hasSupportedSegment, preSwitchItemIds, userSeqByItemId, toast],
     );
     return origJsx(AgentCtx.Provider, { value, children });
   }
@@ -524,15 +620,238 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     boundarySeq?: number;
     boundaryMessageId?: string;
     boundaryTimestamp?: string;
+    boundaryPreview?: string;
     inFlight?: boolean;
     children: unknown;
   }) {
-    const { boundarySeq, boundaryMessageId, boundaryTimestamp, inFlight, children } = props;
+    const { boundarySeq, boundaryMessageId, boundaryTimestamp, boundaryPreview, inFlight, children } = props;
     const value = useMemo<BoundaryContextValue>(
-      () => ({ boundarySeq, boundaryMessageId, boundaryTimestamp, inFlight }),
-      [boundarySeq, boundaryMessageId, boundaryTimestamp, inFlight],
+      () => ({ boundarySeq, boundaryMessageId, boundaryTimestamp, boundaryPreview, inFlight }),
+      [boundarySeq, boundaryMessageId, boundaryTimestamp, boundaryPreview, inFlight],
     );
     return origJsx(BoundaryCtx.Provider, { value, children });
+  }
+
+  function buildContextAnchorForSlot(
+    kind: "user" | "assistant",
+    userMsg: UserMessageContextValue | null,
+    boundary: BoundaryContextValue | null,
+  ): ContextAnchor | null {
+    if (kind === "user") {
+      if (!userMsg) return null;
+      const keyPart =
+        userMsg.seq !== undefined
+          ? `seq:${userMsg.seq}`
+          : userMsg.messageId || userMsg.itemId || String(userMsg.timestamp);
+      if (!keyPart) return null;
+      return {
+        anchorKey: `user:${keyPart}`,
+        kind: "user",
+        ...(userMsg.seq !== undefined ? { seq: userMsg.seq } : {}),
+        ...(userMsg.messageId ? { messageId: userMsg.messageId } : {}),
+        timestamp: new Date(userMsg.timestamp).toISOString(),
+        ...(userMsg.message.trim()
+          ? { preview: userMsg.message.replace(/\s+/g, " ").trim().slice(0, 120) }
+          : {}),
+      };
+    }
+
+    if (!boundary || boundary.inFlight) return null;
+    const keyPart =
+      boundary.boundarySeq !== undefined
+        ? `seq:${boundary.boundarySeq}`
+        : boundary.boundaryMessageId || boundary.boundaryTimestamp || "";
+    if (!keyPart) return null;
+    return {
+      anchorKey: `assistant:${keyPart}`,
+      kind: "assistant",
+      ...(boundary.boundarySeq !== undefined ? { seq: boundary.boundarySeq } : {}),
+      ...(boundary.boundaryMessageId ? { messageId: boundary.boundaryMessageId } : {}),
+      ...(boundary.boundaryTimestamp ? { timestamp: boundary.boundaryTimestamp } : {}),
+      ...(boundary.boundaryPreview ? { preview: boundary.boundaryPreview } : {}),
+    };
+  }
+
+  function ForklyContextToggleButton(props: { kind: "user" | "assistant" }) {
+    const agent = useContext(AgentCtx);
+    const userMsg = useContext(UserMsgCtx);
+    const boundary = useContext(BoundaryCtx);
+    const [hovered, setHovered] = useState(false);
+
+    const anchor = buildContextAnchorForSlot(props.kind, userMsg, boundary);
+    const agentId = agent?.agentId ?? "";
+    const ctxState = useSyncExternalStore(
+      subscribeContextState,
+      () => (agentId ? getCachedContextState(agentId) : EMPTY_CONTEXT_STATE),
+      () => EMPTY_CONTEXT_STATE,
+    );
+
+    const handler =
+      agent && agent.hasSupportedSegment && anchor
+        ? pickHandler(state.handlers, agent.serverId)
+        : null;
+
+    const isSelected = Boolean(anchor && ctxState.anchor?.anchorKey === anchor.anchorKey);
+
+    const handlePress = useCallback(() => {
+      if (!handler?.onSetContextAnchor || !agent || !anchor) return;
+      const prev = getCachedContextState(agent.agentId);
+      const nextAnchor = prev.anchor?.anchorKey === anchor.anchorKey ? null : anchor;
+      const optimistic: AgentContextAnchorState = {
+        anchor: nextAnchor,
+        appliedAnchorKey: prev.appliedAnchorKey,
+        needsSync: (nextAnchor?.anchorKey ?? null) !== prev.appliedAnchorKey,
+      };
+      setCachedContextState(agent.agentId, optimistic);
+      void handler
+        .onSetContextAnchor(agent.agentId, anchor, agent.toast)
+        .then((confirmed) => {
+          setCachedContextState(agent.agentId, confirmed);
+        })
+        .catch(() => {
+          setCachedContextState(agent.agentId, prev);
+        });
+    }, [handler, agent, anchor]);
+
+    if (!handler || !anchor) return null;
+
+    const label = isSelected
+      ? "Context starts here (click to clear)"
+      : "Keep context from here onwards";
+    const iconColor = isSelected ? "#c4b5fd" : hovered ? "#e2e8f0" : "#8e939e";
+
+    return origJsx(Pressable, {
+      onPress: handlePress,
+      onHoverIn: () => setHovered(true),
+      onHoverOut: () => setHovered(false),
+      accessibilityRole: "button",
+      accessibilityLabel: label,
+      accessibilityState: { selected: isSelected },
+      hitSlop: 4,
+      testID:
+        props.kind === "user"
+          ? "forkly-context-user-button"
+          : "forkly-context-assistant-button",
+      ...(Platform.OS === "web" ? { title: label } : {}),
+      style: {
+        width: 24,
+        height: 24,
+        borderRadius: 6,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: isSelected
+          ? "rgba(139, 92, 246, 0.22)"
+          : hovered
+            ? "rgba(148, 163, 184, 0.16)"
+            : "transparent",
+        borderWidth: isSelected ? 1 : 0,
+        borderColor: isSelected ? "rgba(167, 139, 250, 0.58)" : "transparent",
+      },
+      children: origJsx(Icon, {
+        icon: { svg: CONTEXT_START_SVG },
+        size: 14,
+        color: iconColor,
+      }),
+    });
+  }
+
+  function ForklyUserTrailingRowWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, children, style, pointerEvents, ...rest } = rawProps;
+    const agent = useContext(AgentCtx);
+    const userMsg = useContext(UserMsgCtx);
+    const anchor = buildContextAnchorForSlot("user", userMsg, null);
+    const agentId = agent?.agentId ?? "";
+    const ctxState = useSyncExternalStore(
+      subscribeContextState,
+      () => (agentId ? getCachedContextState(agentId) : EMPTY_CONTEXT_STATE),
+      () => EMPTY_CONTEXT_STATE,
+    );
+    const isSelected = Boolean(anchor && ctxState.anchor?.anchorKey === anchor.anchorKey);
+
+    const childArr = Array.isArray(children) ? [...children] : children ? [children] : [];
+    const contextBtn = origJsx(
+      ForklyContextToggleButton,
+      { kind: "user" },
+      "forkly-ctx-user",
+    );
+    // Insert right beside RewindMenu (index 2: after timestamp + RewindMenu, before CopyButton).
+    const insertAt = childArr.length >= 2 ? childArr.length - 1 : childArr.length;
+    childArr.splice(insertAt, 0, contextBtn);
+
+    return origJsx(OrigType, {
+      ...rest,
+      style: isSelected ? [style, { opacity: 1 }] : style,
+      pointerEvents: isSelected ? "auto" : pointerEvents,
+      children: childArr,
+    });
+  }
+
+  function ForklyAssistantForkSlotWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, ...props } = rawProps;
+    const agent = useContext(AgentCtx);
+    const boundary = useContext(BoundaryCtx);
+    const forkNode = origJsx(OrigType, props);
+    if (!agent || !agent.hasSupportedSegment || !boundary || boundary.inFlight) {
+      return forkNode;
+    }
+    return state.origJsxs(Fragment, {
+      children: [
+        forkNode,
+        origJsx(ForklyContextToggleButton, { kind: "assistant" }, "forkly-ctx-assistant"),
+      ],
+    });
+  }
+
+  function ForklyMessageInputWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, onSubmit: origOnSubmit, onQueue: origOnQueue, ...props } = rawProps;
+    const agentId = typeof props.voiceAgentId === "string" ? props.voiceAgentId : "";
+    const serverId = typeof props.voiceServerId === "string" ? props.voiceServerId : undefined;
+    const applyingRef = useRef(false);
+
+    const wrapDispatch = useCallback(
+      (origFn: unknown) => {
+        if (typeof origFn !== "function") return origFn;
+        return async (arg: unknown) => {
+          const fn = origFn as (payload: unknown) => unknown;
+          if (!agentId) return fn(arg);
+          const ctxState = getCachedContextState(agentId);
+          if (!ctxState.needsSync) {
+            return fn(arg);
+          }
+          if (applyingRef.current) return;
+          const handler = pickHandler(state.handlers, serverId);
+          if (!handler?.onApplyContextWindow) {
+            return fn(arg);
+          }
+          applyingRef.current = true;
+          try {
+            await handler.onApplyContextWindow(
+              agentId,
+              liveProviderByAgent.get(agentId),
+              liveToastByAgent.get(agentId),
+            );
+          } catch (error) {
+            liveToastByAgent
+              .get(agentId)
+              ?.error?.(error instanceof Error ? error.message : "Failed to apply context window");
+            return;
+          } finally {
+            applyingRef.current = false;
+          }
+          return fn(arg);
+        };
+      },
+      [agentId, serverId],
+    );
+
+    const wrappedOnSubmit = useMemo(() => wrapDispatch(origOnSubmit), [wrapDispatch, origOnSubmit]);
+    const wrappedOnQueue = useMemo(() => wrapDispatch(origOnQueue), [wrapDispatch, origOnQueue]);
+
+    return origJsx(OrigType, {
+      ...props,
+      onSubmit: wrappedOnSubmit,
+      ...(origOnQueue !== undefined ? { onQueue: wrappedOnQueue } : {}),
+    });
   }
 
   function ForklyNativeTrigger(rawProps: Record<string, unknown>) {
@@ -651,11 +970,16 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       [shouldInject, origCaps],
     );
 
+    const resolvedSeq =
+      (rawMessageId ? agent?.userSeqByItemId.get(rawMessageId) : undefined) ??
+      agent?.userSeqByItemId.get(itemId);
+
     const userMsgValue = useMemo<UserMessageContextValue | null>(
       () =>
         handler
           ? {
               injected: shouldInject,
+              seq: resolvedSeq,
               messageId: rawMessageId,
               itemId,
               timestamp,
@@ -664,7 +988,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
               attachments,
             }
           : null,
-      [handler, shouldInject, rawMessageId, itemId, timestamp, message, images, attachments],
+      [handler, shouldInject, resolvedSeq, rawMessageId, itemId, timestamp, message, images, attachments],
     );
 
     if (!handler || !userMsgValue) {
@@ -764,6 +1088,9 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     ForklyBoundaryProvider,
     ForklyNativeTrigger,
     ForklyUserMessageWrapper,
+    ForklyUserTrailingRowWrapper,
+    ForklyAssistantForkSlotWrapper,
+    ForklyMessageInputWrapper,
     ForklyRewindMenuWrapper,
     ForklyPluginTileWrapper,
   };
@@ -798,6 +1125,9 @@ export function installNativeReactOverrides(
       ForklyBoundaryProvider,
       ForklyNativeTrigger,
       ForklyUserMessageWrapper,
+      ForklyUserTrailingRowWrapper,
+      ForklyAssistantForkSlotWrapper,
+      ForklyMessageInputWrapper,
       ForklyRewindMenuWrapper,
       ForklyPluginTileWrapper,
     } = createForklyRuntimeComponents(state);
@@ -847,6 +1177,21 @@ export function installNativeReactOverrides(
             );
           }
 
+          // 0d. Intercept MessageInput submit/queue so active Context Start windows sync before sending.
+          if (
+            typeof props.onSubmit === "function" &&
+            typeof props.voiceAgentId === "string" &&
+            props.voiceAgentId.length > 0 &&
+            typeof props.onChangeText === "function" &&
+            type !== ForklyMessageInputWrapper
+          ) {
+            return origJsx(
+              ForklyMessageInputWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
           // 1. Mobile fork icon Pressable rendered by MenuTrigger (Desktop/Web uses client/web.ts DOM capture).
           if (
             isNativeMobile &&
@@ -855,6 +1200,32 @@ export function installNativeReactOverrides(
             type !== ForklyNativeTrigger
           ) {
             return origJsx(ForklyNativeTrigger, { ...props, __forklyOrigType: type }, resolvedKey);
+          }
+
+          // 1b. AssistantForkMenu inside CompletedTurnFooterRow -> render Context Start button beside Fork.
+          if (
+            typeof props.onFork === "function" &&
+            (typeof type === "function" || (typeof type === "object" && type !== null)) &&
+            type !== ForklyAssistantForkSlotWrapper &&
+            Object.keys(props).every((k) => k === "onFork" || k === "key")
+          ) {
+            return origJsx(
+              ForklyAssistantForkSlotWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          // 1c. UserMessage trailing row -> render Context Start button beside Rewind (and keep visible when selected).
+          if (
+            props.testID === "user-message-trailing-row" &&
+            type !== ForklyUserTrailingRowWrapper
+          ) {
+            return origJsx(
+              ForklyUserTrailingRowWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
           }
 
           // 2. RewindMenu rendered inside UserMessage (all platforms).
@@ -903,6 +1274,7 @@ export function installNativeReactOverrides(
                 boundarySeq: boundary.boundarySeq,
                 boundaryMessageId: boundary.boundaryMessageId,
                 boundaryTimestamp: boundary.boundaryTimestamp,
+                boundaryPreview: boundary.boundaryPreview,
                 children: inner,
               },
               resolvedKey,
@@ -945,10 +1317,8 @@ export function installNativeReactOverrides(
                 props.toast && typeof props.toast === "object"
                   ? (props.toast as HostToastLike)
                   : undefined;
-              const { hasSupportedSegment, preSwitchItemIds } = inspectStreamMultiHarness(
-                props.streamItems,
-                ctx.provider,
-              );
+              const { hasSupportedSegment, preSwitchItemIds, userSeqByItemId } =
+                inspectStreamMultiHarness(props.streamItems, ctx.provider);
               const inner = orig(type, props);
               return origJsx(
                 ForklyAgentProvider,
@@ -959,6 +1329,7 @@ export function installNativeReactOverrides(
                   provider: ctx.provider,
                   hasSupportedSegment,
                   preSwitchItemIds,
+                  userSeqByItemId,
                   toast,
                   children: inner,
                 },

@@ -11,6 +11,18 @@ export interface NativeForkResult {
   totalTurns: number;
 }
 
+export interface NativeCutoffHint {
+  targetText?: string;
+  targetMessageId?: string;
+  expectedSegmentTurns?: number;
+  overrideSourceFile?: string;
+}
+
+interface NativeTurnDescriptor {
+  id?: string;
+  text?: string;
+}
+
 export interface AgentPersistenceLike {
   provider?: string | null;
   sessionId?: string | null;
@@ -51,12 +63,62 @@ export function extractRawSessionId(
   return typeof sid === "string" && sid.trim() ? sid.trim() : null;
 }
 
-function resolveCutoff(totalTurns: number, cutoffTurn?: number): number {
+function normalizeMatchText(text: string | undefined): string {
+  return (text ?? "").replace(/\s+/g, " ").trim();
+}
+
+function resolveCutoff(
+  totalTurns: number,
+  cutoffTurn?: number,
+  nativeTurns?: readonly NativeTurnDescriptor[],
+  hint?: NativeCutoffHint,
+): number {
   if (totalTurns <= 0) {
     throw new Error("Source session has no user turns to fork.");
   }
   if (cutoffTurn === undefined) return totalTurns;
-  if (cutoffTurn < 1 || cutoffTurn > totalTurns) {
+  if (cutoffTurn < 1) {
+    throw new Error(`Turn ${cutoffTurn} is out of range (session has ${totalTurns} turn${totalTurns === 1 ? "" : "s"}).`);
+  }
+
+  // When timeline turn count differs from the provider's native turn count (e.g. chunked replay,
+  // rejected/rate-limited turns, or steered coalescing), align by message ID or text first.
+  const countMismatched =
+    hint?.expectedSegmentTurns !== undefined && hint.expectedSegmentTurns !== totalTurns;
+
+  if ((countMismatched || cutoffTurn > totalTurns) && nativeTurns && nativeTurns.length === totalTurns) {
+    if (hint?.targetMessageId) {
+      const byId = nativeTurns.findIndex((t) => t.id === hint.targetMessageId);
+      if (byId !== -1) return byId + 1;
+    }
+    const targetNorm = normalizeMatchText(hint?.targetText);
+    if (targetNorm.length > 0) {
+      let bestIdx = -1;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < nativeTurns.length; i += 1) {
+        const nativeNorm = normalizeMatchText(nativeTurns[i]!.text);
+        if (!nativeNorm) continue;
+        const matched =
+          nativeNorm === targetNorm ||
+          (targetNorm.length >= 12 && nativeNorm.includes(targetNorm)) ||
+          (nativeNorm.length >= 12 && targetNorm.includes(nativeNorm));
+        if (!matched) continue;
+        const dist = Math.abs(i + 1 - cutoffTurn);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx !== -1) return bestIdx + 1;
+    }
+  }
+
+  if (cutoffTurn > totalTurns) {
+    // Only clamp when callers already validated cutoff against Paseo's timeline segment; explicit
+    // out-of-range calls without expectedSegmentTurns still fail fast.
+    if (hint?.expectedSegmentTurns !== undefined) {
+      return totalTurns;
+    }
     throw new Error(`Turn ${cutoffTurn} is out of range (session has ${totalTurns} turn${totalTurns === 1 ? "" : "s"}).`);
   }
   return cutoffTurn;
@@ -88,10 +150,14 @@ function replaceFixedLengthBytes(
 export async function forkAntigravitySession(
   sourceSessionId: string,
   cutoffTurn?: number,
+  hint?: NativeCutoffHint,
 ): Promise<NativeForkResult> {
   const baseDir = path.join(homedir(), ".gemini", "antigravity-cli");
   const convDir = path.join(baseDir, "conversations");
-  const srcDb = path.join(convDir, `${sourceSessionId}.db`);
+  const srcDb =
+    hint?.overrideSourceFile && existsSync(hint.overrideSourceFile)
+      ? hint.overrideSourceFile
+      : path.join(convDir, `${sourceSessionId}.db`);
   if (!existsSync(srcDb)) {
     throw new Error(`Antigravity conversation DB not found: ${srcDb}`);
   }
@@ -126,10 +192,17 @@ export async function forkAntigravitySession(
         cascadeId = metaRow.cascade_id;
 
         const userRows = db
-          .prepare("SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC")
-          .all() as Array<{ idx: number }>;
+          .prepare("SELECT idx, step_payload AS data FROM steps WHERE step_type = 14 ORDER BY idx ASC")
+          .all() as Array<{ idx: number; data: Uint8Array | null }>;
         totalTurns = userRows.length;
-        keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+        const nativeTurns: NativeTurnDescriptor[] = userRows.map((row) => ({
+          text: row.data
+            ? Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength)
+                .toString("utf8")
+                .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, " ")
+            : "",
+        }));
+        keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
 
         if (keptTurns < totalTurns) {
           const cutIdx = userRows[keptTurns]!.idx;
@@ -250,12 +323,29 @@ async function findPiSessionFile(
   throw new Error(`Pi session file not found for session ${sessionId}`);
 }
 
+function extractPiEntryText(entry: Record<string, unknown>): string {
+  const msg = entry.message as { content?: unknown } | undefined;
+  if (typeof msg?.content === "string") return msg.content;
+  if (Array.isArray(msg?.content)) {
+    return msg.content
+      .filter((b): b is { type?: unknown; text: string } => typeof b === "object" && b !== null && typeof (b as { text?: unknown }).text === "string")
+      .map((b) => b.text)
+      .join("\n");
+  }
+  return "";
+}
+
 export async function forkPiSession(
   sourceSessionId: string,
   nativeHandle: string | null | undefined,
   cutoffTurn?: number,
+  hint?: NativeCutoffHint,
 ): Promise<NativeForkResult> {
-  const sourceFile = await findPiSessionFile(sourceSessionId, nativeHandle);
+  const liveFile = await findPiSessionFile(sourceSessionId, nativeHandle);
+  const sourceFile =
+    hint?.overrideSourceFile && existsSync(hint.overrideSourceFile)
+      ? hint.overrideSourceFile
+      : liveFile;
   const raw = await readFile(sourceFile, "utf8");
   const lines = raw.slice(0, raw.lastIndexOf("\n") + 1).split("\n").filter((ln) => ln.trim());
   if (lines.length === 0) {
@@ -309,7 +399,14 @@ export async function forkPiSession(
   }
 
   const totalTurns = userIndices.length;
-  const keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+  const nativeTurns: NativeTurnDescriptor[] = userIndices.map((idx) => {
+    const entry = activeBranch[idx]!;
+    return {
+      id: typeof entry.id === "string" ? entry.id : undefined,
+      text: extractPiEntryText(entry),
+    };
+  });
+  const keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
   const endIdx = keptTurns < totalTurns ? userIndices[keptTurns]! : activeBranch.length;
   const keptBranch = activeBranch.slice(0, endIdx);
 
@@ -337,7 +434,7 @@ export async function forkPiSession(
   const kept = [{ ...header, id: newSessionId, timestamp: nowIso }, ...keptBranch];
 
   const slug = nowIso.replace(/[:.]/g, "-");
-  const targetFile = path.join(path.dirname(sourceFile), `${slug}_${newSessionId}.jsonl`);
+  const targetFile = path.join(path.dirname(liveFile), `${slug}_${newSessionId}.jsonl`);
   await writeFile(targetFile, `${kept.map((e) => JSON.stringify(e)).join("\n")}\n`, {
     flag: "wx",
     mode: 0o600,
@@ -405,8 +502,13 @@ async function findCodexRollout(sessionId: string): Promise<{ filePath: string; 
 export async function forkCodexSession(
   sourceSessionId: string,
   cutoffTurn?: number,
+  hint?: NativeCutoffHint,
 ): Promise<NativeForkResult> {
-  const { filePath: sourceFile, codexHome } = await findCodexRollout(sourceSessionId);
+  const { filePath: liveFile, codexHome } = await findCodexRollout(sourceSessionId);
+  const sourceFile =
+    hint?.overrideSourceFile && existsSync(hint.overrideSourceFile)
+      ? hint.overrideSourceFile
+      : liveFile;
   const raw = await readFile(sourceFile, "utf8");
   const lines = raw.slice(0, raw.lastIndexOf("\n") + 1).split("\n").filter((ln) => ln.trim());
   if (lines.length === 0) {
@@ -446,7 +548,26 @@ export async function forkCodexSession(
 
   const turnStarts = taskStartIndices.length > 0 ? taskStartIndices : fallbackUserIndices;
   const totalTurns = turnStarts.length;
-  const keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+  const nativeTurns: NativeTurnDescriptor[] = turnStarts.map((startIdx, idx) => {
+    const nextIdx = idx + 1 < turnStarts.length ? turnStarts[idx + 1]! : parsed.length;
+    let text = "";
+    for (let j = startIdx; j < nextIdx; j += 1) {
+      const e = parsed[j]!;
+      const payload = (e.payload ?? {}) as Record<string, unknown>;
+      if (e.type === "response_item" && payload.type === "message" && payload.role === "user" && Array.isArray(payload.content)) {
+        const joined = payload.content
+          .filter((c): c is { text: string } => typeof c === "object" && c !== null && typeof (c as { text?: unknown }).text === "string")
+          .map((c) => c.text)
+          .join("\n");
+        if (joined && !joined.trimStart().startsWith("<environment_context>")) {
+          text = joined;
+          break;
+        }
+      }
+    }
+    return { text };
+  });
+  const keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
   const endLine = keptTurns < totalTurns ? turnStarts[keptTurns]! : lines.length;
 
   const newSessionId = randomUUID();
@@ -497,8 +618,13 @@ export async function forkClaudeSession(
   sourceSessionId: string,
   cwd: string,
   cutoffTurn?: number,
+  hint?: NativeCutoffHint,
 ): Promise<NativeForkResult> {
-  const sourceFile = await findClaudeTranscript(sourceSessionId, cwd);
+  const liveFile = await findClaudeTranscript(sourceSessionId, cwd);
+  const sourceFile =
+    hint?.overrideSourceFile && existsSync(hint.overrideSourceFile)
+      ? hint.overrideSourceFile
+      : liveFile;
   const raw = await readFile(sourceFile, "utf8");
   const lines = raw.slice(0, raw.lastIndexOf("\n") + 1).split("\n").filter((ln) => ln.trim());
   const entries = lines.map((line, i) => {
@@ -523,7 +649,24 @@ export async function forkClaudeSession(
   }
 
   const totalTurns = userIndices.length;
-  const keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+  const nativeTurns: NativeTurnDescriptor[] = userIndices.map((idx) => {
+    const entry = entries[idx]!;
+    const msg = entry.message as { content?: unknown } | undefined;
+    const text =
+      typeof msg?.content === "string"
+        ? msg.content
+        : Array.isArray(msg?.content)
+          ? msg.content
+              .filter((b): b is { text: string } => typeof b === "object" && b !== null && typeof (b as { text?: unknown }).text === "string")
+              .map((b) => b.text)
+              .join("\n")
+          : "";
+    return {
+      id: typeof entry.uuid === "string" ? entry.uuid : undefined,
+      text,
+    };
+  });
+  const keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
   const endLine = keptTurns < totalTurns ? userIndices[keptTurns]! : entries.length;
   const newSessionId = randomUUID();
   const kept = entries.slice(0, endLine).map((entry) =>
@@ -592,7 +735,7 @@ export async function forkClaudeSession(
     }
   }
 
-  const targetFile = path.join(path.dirname(sourceFile), `${newSessionId}.jsonl`);
+  const targetFile = path.join(path.dirname(liveFile), `${newSessionId}.jsonl`);
   await writeFile(targetFile, `${kept.map((e) => JSON.stringify(e)).join("\n")}\n`, {
     flag: "wx",
     mode: 0o600,
@@ -736,6 +879,7 @@ async function forkOpenCodeViaHttp(
   server: OpenCodeServerInfo,
   sourceSessionId: string,
   cutoffTurn?: number,
+  hint?: NativeCutoffHint,
 ): Promise<NativeForkResult | null> {
   const headers = openCodeAuthHeaders(server);
   const encSid = encodeURIComponent(sourceSessionId);
@@ -779,7 +923,8 @@ async function forkOpenCodeViaHttp(
 
   const userMessages = allMessages.filter((m) => m.type === "user");
   const totalTurns = userMessages.length;
-  const keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+  const nativeTurns: NativeTurnDescriptor[] = userMessages.map((m) => ({ id: m.id }));
+  const keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
   const before = keptTurns < totalTurns ? userMessages[keptTurns]!.id : undefined;
 
   const forkResp = await fetchWithTimeout(
@@ -851,6 +996,7 @@ function insertRowFromObject(
 function forkOpenCodeViaSqlite(
   sourceSessionId: string,
   cutoffTurn?: number,
+  hint?: NativeCutoffHint,
 ): NativeForkResult {
   const dataHome = process.env.XDG_DATA_HOME ?? path.join(homedir(), ".local", "share");
   const dbPath = path.join(dataHome, "opencode", "opencode.db");
@@ -875,7 +1021,8 @@ function forkOpenCodeViaSqlite(
             .all(sourceSessionId) as Array<Record<string, unknown>>;
           const userMsgs = allMsgs.filter((m) => m.type === "user");
           const totalTurns = userMsgs.length;
-          const keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+          const nativeTurns: NativeTurnDescriptor[] = userMsgs.map((m) => ({ id: String(m.id) }));
+          const keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
           const cutSeq =
             keptTurns < totalTurns ? Number(userMsgs[keptTurns]!.seq) : Number.POSITIVE_INFINITY;
           const keptMsgs = allMsgs.filter((m) => Number(m.seq) < cutSeq);
@@ -1010,7 +1157,8 @@ function forkOpenCodeViaSqlite(
           }
 
           const totalTurns = userIndices.length;
-          const keptTurns = resolveCutoff(totalTurns, cutoffTurn);
+          const nativeTurns: NativeTurnDescriptor[] = userIndices.map((i) => ({ id: String(allMsgs[i]!.id) }));
+          const keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
           const endIdx = keptTurns < totalTurns ? userIndices[keptTurns]! : allMsgs.length;
           const keptMsgs = allMsgs.slice(0, endIdx);
 
@@ -1086,13 +1234,14 @@ function forkOpenCodeViaSqlite(
 export async function forkOpenCodeSession(
   sourceSessionId: string,
   cutoffTurn?: number,
+  hint?: NativeCutoffHint,
 ): Promise<NativeForkResult> {
   const server = await discoverOpenCodeServer();
   if (server) {
-    const viaHttp = await forkOpenCodeViaHttp(server, sourceSessionId, cutoffTurn);
+    const viaHttp = await forkOpenCodeViaHttp(server, sourceSessionId, cutoffTurn, hint);
     if (viaHttp) return viaHttp;
   }
-  return forkOpenCodeViaSqlite(sourceSessionId, cutoffTurn);
+  return forkOpenCodeViaSqlite(sourceSessionId, cutoffTurn, hint);
 }
 
 // ============================================================================
@@ -1268,4 +1417,298 @@ export function restoreTimelineUserAttachments(
   } finally {
     db.close();
   }
+}
+
+// ============================================================================
+// Stored Agent Metadata & Session Reset / Backup Helpers (Context Window)
+// ============================================================================
+
+function getPaseoHome(): string {
+  return process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
+}
+
+function getBackupFilePath(agentId: string, provider: string, rawSessionId: string): string {
+  const safeAgent = agentId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const safeSid = rawSessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const ext = provider === "antigravity" ? ".db" : ".jsonl";
+  return path.join(getPaseoHome(), "plugin-data", "forkly", "backups", safeAgent, `${provider}_${safeSid}${ext}`);
+}
+
+export function findPreResetBackup(
+  agentId: string,
+  provider: string,
+  rawSessionId: string,
+): string | undefined {
+  if (provider === "opencode") return undefined;
+  const candidate = getBackupFilePath(agentId, provider, rawSessionId);
+  return existsSync(candidate) ? candidate : undefined;
+}
+
+/** Reads `previousSessions` from `$PASEO_HOME/agents/<scope>/<agentId>.json` if present. */
+export async function loadStoredAgentPreviousSessions(
+  agentId: string,
+): Promise<AgentPersistenceLike[]> {
+  const agentsDir = path.join(getPaseoHome(), "agents");
+  if (!existsSync(agentsDir)) return [];
+  const targetName = `${agentId}.json`;
+  const found = await walkFindFile(agentsDir, (name) => name === targetName, 2);
+  if (!found) return [];
+  try {
+    const raw = await readFile(found, "utf8");
+    const parsed = JSON.parse(raw) as { previousSessions?: unknown };
+    if (!Array.isArray(parsed.previousSessions)) return [];
+    return parsed.previousSessions.filter(
+      (item): item is AgentPersistenceLike =>
+        typeof item === "object" && item !== null && !Array.isArray(item),
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function backupFileOnce(srcPath: string, dstPath: string): Promise<void> {
+  if (existsSync(dstPath)) return;
+  await mkdir(path.dirname(dstPath), { recursive: true });
+  await copyFile(srcPath, dstPath);
+}
+
+/**
+ * Backs up the active provider session (once) and clears its conversation turns to 0 while
+ * keeping the same session ID/header so `daemon.refreshAgent(agentId)` resumes cleanly with
+ * zero prior turns and receives only the active context window via `agent.open.before`.
+ */
+export async function resetProviderSessionToEmpty(params: {
+  agentId: string;
+  provider: string;
+  rawSessionId: string;
+  nativeHandle?: string | null;
+  cwd: string;
+}): Promise<boolean> {
+  const { agentId, provider, rawSessionId, nativeHandle, cwd } = params;
+
+  if (provider === "antigravity") {
+    const dbPath = path.join(
+      homedir(),
+      ".gemini",
+      "antigravity-cli",
+      "conversations",
+      `${rawSessionId}.db`,
+    );
+    if (!existsSync(dbPath)) return false;
+
+    const db = new DatabaseSync(dbPath, { timeout: 5000 });
+    try {
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } finally {
+      db.close();
+    }
+
+    const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
+    await backupFileOnce(dbPath, bakPath);
+
+    const clearDb = new DatabaseSync(dbPath, { timeout: 5000 });
+    try {
+      clearDb.exec(
+        "BEGIN IMMEDIATE; DELETE FROM steps; DELETE FROM gen_metadata; DELETE FROM executor_metadata; DELETE FROM parent_references; DELETE FROM battle_mode_infos; COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
+      );
+    } finally {
+      clearDb.close();
+    }
+    return true;
+  }
+
+  if (provider === "pi") {
+    const filePath = await findPiSessionFile(rawSessionId, nativeHandle);
+    const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
+    await backupFileOnce(filePath, bakPath);
+
+    const raw = await readFile(filePath, "utf8");
+    const lines = raw.slice(0, raw.lastIndexOf("\n") + 1).split("\n").filter((ln) => ln.trim());
+    if (lines.length === 0) return false;
+    const entries = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    const kept: Record<string, unknown>[] = [entries[0]!];
+    for (let i = 1; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      if (entry.type === "model_change" || entry.type === "thinking_level_change") {
+        const prev = kept.length > 1 ? kept[kept.length - 1]! : null;
+        kept.push({
+          ...entry,
+          parentId: prev && typeof prev.id === "string" ? prev.id : null,
+        });
+      }
+    }
+    await writeFile(filePath, `${kept.map((e) => JSON.stringify(e)).join("\n")}\n`, { mode: 0o600 });
+    return true;
+  }
+
+  if (provider === "codex") {
+    const { filePath } = await findCodexRollout(rawSessionId);
+    const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
+    await backupFileOnce(filePath, bakPath);
+
+    const raw = await readFile(filePath, "utf8");
+    const firstNewline = raw.indexOf("\n");
+    const headerLine = firstNewline === -1 ? raw.trim() : raw.slice(0, firstNewline).trim();
+    if (!headerLine) return false;
+    await writeFile(filePath, `${headerLine}\n`, { mode: 0o600 });
+    return true;
+  }
+
+  if (provider === "claude") {
+    const filePath = await findClaudeTranscript(rawSessionId, cwd);
+    const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
+    await backupFileOnce(filePath, bakPath);
+    await writeFile(filePath, "", { mode: 0o600 });
+    return true;
+  }
+
+  if (provider === "opencode") {
+    const dataHome = process.env.XDG_DATA_HOME ?? path.join(homedir(), ".local", "share");
+    const dbPath = path.join(dataHome, "opencode", "opencode.db");
+    if (!existsSync(dbPath)) return false;
+
+    const db = new DatabaseSync(dbPath, { timeout: 5000 });
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        if (sqliteTableExists(db, "session_v2")) {
+          const exists = db
+            .prepare("SELECT 1 FROM session_v2 WHERE id = ?")
+            .get(rawSessionId);
+          if (exists) {
+            if (sqliteTableExists(db, "session_part")) {
+              db.prepare("DELETE FROM session_part WHERE session_id = ?").run(rawSessionId);
+            }
+            if (sqliteTableExists(db, "blob_ref")) {
+              db.prepare("DELETE FROM blob_ref WHERE session_id = ?").run(rawSessionId);
+            }
+            if (sqliteTableExists(db, "session_message")) {
+              db.prepare("DELETE FROM session_message WHERE session_id = ?").run(rawSessionId);
+            }
+            db.exec("COMMIT");
+            return true;
+          }
+        }
+        if (sqliteTableExists(db, "session")) {
+          const exists = db
+            .prepare("SELECT 1 FROM session WHERE id = ?")
+            .get(rawSessionId);
+          if (exists) {
+            if (sqliteTableExists(db, "part")) {
+              db.prepare("DELETE FROM part WHERE session_id = ?").run(rawSessionId);
+            }
+            if (sqliteTableExists(db, "message")) {
+              db.prepare("DELETE FROM message WHERE session_id = ?").run(rawSessionId);
+            }
+            db.exec("COMMIT");
+            return true;
+          }
+        }
+        db.exec("ROLLBACK");
+        return false;
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // Ignore rollback failure.
+        }
+        throw error;
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  return false;
+}
+
+const SWITCH_SUMMARY_BLOCK_RE = /<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/g;
+
+/**
+ * Strips Paseo's unfiltered `<chat-history-summary>...</chat-history-summary>` from turn 1 of a
+ * newly provider-switched session when a Forkly context anchor was active during the switch, so
+ * subsequent turns on the new harness do not carry pre-anchor tokens.
+ */
+export async function stripSwitchHandoffFromSession(params: {
+  provider: string;
+  rawSessionId: string;
+  nativeHandle?: string | null;
+  cwd: string;
+}): Promise<boolean> {
+  const { provider, rawSessionId, nativeHandle, cwd } = params;
+
+  if (provider === "antigravity") {
+    const dbPath = path.join(
+      homedir(),
+      ".gemini",
+      "antigravity-cli",
+      "conversations",
+      `${rawSessionId}.db`,
+    );
+    if (!existsSync(dbPath)) return false;
+    const db = new DatabaseSync(dbPath, { timeout: 5000 });
+    try {
+      const row = db
+        .prepare("SELECT idx, step_payload AS data FROM steps WHERE step_type = 14 ORDER BY idx ASC LIMIT 1")
+        .get() as { idx: number; data: Uint8Array | null } | undefined;
+      if (!row?.data) return false;
+      const buf = Buffer.from(row.data);
+      const startTag = Buffer.from("<chat-history-summary>", "utf8");
+      const endTag = Buffer.from("</chat-history-summary>", "utf8");
+      const startIdx = buf.indexOf(startTag);
+      const endIdx = startIdx !== -1 ? buf.indexOf(endTag, startIdx) : -1;
+      if (startIdx === -1 || endIdx === -1) return false;
+      // Preserve exact byte length so protobuf string wire lengths remain valid.
+      buf.fill(0x20, startIdx, endIdx + endTag.length);
+      db.prepare("UPDATE steps SET step_payload = ? WHERE idx = ?").run(buf, row.idx);
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      return true;
+    } finally {
+      db.close();
+    }
+  }
+
+  if (provider === "pi" || provider === "codex" || provider === "claude") {
+    const filePath =
+      provider === "pi"
+        ? await findPiSessionFile(rawSessionId, nativeHandle)
+        : provider === "codex"
+          ? (await findCodexRollout(rawSessionId)).filePath
+          : await findClaudeTranscript(rawSessionId, cwd);
+    const raw = await readFile(filePath, "utf8");
+    if (!raw.includes("<chat-history-summary>")) return false;
+    const lines = raw.split("\n");
+    let modified = false;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (!line || !line.includes("<chat-history-summary>")) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        const cleanStrings = (node: unknown): unknown => {
+          if (typeof node === "string") {
+            const cleaned = node.replace(SWITCH_SUMMARY_BLOCK_RE, "");
+            if (cleaned !== node) modified = true;
+            return cleaned;
+          }
+          if (Array.isArray(node)) return node.map(cleanStrings);
+          if (node && typeof node === "object") {
+            const next: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+              next[k] = cleanStrings(v);
+            }
+            return next;
+          }
+          return node;
+        };
+        lines[i] = JSON.stringify(cleanStrings(parsed));
+      } catch {
+        // Leave non-JSON lines intact.
+      }
+    }
+    if (!modified) return false;
+    await writeFile(filePath, lines.join("\n"), { mode: 0o600 });
+    return true;
+  }
+
+  return false;
 }

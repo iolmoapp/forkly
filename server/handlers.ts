@@ -2,25 +2,39 @@ import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   isSupportedProvider,
+  type applyContextWindowRpc,
   type finalizeRewindRpc,
   type forkAtTurnRpc,
+  type getContextStateRpc,
   type listTurnsRpc,
   type rewindToMessageRpc,
   type SelectedAgentConfig,
+  type setContextAnchorRpc,
   type StagedProviderSwitch,
   type syncSettingsRpc,
   type TurnSummary,
 } from "../shared/contracts";
 import {
+  applyContextWindowForAgent,
+  deleteAgentContextState,
+  getAgentContextState,
+  getStoredContextRecord,
+  inheritContextStateOnFork,
+  setAgentContextAnchor,
+} from "./context-window";
+import {
   extractRawSessionId,
+  findPreResetBackup,
   forkAntigravitySession,
   forkClaudeSession,
   forkCodexSession,
   forkOpenCodeSession,
   forkPiSession,
+  loadStoredAgentPreviousSessions,
   renameOpenCodeSessionBestEffort,
   restoreTimelineUserAttachments,
   type AgentPersistenceLike,
+  type NativeCutoffHint,
   type NativeForkResult,
   type UserTurnAttachments,
 } from "./forkers";
@@ -43,10 +57,15 @@ interface TimelineEntryLike {
   seqEnd?: number;
   turnId?: string | null;
   timestamp?: string | null;
+  rejected?: boolean;
+  provider?: string | null;
   item: {
     type: string;
     text?: string;
     messageId?: string;
+    clientMessageId?: string;
+    name?: string;
+    status?: string;
     images?: unknown[];
     attachments?: unknown[];
     fromProvider?: string | null;
@@ -54,6 +73,23 @@ interface TimelineEntryLike {
     fromSessionId?: string | null;
     toSessionId?: string | null;
   };
+}
+
+/**
+ * One logical user turn in the canonical timeline. Merges consecutive/chunked `user_message` rows
+ * sharing a `messageId` (e.g. long Antigravity `<chat-history-summary>` chunks replayed as two
+ * `user_message_chunk:1` rows) and skips rejected prompts that never reached the provider.
+ */
+interface LogicalUserTurn {
+  turnNumber: number;
+  seqStart?: number;
+  seqEnd?: number;
+  turnId?: string | null;
+  timestamp?: string | null;
+  text: string;
+  messageIds: string[];
+  images: Record<string, unknown>[];
+  attachments: Record<string, unknown>[];
 }
 
 interface AuthoritativeAgentLike {
@@ -189,63 +225,169 @@ async function fetchCanonicalTimeline(
   return pages.flat();
 }
 
-function summarizePrompt(raw: string | undefined, item?: TimelineEntryLike["item"]): string {
-  const cleaned = (raw ?? "").replace(/\s+/g, " ").trim();
+function mergeRecordArrays(
+  target: Record<string, unknown>[],
+  incoming: readonly Record<string, unknown>[],
+): void {
+  const seen = new Set(target.map((r) => (typeof r.id === "string" ? r.id : JSON.stringify(r))));
+  for (const rec of incoming) {
+    const key = typeof rec.id === "string" ? rec.id : JSON.stringify(rec);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    target.push(rec);
+  }
+}
+
+function extractLogicalUserTurns(entries: readonly TimelineEntryLike[]): LogicalUserTurn[] {
+  const turns: LogicalUserTurn[] = [];
+  let lastTurnInSegment: LogicalUserTurn | null = null;
+  let lastMsgKey: string | null = null;
+
+  for (const entry of entries) {
+    if (entry.item.type === "provider_switch") {
+      lastTurnInSegment = null;
+      lastMsgKey = null;
+      continue;
+    }
+    if (entry.item.type !== "user_message" || entry.rejected) continue;
+
+    const msgId =
+      typeof entry.item.messageId === "string" && entry.item.messageId
+        ? entry.item.messageId
+        : null;
+    const clientMsgId =
+      typeof entry.item.clientMessageId === "string" && entry.item.clientMessageId
+        ? entry.item.clientMessageId
+        : null;
+    const dedupKey = clientMsgId ?? msgId;
+
+    const images = toPlainRecordArray(entry.item.images);
+    const attachments = toPlainRecordArray(entry.item.attachments);
+    const text = entry.item.text ?? "";
+
+    if (dedupKey && dedupKey === lastMsgKey && lastTurnInSegment) {
+      if (text.length > lastTurnInSegment.text.length) {
+        lastTurnInSegment.text = text;
+      }
+      if (typeof entry.seqEnd === "number") {
+        lastTurnInSegment.seqEnd = Math.max(lastTurnInSegment.seqEnd ?? entry.seqEnd, entry.seqEnd);
+      }
+      if (msgId && !lastTurnInSegment.messageIds.includes(msgId)) {
+        lastTurnInSegment.messageIds.push(msgId);
+      }
+      mergeRecordArrays(lastTurnInSegment.images, images);
+      mergeRecordArrays(lastTurnInSegment.attachments, attachments);
+      continue;
+    }
+
+    const turn: LogicalUserTurn = {
+      turnNumber: turns.length + 1,
+      seqStart: entry.seqStart,
+      seqEnd: entry.seqEnd ?? entry.seqStart,
+      turnId: entry.turnId,
+      timestamp: entry.timestamp,
+      text,
+      messageIds: msgId ? [msgId] : [],
+      images: [...images],
+      attachments: [...attachments],
+    };
+    turns.push(turn);
+    lastTurnInSegment = turn;
+    lastMsgKey = dedupKey;
+  }
+
+  return turns;
+}
+
+function summarizePrompt(raw: string | undefined, counts?: { images?: number; attachments?: number }): string {
+  const cleaned = (raw ?? "")
+    .replace(/<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (cleaned) return cleaned.length > 90 ? `${cleaned.slice(0, 89)}…` : cleaned;
-  const imageCount = Array.isArray(item?.images) ? item.images.length : 0;
-  const attachCount = Array.isArray(item?.attachments) ? item.attachments.length : 0;
-  if (imageCount > 0 || attachCount > 0) {
-    return `[${imageCount + attachCount} attachment${imageCount + attachCount === 1 ? "" : "s"}]`;
+  const total = (counts?.images ?? 0) + (counts?.attachments ?? 0);
+  if (total > 0) {
+    return `[${total} attachment${total === 1 ? "" : "s"}]`;
   }
   return "(empty message)";
 }
 
 function extractTurns(entries: readonly TimelineEntryLike[]): TurnSummary[] {
-  const turns: TurnSummary[] = [];
-  for (const entry of entries) {
-    if (entry.item.type !== "user_message") continue;
-    turns.push({
-      turnNumber: turns.length + 1,
-      preview: summarizePrompt(entry.item.text, entry.item),
-      ...(entry.timestamp ? { timestamp: entry.timestamp } : {}),
-      ...(entry.turnId ? { turnId: entry.turnId } : {}),
-    });
-  }
-  return turns;
+  return extractLogicalUserTurns(entries).map((turn) => ({
+    turnNumber: turn.turnNumber,
+    preview: summarizePrompt(turn.text, {
+      images: turn.images.length,
+      attachments: turn.attachments.length,
+    }),
+    ...(turn.timestamp ? { timestamp: turn.timestamp } : {}),
+    ...(turn.turnId ? { turnId: turn.turnId } : {}),
+  }));
 }
 
 /**
  * Partitions a single- or multi-harness canonical timeline into provider segments separated by
- * `provider_switch` markers so global turn indices map cleanly to each segment's native session.
+ * `provider_switch` markers so global logical turn indices map cleanly to each segment's native
+ * session, even across multiple harness switches and chunked `user_message_chunk` replays.
  */
 function buildHarnessSegments(
   entries: readonly TimelineEntryLike[],
   parent: AuthoritativeAgentLike,
+  previousSessions: readonly AgentPersistenceLike[] = [],
 ): HarnessSegment[] {
   const segments: HarnessSegment[] = [];
   let totalTurns = 0;
   let segStartTurn = 1;
   let curProvider: string | null = null;
   let curRawSid: string | null = null;
+  let lastDedupKey: string | null = null;
+
+  const findPreviousHandle = (provider: string, rawSid: string | null): { rawSid: string | null; nativeHandle: string | null } => {
+    for (const prev of previousSessions) {
+      if (prev.provider !== provider) continue;
+      const prevSid = extractRawSessionId(provider, prev);
+      if (rawSid && prevSid === rawSid) {
+        return { rawSid: prevSid, nativeHandle: prev.nativeHandle ?? null };
+      }
+    }
+    if (!rawSid) {
+      const match = previousSessions.find((p) => p.provider === provider);
+      if (match) {
+        return {
+          rawSid: extractRawSessionId(provider, match),
+          nativeHandle: match.nativeHandle ?? null,
+        };
+      }
+    }
+    return { rawSid, nativeHandle: null };
+  };
 
   for (const entry of entries) {
-    if (entry.item.type === "user_message") {
-      totalTurns += 1;
+    if (entry.item.type === "user_message" && !entry.rejected) {
+      const dedupKey =
+        (typeof entry.item.clientMessageId === "string" && entry.item.clientMessageId) ||
+        (typeof entry.item.messageId === "string" && entry.item.messageId) ||
+        null;
+      if (!(dedupKey && dedupKey === lastDedupKey)) {
+        totalTurns += 1;
+        lastDedupKey = dedupKey;
+      }
       continue;
     }
     if (entry.item.type !== "provider_switch") continue;
 
+    lastDedupKey = null;
     const fromProvider = entry.item.fromProvider ?? curProvider;
-    const fromRawSid =
+    const fromRawSidCandidate =
       fromProvider && entry.item.fromSessionId
         ? extractRawSessionId(fromProvider, { sessionId: entry.item.fromSessionId })
         : curRawSid;
     const localTurnCount = totalTurns - (segStartTurn - 1);
     if (fromProvider && localTurnCount > 0) {
+      const enriched = findPreviousHandle(fromProvider, fromRawSidCandidate);
       segments.push({
         provider: fromProvider,
-        rawSessionId: fromRawSid,
-        nativeHandle: null,
+        rawSessionId: enriched.rawSid,
+        nativeHandle: enriched.nativeHandle,
         globalStartTurn: segStartTurn,
         globalEndTurn: totalTurns,
         localTurnCount,
@@ -308,7 +450,7 @@ function resolveSegmentForGlobalTurn(
   throw new Error("Could not locate a persisted provider segment for that message.");
 }
 
-/** Maps a clicked assistant-turn boundary (seq / messageId / timestamp) to its 1-based user turn number. */
+/** Maps a clicked assistant-turn boundary (seq / messageId / timestamp) to its 1-based logical user turn number. */
 function resolveBoundaryCutoffTurn(
   entries: readonly TimelineEntryLike[],
   boundary: {
@@ -327,35 +469,52 @@ function resolveBoundaryCutoffTurn(
 
   if (entries.length === 0) return undefined;
 
+  const stepUserCount = (
+    entry: TimelineEntryLike,
+    state: { count: number; lastDedupKey: string | null },
+  ) => {
+    if (entry.item.type === "provider_switch") {
+      state.lastDedupKey = null;
+      return;
+    }
+    if (entry.item.type !== "user_message" || entry.rejected) return;
+    const dedupKey =
+      (typeof entry.item.clientMessageId === "string" && entry.item.clientMessageId) ||
+      (typeof entry.item.messageId === "string" && entry.item.messageId) ||
+      null;
+    if (!(dedupKey && dedupKey === state.lastDedupKey)) {
+      state.count += 1;
+      state.lastDedupKey = dedupKey;
+    }
+  };
+
   if (boundary.boundarySeq !== undefined) {
-    let userTurnCount = 0;
+    const state = { count: 0, lastDedupKey: null as string | null };
     let lastBefore = 0;
     for (const entry of entries) {
       if (typeof entry.seqStart === "number" && entry.seqStart > boundary.boundarySeq) {
         return lastBefore > 0 ? lastBefore : undefined;
       }
-      if (entry.item.type === "user_message") {
-        userTurnCount += 1;
-      }
-      lastBefore = userTurnCount;
+      stepUserCount(entry, state);
+      lastBefore = state.count;
       if (
         typeof entry.seqStart === "number" &&
         typeof entry.seqEnd === "number" &&
         boundary.boundarySeq >= entry.seqStart &&
         boundary.boundarySeq <= entry.seqEnd
       ) {
-        return userTurnCount > 0 ? userTurnCount : undefined;
+        return state.count > 0 ? state.count : undefined;
       }
     }
-    if (userTurnCount > 0) return userTurnCount;
+    if (state.count > 0) return state.count;
   }
 
   if (boundary.boundaryMessageId) {
-    let userTurnCount = 0;
+    const state = { count: 0, lastDedupKey: null as string | null };
     for (const entry of entries) {
-      if (entry.item.type === "user_message") userTurnCount += 1;
+      stepUserCount(entry, state);
       if (entry.item.messageId === boundary.boundaryMessageId) {
-        return userTurnCount > 0 ? userTurnCount : undefined;
+        return state.count > 0 ? state.count : undefined;
       }
     }
   }
@@ -363,13 +522,13 @@ function resolveBoundaryCutoffTurn(
   if (boundary.boundaryTimestamp) {
     const targetMs = Date.parse(boundary.boundaryTimestamp);
     if (Number.isFinite(targetMs)) {
-      let userTurnCount = 0;
+      const state = { count: 0, lastDedupKey: null as string | null };
       let matchedTurn: number | undefined;
       for (const entry of entries) {
-        if (entry.item.type === "user_message") userTurnCount += 1;
+        stepUserCount(entry, state);
         const entryMs = entry.timestamp ? Date.parse(entry.timestamp) : Number.NaN;
         if (Number.isFinite(entryMs) && entryMs <= targetMs + 1000) {
-          matchedTurn = userTurnCount;
+          matchedTurn = state.count;
         }
       }
       if (matchedTurn && matchedTurn > 0) return matchedTurn;
@@ -379,21 +538,21 @@ function resolveBoundaryCutoffTurn(
   return undefined;
 }
 
-/** Locates the exact 1-based user turn entry matching a user message's id, timestamp, and text. */
+/** Locates the exact 1-based logical user turn matching a user message's id, timestamp, and text. */
 function findUserTurnEntry(
   entries: readonly TimelineEntryLike[],
   query: { messageId?: string; timestamp?: number; rewoundText: string },
-): { turnIndex: number; totalTurns: number; entry: TimelineEntryLike } {
-  const userEntries = entries.filter((e) => e.item.type === "user_message");
-  const totalTurns = userEntries.length;
+): { turnIndex: number; totalTurns: number; turn: LogicalUserTurn } {
+  const userTurns = extractLogicalUserTurns(entries);
+  const totalTurns = userTurns.length;
   if (totalTurns === 0) {
     throw new Error("This chat has no user messages to rewind.");
   }
 
   if (query.messageId) {
-    const byId = userEntries.findIndex((e) => e.item.messageId === query.messageId);
+    const byId = userTurns.findIndex((t) => t.messageIds.includes(query.messageId!));
     if (byId !== -1) {
-      return { turnIndex: byId + 1, totalTurns, entry: userEntries[byId]! };
+      return { turnIndex: byId + 1, totalTurns, turn: userTurns[byId]! };
     }
   }
 
@@ -403,10 +562,10 @@ function findUserTurnEntry(
   if (typeof targetMs === "number" && Number.isFinite(targetMs)) {
     let bestIdx = -1;
     let bestDelta = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < userEntries.length; i += 1) {
-      const entry = userEntries[i]!;
-      if ((entry.item.text ?? "").trim() !== targetText) continue;
-      const entryMs = entry.timestamp ? Date.parse(entry.timestamp) : Number.NaN;
+    for (let i = 0; i < userTurns.length; i += 1) {
+      const turn = userTurns[i]!;
+      if (turn.text.trim() !== targetText) continue;
+      const entryMs = turn.timestamp ? Date.parse(turn.timestamp) : Number.NaN;
       if (!Number.isFinite(entryMs)) continue;
       const delta = Math.abs(entryMs - targetMs);
       if (delta <= 5000 && delta < bestDelta) {
@@ -415,18 +574,18 @@ function findUserTurnEntry(
       }
     }
     if (bestIdx !== -1) {
-      return { turnIndex: bestIdx + 1, totalTurns, entry: userEntries[bestIdx]! };
+      return { turnIndex: bestIdx + 1, totalTurns, turn: userTurns[bestIdx]! };
     }
   }
 
   // Fallback: closest timestamp among matching text, or last matching text.
   let bestTextIdx = -1;
   let bestTextDelta = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < userEntries.length; i += 1) {
-    const entry = userEntries[i]!;
-    if ((entry.item.text ?? "").trim() !== targetText) continue;
-    if (typeof targetMs === "number" && Number.isFinite(targetMs) && entry.timestamp) {
-      const entryMs = Date.parse(entry.timestamp);
+  for (let i = 0; i < userTurns.length; i += 1) {
+    const turn = userTurns[i]!;
+    if (turn.text.trim() !== targetText) continue;
+    if (typeof targetMs === "number" && Number.isFinite(targetMs) && turn.timestamp) {
+      const entryMs = Date.parse(turn.timestamp);
       if (Number.isFinite(entryMs)) {
         const delta = Math.abs(entryMs - targetMs);
         if (delta < bestTextDelta) {
@@ -439,16 +598,16 @@ function findUserTurnEntry(
     bestTextIdx = i;
   }
   if (bestTextIdx !== -1) {
-    return { turnIndex: bestTextIdx + 1, totalTurns, entry: userEntries[bestTextIdx]! };
+    return { turnIndex: bestTextIdx + 1, totalTurns, turn: userTurns[bestTextIdx]! };
   }
 
   // Timestamp-only fallback for attachment-only or transformed user messages.
   if (typeof targetMs === "number" && Number.isFinite(targetMs)) {
     let bestTsIdx = -1;
     let bestTsDelta = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < userEntries.length; i += 1) {
-      const entry = userEntries[i]!;
-      const entryMs = entry.timestamp ? Date.parse(entry.timestamp) : Number.NaN;
+    for (let i = 0; i < userTurns.length; i += 1) {
+      const turn = userTurns[i]!;
+      const entryMs = turn.timestamp ? Date.parse(turn.timestamp) : Number.NaN;
       if (!Number.isFinite(entryMs)) continue;
       const delta = Math.abs(entryMs - targetMs);
       if (delta <= 5000 && delta < bestTsDelta) {
@@ -457,7 +616,7 @@ function findUserTurnEntry(
       }
     }
     if (bestTsIdx !== -1) {
-      return { turnIndex: bestTsIdx + 1, totalTurns, entry: userEntries[bestTsIdx]! };
+      return { turnIndex: bestTsIdx + 1, totalTurns, turn: userTurns[bestTsIdx]! };
     }
   }
 
@@ -470,18 +629,19 @@ async function runNativeForker(
   cwd: string,
   nativeHandle: string | null | undefined,
   cutoffTurn?: number,
+  hint?: NativeCutoffHint,
 ): Promise<NativeForkResult> {
   switch (provider) {
     case "antigravity":
-      return forkAntigravitySession(rawSid, cutoffTurn);
+      return forkAntigravitySession(rawSid, cutoffTurn, hint);
     case "pi":
-      return forkPiSession(rawSid, nativeHandle, cutoffTurn);
+      return forkPiSession(rawSid, nativeHandle, cutoffTurn, hint);
     case "codex":
-      return forkCodexSession(rawSid, cutoffTurn);
+      return forkCodexSession(rawSid, cutoffTurn, hint);
     case "claude":
-      return forkClaudeSession(rawSid, cwd, cutoffTurn);
+      return forkClaudeSession(rawSid, cwd, cutoffTurn, hint);
     case "opencode":
-      return forkOpenCodeSession(rawSid, cutoffTurn);
+      return forkOpenCodeSession(rawSid, cutoffTurn, hint);
     default:
       throw new Error(`Unsupported provider: ${provider}`);
   }
@@ -515,19 +675,47 @@ async function mirrorAgentSettings(
 }
 
 function extractSegmentUserAttachments(
-  entries: readonly TimelineEntryLike[],
+  logicalTurns: readonly LogicalUserTurn[],
   segment: HarnessSegment,
   localTurnCount: number,
 ): UserTurnAttachments[] {
   if (localTurnCount <= 0) return [];
-  const userEntries = entries.filter((e) => e.item.type === "user_message");
-  return userEntries
+  return logicalTurns
     .slice(segment.globalStartTurn - 1, segment.globalStartTurn - 1 + localTurnCount)
-    .map((entry) => ({
-      text: entry.item.text ?? "",
-      images: toPlainRecordArray(entry.item.images),
-      attachments: toPlainRecordArray(entry.item.attachments),
+    .map((turn) => ({
+      text: turn.text,
+      images: turn.images,
+      attachments: turn.attachments,
     }));
+}
+
+function buildCutoffHint(
+  agentId: string,
+  segment: HarnessSegment,
+  logicalTurns: readonly LogicalUserTurn[],
+  targetGlobalTurn: number,
+): NativeCutoffHint {
+  const targetTurn = logicalTurns[targetGlobalTurn - 1];
+  const ctxRecord = getStoredContextRecord(agentId);
+  let overrideSourceFile: string | undefined;
+  if (
+    ctxRecord &&
+    ctxRecord.appliedSessionId === segment.rawSessionId &&
+    ctxRecord.appliedAtSeq > 0 &&
+    targetTurn?.seqStart !== undefined &&
+    targetTurn.seqStart <= ctxRecord.appliedAtSeq
+  ) {
+    overrideSourceFile = segment.rawSessionId
+      ? findPreResetBackup(agentId, segment.provider, segment.rawSessionId)
+      : undefined;
+  }
+
+  return {
+    targetText: targetTurn?.text,
+    targetMessageId: targetTurn?.messageIds[0],
+    expectedSegmentTurns: segment.localTurnCount,
+    ...(overrideSourceFile ? { overrideSourceFile } : {}),
+  };
 }
 
 async function importAndMirrorAgent(params: {
@@ -638,8 +826,11 @@ export async function listTurns(
   { paseo }: PluginHandlerContext,
 ) {
   const agent = await fetchAuthoritativeAgent(agentId);
-  const entries = await fetchCanonicalTimeline(paseo, agentId);
-  const segments = buildHarnessSegments(entries, agent);
+  const [entries, previousSessions] = await Promise.all([
+    fetchCanonicalTimeline(paseo, agentId),
+    loadStoredAgentPreviousSessions(agentId),
+  ]);
+  const segments = buildHarnessSegments(entries, agent, previousSessions);
   const hasSupportedSegment = segments.some((s) => isSupportedProvider(s.provider));
   if (!hasSupportedSegment) {
     return {
@@ -680,8 +871,12 @@ export async function forkAtTurn(
 ) {
   const parent = await fetchAuthoritativeAgent(agentId);
   const liveSelection = resolveLiveSelection(parent, selectedConfig);
-  const entries = await fetchCanonicalTimeline(paseo, agentId);
-  const totalGlobalTurns = entries.filter((e) => e.item.type === "user_message").length;
+  const [entries, previousSessions] = await Promise.all([
+    fetchCanonicalTimeline(paseo, agentId),
+    loadStoredAgentPreviousSessions(agentId),
+  ]);
+  const logicalTurns = extractLogicalUserTurns(entries);
+  const totalGlobalTurns = logicalTurns.length;
   if (totalGlobalTurns === 0) {
     throw new Error("This chat has no user messages to fork yet. Send a message first.");
   }
@@ -701,7 +896,7 @@ export async function forkAtTurn(
     );
   }
 
-  const segments = buildHarnessSegments(entries, parent);
+  const segments = buildHarnessSegments(entries, parent, previousSessions);
   const { segment, localTurn } = resolveSegmentForGlobalTurn(segments, resolvedCutoff);
   if (!isSupportedProvider(segment.provider)) {
     throw new Error(
@@ -712,12 +907,14 @@ export async function forkAtTurn(
     throw new Error("This chat has no persisted provider session yet. Send a message first.");
   }
 
+  const cutoffHint = buildCutoffHint(agentId, segment, logicalTurns, resolvedCutoff);
   const forkResult = await runNativeForker(
     segment.provider,
     segment.rawSessionId,
     parent.cwd,
     segment.nativeHandle,
     localTurn,
+    cutoffHint,
   );
 
   const baseName = (parent.title?.trim() || "Chat")
@@ -739,8 +936,11 @@ export async function forkAtTurn(
     mirrorSettings: sameAsLiveHarness ? liveSelection : null,
     title: forkTitle,
     labelKey: "forkly.source-agent-id",
-    sourceTurnAttachments: extractSegmentUserAttachments(entries, segment, localTurn),
+    sourceTurnAttachments: extractSegmentUserAttachments(logicalTurns, segment, localTurn),
   });
+
+  const cutoffMaxSeq = logicalTurns[resolvedCutoff - 1]?.seqEnd;
+  inheritContextStateOnFork(agentId, importedId, cutoffMaxSeq);
 
   const stagedProviderSwitch = sameAsLiveHarness ? null : toStagedProviderSwitch(liveSelection);
 
@@ -771,16 +971,20 @@ export async function rewindToMessage(
     await withLocalDaemon((daemon) => daemon.cancelAgent(parent.id)).catch(() => undefined);
   }
 
-  const entries = await fetchCanonicalTimeline(paseo, agentId);
-  const { turnIndex: rewoundTurn, totalTurns, entry: matchedEntry } = findUserTurnEntry(entries, {
+  const [entries, previousSessions] = await Promise.all([
+    fetchCanonicalTimeline(paseo, agentId),
+    loadStoredAgentPreviousSessions(agentId),
+  ]);
+  const logicalTurns = extractLogicalUserTurns(entries);
+  const { turnIndex: rewoundTurn, totalTurns, turn: matchedTurn } = findUserTurnEntry(entries, {
     messageId,
     timestamp,
     rewoundText,
   });
 
-  const rewoundImages = toPlainRecordArray(matchedEntry.item.images);
-  const rewoundAttachments = toPlainRecordArray(matchedEntry.item.attachments);
-  const effectiveRewoundText = rewoundText || matchedEntry.item.text || "";
+  const rewoundImages = matchedTurn.images;
+  const rewoundAttachments = matchedTurn.attachments;
+  const effectiveRewoundText = rewoundText || matchedTurn.text || "";
 
   const keepTurns = rewoundTurn - 1;
   let newAgentId: string;
@@ -796,7 +1000,7 @@ export async function rewindToMessage(
       parentId: parent.id,
     });
   } else {
-    const segments = buildHarnessSegments(entries, parent);
+    const segments = buildHarnessSegments(entries, parent, previousSessions);
     const { segment, localTurn } = resolveSegmentForGlobalTurn(segments, keepTurns);
     if (!isSupportedProvider(segment.provider)) {
       throw new Error(
@@ -807,12 +1011,14 @@ export async function rewindToMessage(
       throw new Error("This chat has no persisted provider session yet.");
     }
 
+    const cutoffHint = buildCutoffHint(agentId, segment, logicalTurns, keepTurns);
     const forkResult = await runNativeForker(
       segment.provider,
       segment.rawSessionId,
       parent.cwd,
       segment.nativeHandle,
       localTurn,
+      cutoffHint,
     );
     if (segment.provider === "opencode" && parent.title) {
       await renameOpenCodeSessionBestEffort(forkResult.importSessionId, parent.title);
@@ -828,8 +1034,11 @@ export async function rewindToMessage(
       mirrorSettings: sameAsLiveHarness ? liveSelection : null,
       title: parent.title,
       labelKey: "forkly.rewound-from-agent-id",
-      sourceTurnAttachments: extractSegmentUserAttachments(entries, segment, localTurn),
+      sourceTurnAttachments: extractSegmentUserAttachments(logicalTurns, segment, localTurn),
     });
+
+    const keptMaxSeq = logicalTurns[keepTurns - 1]?.seqEnd;
+    inheritContextStateOnFork(agentId, newAgentId, keptMaxSeq);
 
     if (!sameAsLiveHarness) {
       stagedProviderSwitch = toStagedProviderSwitch(liveSelection);
@@ -861,6 +1070,7 @@ export async function finalizeRewind(
   }
   pendingRewindDeletions.delete(sourceAgentId);
   await withLocalDaemon((daemon) => daemon.deleteAgent(sourceAgentId));
+  deleteAgentContextState(sourceAgentId);
   return { deleted: true };
 }
 
@@ -879,5 +1089,29 @@ export async function syncSettings(
       options: options ?? null,
     });
     return { synced: true };
+  });
+}
+
+export async function getContextState({ agentId }: RpcInput<typeof getContextStateRpc>) {
+  return getAgentContextState(agentId);
+}
+
+export async function setContextAnchor({ agentId, anchor }: RpcInput<typeof setContextAnchorRpc>) {
+  return setAgentContextAnchor(agentId, anchor);
+}
+
+export async function applyContextWindow(
+  { agentId, stagedProviderSwitch }: RpcInput<typeof applyContextWindowRpc>,
+  { paseo }: PluginHandlerContext,
+) {
+  const [agent, entries] = await Promise.all([
+    fetchAuthoritativeAgent(agentId),
+    fetchCanonicalTimeline(paseo, agentId),
+  ]);
+  return applyContextWindowForAgent({
+    agentId,
+    agent,
+    entries,
+    stagedProviderSwitch,
   });
 }

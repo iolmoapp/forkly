@@ -120,6 +120,56 @@ export const syncSettingsRpc = defineRpc({
   }),
 });
 
+export const contextAnchorSchema = z.object({
+  anchorKey: z.string().min(1),
+  kind: z.enum(["user", "assistant"]),
+  seq: z.number().int().nonnegative().optional(),
+  messageId: z.string().min(1).optional(),
+  timestamp: z.string().min(1).optional(),
+  preview: z.string().optional(),
+});
+
+export type ContextAnchor = z.infer<typeof contextAnchorSchema>;
+
+export const getContextStateRpc = defineRpc({
+  name: "fork.context_get",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    anchor: contextAnchorSchema.nullable(),
+    appliedAnchorKey: z.string().nullable(),
+    needsSync: z.boolean(),
+  }),
+});
+
+export const setContextAnchorRpc = defineRpc({
+  name: "fork.context_set",
+  input: z.object({
+    agentId: z.string().min(1),
+    anchor: contextAnchorSchema.nullable(),
+  }),
+  output: z.object({
+    anchor: contextAnchorSchema.nullable(),
+    appliedAnchorKey: z.string().nullable(),
+    needsSync: z.boolean(),
+  }),
+});
+
+export const applyContextWindowRpc = defineRpc({
+  name: "fork.context_apply",
+  input: z.object({
+    agentId: z.string().min(1),
+    stagedProviderSwitch: stagedProviderSwitchSchema.nullable().optional(),
+  }),
+  output: z.object({
+    applied: z.boolean(),
+    resetPerformed: z.boolean(),
+    includedItems: z.number().int().nonnegative(),
+    appliedAnchorKey: z.string().nullable(),
+  }),
+});
+
 export const listingMediaItemSchema = z.object({
   id: z.string(),
   title: z.string(),

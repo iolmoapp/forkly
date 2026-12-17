@@ -1,11 +1,12 @@
 {
   "id": "forkly",
   "name": "Forkly",
-  "description": "Fork chats natively up to any message and rewind & edit messages across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+  "description": "Native chat forking, universal message rewind & edit, and pinned Context Start across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
   "icon": "assets/icon.png",
   "media": [
     "assets/hero.png",
     "assets/rewind.png",
+    "assets/context.png",
     "assets/before-after.png"
   ],
   "requirements": {

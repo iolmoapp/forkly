@@ -79,17 +79,18 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.3.0",
+      version: "1.4.0",
       description:
-        "Fork chats natively up to any message and rewind & edit messages across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+        "Native chat forking, universal message rewind & edit, and pinned Context Start across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
     };
   }
 
-  const [iconUri, heroUri, rewindUri, beforeAfterUri, overview, manifestRaw, pkgRaw] =
+  const [iconUri, heroUri, rewindUri, contextUri, beforeAfterUri, overview, manifestRaw, pkgRaw] =
     await Promise.all([
       readPngDataUri(path.join(root, "assets", "icon.png")),
       readPngDataUri(path.join(root, "assets", "hero.png")),
       readPngDataUri(path.join(root, "assets", "rewind.png")),
+      readPngDataUri(path.join(root, "assets", "context.png")),
       readPngDataUri(path.join(root, "assets", "before-after.png")),
       readFile(path.join(root, "OVERVIEW.md"), "utf8").catch(() => ""),
       readFile(path.join(root, "paseo-plugin.json"), "utf8").catch(() => "{}"),
@@ -115,6 +116,15 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       caption:
         "Brings Pi-style Rewind conversation to Antigravity, Codex, and Claude Code, plus automatic Forkly fallback for OpenCode and Pi, with zero archived duplicates.",
       uri: rewindUri,
+    });
+  }
+  if (contextUri) {
+    media.push({
+      id: "context",
+      title: "Context Start",
+      caption:
+        "Toggle Context Start beside Rewind or Fork to keep model context only from that point onwards while keeping your full visible timeline intact, including across multi-harness sessions.",
+      uri: contextUri,
     });
   }
   if (beforeAfterUri) {
