@@ -120,7 +120,7 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v4");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v5");
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -718,7 +718,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const label = isSelected
       ? "Context starts here (click to clear)"
       : "Keep context from here onwards";
-    const iconColor = isSelected ? "#c4b5fd" : hovered ? "#e2e8f0" : "#8e939e";
+    const iconColor = isSelected ? "#f4f4f5" : hovered ? "#e4e4e7" : "#8e939e";
 
     return origJsx(Pressable, {
       onPress: handlePress,
@@ -740,12 +740,12 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         alignItems: "center",
         justifyContent: "center",
         backgroundColor: isSelected
-          ? "rgba(139, 92, 246, 0.22)"
+          ? "rgba(161, 161, 170, 0.26)"
           : hovered
-            ? "rgba(148, 163, 184, 0.16)"
+            ? "rgba(161, 161, 170, 0.14)"
             : "transparent",
         borderWidth: isSelected ? 1 : 0,
-        borderColor: isSelected ? "rgba(167, 139, 250, 0.58)" : "transparent",
+        borderColor: isSelected ? "rgba(212, 212, 216, 0.48)" : "transparent",
       },
       children: origJsx(Icon, {
         icon: { svg: CONTEXT_START_SVG },
@@ -753,6 +753,23 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         color: iconColor,
       }),
     });
+  }
+
+  function hasForklyContextButton(node: unknown, depth = 0): boolean {
+    if (!node || depth > 4) return false;
+    if (Array.isArray(node)) {
+      return node.some((item) => hasForklyContextButton(item, depth + 1));
+    }
+    if (typeof node === "object") {
+      const el = node as { type?: unknown; key?: unknown; props?: { children?: unknown } };
+      if (el.type === ForklyContextToggleButton || el.key === "forkly-ctx-user") {
+        return true;
+      }
+      if (el.props?.children !== undefined) {
+        return hasForklyContextButton(el.props.children, depth + 1);
+      }
+    }
+    return false;
   }
 
   function ForklyUserTrailingRowWrapper(rawProps: Record<string, unknown>) {
@@ -767,6 +784,10 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () => EMPTY_CONTEXT_STATE,
     );
     const isSelected = Boolean(anchor && ctxState.anchor?.anchorKey === anchor.anchorKey);
+
+    if (hasForklyContextButton(children)) {
+      return origJsx(OrigType, { ...rest, style, pointerEvents, children });
+    }
 
     const childArr = Array.isArray(children) ? [...children] : children ? [children] : [];
     const contextBtn = origJsx(
@@ -1093,6 +1114,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     ForklyMessageInputWrapper,
     ForklyRewindMenuWrapper,
     ForklyPluginTileWrapper,
+    hasForklyContextButton,
   };
 }
 
@@ -1130,6 +1152,7 @@ export function installNativeReactOverrides(
       ForklyMessageInputWrapper,
       ForklyRewindMenuWrapper,
       ForklyPluginTileWrapper,
+      hasForklyContextButton,
     } = createForklyRuntimeComponents(state);
 
     const isNativeMobile = Platform.OS !== "web";
@@ -1217,9 +1240,12 @@ export function installNativeReactOverrides(
           }
 
           // 1c. UserMessage trailing row -> render Context Start button beside Rewind (and keep visible when selected).
+          // Guard against host elements ("div") and forwarded inner Views that already contain our button.
           if (
             props.testID === "user-message-trailing-row" &&
-            type !== ForklyUserTrailingRowWrapper
+            typeof type !== "string" &&
+            type !== ForklyUserTrailingRowWrapper &&
+            !hasForklyContextButton(props.children)
           ) {
             return origJsx(
               ForklyUserTrailingRowWrapper,
