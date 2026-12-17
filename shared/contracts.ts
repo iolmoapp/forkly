@@ -276,6 +276,16 @@ export const getContextWindowDataRpc = defineRpc({
   output: contextWindowDataSchema,
 });
 
+export const getDraftContextWindowDataRpc = defineRpc({
+  name: "fork.draft_context_window",
+  input: z.object({
+    provider: z.string(),
+    model: z.string().nullable().optional(),
+    contextWindowMaxTokens: z.number().positive().nullable().optional(),
+  }),
+  output: contextWindowDataSchema,
+});
+
 export const refreshUsageReportRpc = defineRpc({
   name: "fork.refresh_usage",
   input: z.object({

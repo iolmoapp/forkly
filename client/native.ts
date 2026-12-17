@@ -14,7 +14,7 @@ import {
   useSyncExternalStore,
   type ReactElement,
 } from "react";
-import { Platform, Pressable } from "react-native";
+import { Platform, Pressable, View } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import {
   isSupportedProvider,
@@ -31,7 +31,10 @@ import {
   normalizeTurnMetricsToPi,
   padZeroHourInTimeString,
 } from "../shared/turn-metrics";
-import { ForklyFallbackUsageSection } from "./context-usage-card";
+import {
+  ForklyColdDraftContextMeter,
+  ForklyFallbackUsageSection,
+} from "./context-usage-card";
 import type { HostToastLike, NativeForkClickTarget } from "./web";
 
 type JsxFn = (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
@@ -118,6 +121,11 @@ interface RegisteredForkHandler {
   ) => Promise<void>;
   onLoadTurnMetrics?: (agentId: string) => Promise<{ turns: TurnMetricsEntry[] }>;
   onLoadContextWindow?: (agentId: string) => Promise<ContextWindowData>;
+  onLoadDraftContextWindow?: (input: {
+    provider: string;
+    model?: string | null;
+    contextWindowMaxTokens?: number | null;
+  }) => Promise<ContextWindowData>;
   onRefreshUsageReport?: (
     reportId: string,
     provider: string,
@@ -139,7 +147,7 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v7");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v8");
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -258,6 +266,148 @@ function updateCachedFallbackUsageReport(agentId: string, updated: FallbackUsage
     ...existing,
     fallbackUsageReports: nextReports,
   });
+}
+
+// Reactive registry of brand-new draft chats observed from Paseo's DraftAgentControls.
+interface DraftSelectionSnapshot {
+  serverId: string;
+  provider: string;
+  model: string | null;
+  contextWindowMaxTokens: number | null;
+  isCompactLayout: boolean;
+}
+
+const draftSelectionById = new Map<string, DraftSelectionSnapshot>();
+const draftContextCache = new Map<string, ContextWindowData>();
+const draftSelectionListeners = new Set<() => void>();
+let draftNotifyQueued = false;
+
+function scheduleDraftSelectionNotify(): void {
+  if (draftNotifyQueued) return;
+  draftNotifyQueued = true;
+  queueMicrotask(() => {
+    draftNotifyQueued = false;
+    for (const listener of draftSelectionListeners) listener();
+  });
+}
+
+function subscribeDraftSelection(listener: () => void): () => void {
+  draftSelectionListeners.add(listener);
+  return () => draftSelectionListeners.delete(listener);
+}
+
+function getDraftSelection(draftId: string): DraftSelectionSnapshot | null {
+  return draftSelectionById.get(draftId) ?? null;
+}
+
+function captureDraftControlsSnapshot(props: Record<string, unknown>): void {
+  const draftId = typeof props.draftId === "string" ? props.draftId : "";
+  const serverId = typeof props.serverId === "string" ? props.serverId : "";
+  if (!draftId || !serverId) return;
+
+  const provider =
+    typeof props.selectedProvider === "string" ? props.selectedProvider.trim() : "";
+  const model =
+    (typeof props.effectiveModelId === "string" && props.effectiveModelId.trim()) ||
+    (typeof props.selectedModel === "string" && props.selectedModel.trim()) ||
+    null;
+
+  let contextWindowMaxTokens: number | null = null;
+  if (model && Array.isArray(props.models)) {
+    for (const raw of props.models) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw as {
+        id?: unknown;
+        contextWindowMaxTokens?: unknown;
+        metadata?: { contextWindowMaxTokens?: unknown };
+      };
+      if (item.id !== model) continue;
+      const cw =
+        typeof item.contextWindowMaxTokens === "number" &&
+        Number.isFinite(item.contextWindowMaxTokens) &&
+        item.contextWindowMaxTokens > 0
+          ? item.contextWindowMaxTokens
+          : typeof item.metadata?.contextWindowMaxTokens === "number" &&
+              Number.isFinite(item.metadata.contextWindowMaxTokens) &&
+              item.metadata.contextWindowMaxTokens > 0
+            ? item.metadata.contextWindowMaxTokens
+            : null;
+      if (cw !== null) {
+        contextWindowMaxTokens = Math.round(cw);
+      }
+      break;
+    }
+  }
+
+  const isCompactLayout = Boolean(props.isCompactLayout);
+  const prev = draftSelectionById.get(draftId);
+  if (
+    prev &&
+    prev.serverId === serverId &&
+    prev.provider === provider &&
+    prev.model === model &&
+    prev.contextWindowMaxTokens === contextWindowMaxTokens &&
+    prev.isCompactLayout === isCompactLayout
+  ) {
+    return;
+  }
+
+  setBoundedMap(draftSelectionById, draftId, {
+    serverId,
+    provider,
+    model,
+    contextWindowMaxTokens,
+    isCompactLayout,
+  });
+  scheduleDraftSelectionNotify();
+}
+
+// Captured reference to Paseo's native ContextWindowMeter so brand-new draft chats can use
+// Paseo's exact HoverCard/DetailsSheet whenever available (falling back to ForklyColdDraftContextMeter on cold boot).
+let nativeContextWindowMeterType: unknown = null;
+let nativeToolbarRing: unknown = null;
+const nativeMeterListeners = new Set<() => void>();
+let nativeMeterNotifyQueued = false;
+
+function captureNativeContextWindowMeter(type: unknown, toolbarRing: unknown): void {
+  const changed = nativeContextWindowMeterType !== type;
+  nativeContextWindowMeterType = type;
+  if (toolbarRing !== undefined) {
+    nativeToolbarRing = toolbarRing;
+  }
+  if (changed && !nativeMeterNotifyQueued) {
+    nativeMeterNotifyQueued = true;
+    queueMicrotask(() => {
+      nativeMeterNotifyQueued = false;
+      for (const listener of nativeMeterListeners) listener();
+    });
+  }
+}
+
+function subscribeNativeMeter(listener: () => void): () => void {
+  nativeMeterListeners.add(listener);
+  return () => nativeMeterListeners.delete(listener);
+}
+
+function getNativeMeterSnapshot(): unknown {
+  return nativeContextWindowMeterType;
+}
+
+function updateDraftContextCacheReport(updated: FallbackUsageReport): void {
+  for (const [key, entry] of draftContextCache.entries()) {
+    if (entry.provider !== updated.provider) continue;
+    const idx = entry.fallbackUsageReports.findIndex(
+      (r) =>
+        r.id === updated.id ||
+        r.id.startsWith("forkly-fallback:") ||
+        r.sourceId === updated.sourceId,
+    );
+    const nextReports =
+      idx >= 0
+        ? entry.fallbackUsageReports.map((r, i) => (i === idx ? updated : r))
+        : [...entry.fallbackUsageReports, updated];
+    draftContextCache.set(key, { ...entry, fallbackUsageReports: nextReports });
+  }
 }
 
 function padTextElementHours(node: unknown): unknown {
@@ -1185,10 +1335,133 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     });
   }
 
+  function ForklyDraftContextSlot(props: { draftId: string; serverId: string }) {
+    const { draftId, serverId } = props;
+    const draft = useSyncExternalStore(
+      subscribeDraftSelection,
+      () => getDraftSelection(draftId),
+      () => null,
+    );
+    const cached = useSyncExternalStore(
+      subscribeContextWindow,
+      () => getCachedContextWindow(draftId),
+      () => null,
+    );
+    const nativeMeter = useSyncExternalStore(
+      subscribeNativeMeter,
+      getNativeMeterSnapshot,
+      getNativeMeterSnapshot,
+    );
+
+    const provider = draft?.provider ?? "";
+    const model = draft?.model ?? null;
+    const hintMaxTokens = draft?.contextWindowMaxTokens ?? null;
+    const isCompact = draft?.isCompactLayout ?? false;
+    const cacheKey = `${provider}::${model ?? ""}::${hintMaxTokens ?? ""}`;
+
+    useEffect(() => {
+      if (!draft || !provider) return;
+      const memoHit = draftContextCache.get(cacheKey);
+      if (memoHit) {
+        setCachedContextWindow(draftId, memoHit);
+      }
+      const handler = pickHandler(state.handlers, serverId);
+      if (!handler?.onLoadDraftContextWindow) return;
+      let cancelled = false;
+      void handler
+        .onLoadDraftContextWindow({
+          provider,
+          model,
+          ...(hintMaxTokens !== null ? { contextWindowMaxTokens: hintMaxTokens } : {}),
+        })
+        .then((res) => {
+          if (cancelled || !res) return;
+          setBoundedMap(draftContextCache, cacheKey, res);
+          setCachedContextWindow(draftId, res);
+        })
+        .catch(() => undefined);
+      return () => {
+        cancelled = true;
+      };
+    }, [draft, draftId, serverId, provider, model, hintMaxTokens, cacheKey]);
+
+    const handleRefresh = useCallback(
+      async (reportId: string, reportProvider: string) => {
+        const handler = pickHandler(state.handlers, serverId);
+        if (!handler?.onRefreshUsageReport) return;
+        const res = await handler.onRefreshUsageReport(reportId, reportProvider);
+        if (res?.report) {
+          updateCachedFallbackUsageReport(draftId, res.report);
+          updateDraftContextCacheReport(res.report);
+        }
+      },
+      [serverId, draftId],
+    );
+
+    if (!draft) return null;
+
+    const data: ContextWindowData =
+      cached && cached.provider === provider
+        ? cached
+        : {
+            supported: isSupportedProvider(provider),
+            provider,
+            maxTokens: hintMaxTokens,
+            usedTokens: hintMaxTokens !== null ? 0 : null,
+            totalCostUsd: null,
+            sessionMetrics: isSupportedProvider(provider)
+              ? [
+                  { label: "Tokens", value: "0 ↑ · 0 ↓" },
+                  { label: "Cache (last reply)", value: "0%" },
+                ]
+              : [],
+            anchorActive: false,
+            hasNativeAgentUsage: false,
+            fallbackUsageReports: [],
+          };
+
+    if (nativeMeter) {
+      const slotSize = isCompact ? 36 : 28;
+      const ring = nativeToolbarRing ?? { size: isCompact ? 18 : 16, strokeWidth: 2 };
+      return origJsx(View, {
+        style: {
+          width: slotSize,
+          height: slotSize,
+          flexShrink: 0,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        children: origJsx(nativeMeter, {
+          serverId,
+          agentId: draftId,
+          maxTokens: data.maxTokens,
+          usedTokens: data.usedTokens,
+          totalCostUsd: null,
+          sessionMetrics: data.sessionMetrics,
+          toolbarRing: ring,
+        }),
+      });
+    }
+
+    return origJsx(ForklyColdDraftContextMeter, {
+      data,
+      isCompact,
+      onRefresh: handleRefresh,
+    });
+  }
+
   function ForklyMessageInputWrapper(rawProps: Record<string, unknown>) {
-    const { __forklyOrigType: OrigType, onSubmit: origOnSubmit, onQueue: origOnQueue, ...props } = rawProps;
+    const {
+      __forklyOrigType: OrigType,
+      onSubmit: origOnSubmit,
+      onQueue: origOnQueue,
+      beforeVoiceContent: origBeforeVoiceContent,
+      ...props
+    } = rawProps;
     const agentId = typeof props.voiceAgentId === "string" ? props.voiceAgentId : "";
     const serverId = typeof props.voiceServerId === "string" ? props.voiceServerId : undefined;
+    const inputMode = typeof props.inputMode === "string" ? props.inputMode : "chat";
+    const isReadOnly = props.readOnly === true;
     const applyingRef = useRef(false);
 
     const wrapDispatch = useCallback(
@@ -1230,8 +1503,28 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const wrappedOnSubmit = useMemo(() => wrapDispatch(origOnSubmit), [wrapDispatch, origOnSubmit]);
     const wrappedOnQueue = useMemo(() => wrapDispatch(origOnQueue), [wrapDispatch, origOnQueue]);
 
+    const shouldInjectDraftMeter =
+      origBeforeVoiceContent == null &&
+      inputMode === "chat" &&
+      !isReadOnly &&
+      agentId.length > 0 &&
+      Boolean(serverId);
+
+    const resolvedBeforeVoiceContent = useMemo(
+      () =>
+        shouldInjectDraftMeter && serverId
+          ? origJsx(
+              ForklyDraftContextSlot,
+              { draftId: agentId, serverId },
+              "forkly-draft-context-meter",
+            )
+          : origBeforeVoiceContent,
+      [shouldInjectDraftMeter, agentId, serverId, origBeforeVoiceContent],
+    );
+
     return origJsx(OrigType, {
       ...props,
+      beforeVoiceContent: resolvedBeforeVoiceContent,
       onSubmit: wrappedOnSubmit,
       ...(origOnQueue !== undefined ? { onQueue: wrappedOnQueue } : {}),
     });
@@ -1592,7 +1885,17 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () => null,
     );
 
-    const provider = cached?.provider ?? (id ? liveProviderByAgent.get(id) : undefined) ?? "";
+    const draftSelection = useSyncExternalStore(
+      subscribeDraftSelection,
+      () => (id ? getDraftSelection(id) : null),
+      () => null,
+    );
+
+    const provider =
+      cached?.provider ??
+      draftSelection?.provider ??
+      (id ? liveProviderByAgent.get(id) : undefined) ??
+      "";
 
     const handleRefresh = useCallback(
       async (reportId: string, reportProvider: string) => {
@@ -1601,9 +1904,12 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         const res = await handler.onRefreshUsageReport(reportId, reportProvider);
         if (res?.report && id) {
           updateCachedFallbackUsageReport(id, res.report);
+          if (draftSelection) {
+            updateDraftContextCacheReport(res.report);
+          }
         }
       },
-      [sid, id],
+      [sid, id, draftSelection],
     );
 
     // Pi has no subscription or free-credits quota; suppress any cross-provider usage cards.
@@ -1622,6 +1928,11 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
           onRefresh: handleRefresh,
         });
       }
+      return null;
+    }
+
+    // Never fall through to Paseo's AgentUsage on a draft chat (no daemon agent exists yet).
+    if (draftSelection) {
       return null;
     }
 
@@ -1708,6 +2019,18 @@ export function installNativeReactOverrides(
             captureAgentControlsSnapshot(props);
           }
 
+          // 0a-draft. Observe DraftAgentControls snapshot so brand-new chats render the Context Window circle.
+          if (
+            typeof props.draftId === "string" &&
+            props.draftId.length > 0 &&
+            typeof props.serverId === "string" &&
+            "selectedProvider" in props &&
+            "effectiveModelId" in props &&
+            "providerDefinitions" in props
+          ) {
+            captureDraftControlsSnapshot(props);
+          }
+
           // 0b. Observe ComposerQueueTrack onRestore (sets text + attachments + staged provider switch atomically).
           if (
             typeof props.onRestore === "function" &&
@@ -1762,6 +2085,7 @@ export function installNativeReactOverrides(
             (typeof type === "function" || (typeof type === "object" && type !== null)) &&
             type !== ForklyContextWindowMeterWrapper
           ) {
+            captureNativeContextWindowMeter(type, props.toolbarRing);
             return origJsx(
               ForklyContextWindowMeterWrapper,
               { ...props, __forklyOrigType: type },

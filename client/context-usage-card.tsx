@@ -1,15 +1,28 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState, useSyncExternalStore } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
-import type { FallbackUsageReport, UsageBalanceCard, UsageWindowCard } from "../shared/contracts";
+import { Icon, Modal, ProviderIcon } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  ActivityIndicator,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  useColorScheme,
+} from "react-native";
+import type {
+  ContextWindowData,
+  FallbackUsageReport,
+  UsageBalanceCard,
+  UsageWindowCard,
+} from "../shared/contracts";
 import { padZeroHourInTimeString } from "../shared/turn-metrics";
 
-const DEFAULT_THEME: PluginTheme = {
+const DARK_FALLBACK_THEME: PluginTheme = {
   colors: {
-    surface0: "#141416",
-    surface1: "#1c1c1f",
-    surface2: "#2a2a2f",
+    surface0: "#18181b",
+    surface1: "#1f1f22",
+    surface2: "#27272a",
     border: "rgba(255, 255, 255, 0.12)",
     foreground: "#f4f4f5",
     foregroundMuted: "#9ca3af",
@@ -21,14 +34,34 @@ const DEFAULT_THEME: PluginTheme = {
   },
 };
 
-let currentPluginTheme: PluginTheme = DEFAULT_THEME;
+const LIGHT_FALLBACK_THEME: PluginTheme = {
+  colors: {
+    surface0: "#ffffff",
+    surface1: "#fafafa",
+    surface2: "#f4f4f5",
+    border: "rgba(0, 0, 0, 0.12)",
+    foreground: "#18181b",
+    foregroundMuted: "#71717a",
+    accent: "#2563eb",
+    accentForeground: "#ffffff",
+    statusSuccess: "#16a34a",
+    statusWarning: "#d97706",
+    statusDanger: "#dc2626",
+  },
+};
+
+const RING_EMPTY_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+
+let livePluginTheme: PluginTheme | null = null;
 const themeListeners = new Set<() => void>();
 
 export function setLivePluginTheme(theme: PluginTheme | null | undefined): void {
   if (!theme?.colors) return;
-  const prev = currentPluginTheme.colors;
+  const prev = livePluginTheme?.colors;
   const next = theme.colors;
   if (
+    prev &&
     prev.surface0 === next.surface0 &&
     prev.surface1 === next.surface1 &&
     prev.surface2 === next.surface2 &&
@@ -41,7 +74,7 @@ export function setLivePluginTheme(theme: PluginTheme | null | undefined): void 
   ) {
     return;
   }
-  currentPluginTheme = theme;
+  livePluginTheme = theme;
   for (const listener of themeListeners) listener();
 }
 
@@ -50,12 +83,31 @@ function subscribeTheme(listener: () => void): () => void {
   return () => themeListeners.delete(listener);
 }
 
-function getThemeSnapshot(): PluginTheme {
-  return currentPluginTheme;
+function getThemeSnapshot(): PluginTheme | null {
+  return livePluginTheme;
 }
 
 export function useLivePluginTheme(): PluginTheme {
-  return useSyncExternalStore(subscribeTheme, getThemeSnapshot, getThemeSnapshot);
+  const synced = useSyncExternalStore(subscribeTheme, getThemeSnapshot, getThemeSnapshot);
+  const scheme = useColorScheme();
+  if (synced) return synced;
+  return scheme === "light" ? LIGHT_FALLBACK_THEME : DARK_FALLBACK_THEME;
+}
+
+function isLightHex(color: string): boolean {
+  const m = /^#([0-9a-f]{6})$/i.exec(color.trim());
+  if (!m) return false;
+  const n = Number.parseInt(m[1]!, 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return 0.299 * r + 0.587 * g + 0.114 * b > 160;
+}
+
+function formatContextTokenCount(tokens: number): string {
+  if (tokens >= 1_000_000) return `${Math.round(tokens / 1_000_000)}m`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
+  return Math.round(tokens).toString();
 }
 
 function clampPct(value: number): number {
@@ -408,7 +460,224 @@ export function ForklyFallbackUsageSection(props: {
   );
 }
 
+export function ForklyColdDraftContextMeter(props: {
+  data: ContextWindowData | null;
+  isCompact?: boolean;
+  onRefresh?: (reportId: string, provider: string) => Promise<void>;
+}) {
+  const { data, isCompact = false, onRefresh } = props;
+  const theme = useLivePluginTheme();
+  const colors = theme.colors;
+  const [open, setOpen] = useState(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelClose = useCallback(() => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const openNow = useCallback(() => {
+    cancelClose();
+    setOpen(true);
+  }, [cancelClose]);
+
+  const scheduleClose = useCallback(() => {
+    cancelClose();
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      setOpen(false);
+    }, 120);
+  }, [cancelClose]);
+
+  useEffect(() => () => cancelClose(), [cancelClose]);
+
+  const maxTokens = data?.maxTokens ?? null;
+  const usedTokens = data?.usedTokens ?? (maxTokens !== null ? 0 : null);
+  const pct =
+    maxTokens !== null && maxTokens > 0 && usedTokens !== null
+      ? Math.round((usedTokens / maxTokens) * 100)
+      : null;
+  const metrics = data?.sessionMetrics ?? [];
+  const reports = data?.provider === "pi" ? [] : (data?.fallbackUsageReports ?? []);
+
+  const lightMode = isLightHex(colors.surface0);
+  const ringTrackColor = lightMode ? "#e4e4e7" : "#3f3f46";
+  const slotSize = isCompact ? 36 : 28;
+  const ringSize = isCompact ? 18 : 16;
+  const a11yLabel =
+    pct !== null ? `Context window: ${pct}% used` : "Context window: No context data";
+
+  const detailsBody = (
+    <View style={styles.draftDetailsBody}>
+      <View style={styles.draftSummary}>
+        {Platform.OS === "web" ? (
+          <Text style={[styles.draftTitle, { color: colors.foreground }]}>Context window</Text>
+        ) : null}
+        {pct !== null && maxTokens !== null && usedTokens !== null ? (
+          <>
+            <Text style={[styles.draftPct, { color: colors.foreground }]}>{`${pct}% used`}</Text>
+            <Text style={[styles.draftTokens, { color: colors.foregroundMuted }]}>
+              {`${formatContextTokenCount(usedTokens)} / ${formatContextTokenCount(maxTokens)} tokens`}
+            </Text>
+          </>
+        ) : (
+          <Text style={[styles.draftTokens, { color: colors.foregroundMuted }]}>
+            No context data
+          </Text>
+        )}
+      </View>
+
+      {metrics.length > 0 ? (
+        <View style={styles.draftMetricsList}>
+          {metrics.map((row) => {
+            const valColor =
+              row.tone === "ok"
+                ? colors.statusSuccess
+                : row.tone === "warning"
+                  ? colors.statusWarning
+                  : row.tone === "danger"
+                    ? colors.statusDanger
+                    : colors.foreground;
+            return (
+              <View key={row.label} style={styles.draftMetricRow}>
+                <Text style={[styles.draftMetricLabel, { color: colors.foregroundMuted }]}>
+                  {row.label}
+                </Text>
+                <Text style={[styles.draftMetricValue, { color: valColor }]}>{row.value}</Text>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {reports.length > 0 ? (
+        <ForklyFallbackUsageSection
+          reports={reports}
+          refreshable={true}
+          onRefresh={onRefresh}
+        />
+      ) : null}
+    </View>
+  );
+
+  if (Platform.OS !== "web" || isCompact) {
+    return (
+      <View style={[styles.draftSlot, { width: slotSize, height: slotSize }]}>
+        <Pressable
+          onPress={() => setOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel={a11yLabel}
+          testID="context-window-meter"
+          style={({ pressed }) => [
+            styles.draftTrigger,
+            { width: slotSize, height: slotSize },
+            pressed ? { backgroundColor: colors.surface2 } : null,
+          ]}
+        >
+          <Icon icon={{ svg: RING_EMPTY_SVG }} size={ringSize} color={ringTrackColor} />
+        </Pressable>
+        <Modal title="Context window" open={open} onOpenChange={setOpen}>
+          <Modal.Content>{detailsBody}</Modal.Content>
+        </Modal>
+      </View>
+    );
+  }
+
+  return (
+    <View style={[styles.draftSlot, { width: slotSize, height: slotSize }]}>
+      <Pressable
+        onHoverIn={openNow}
+        onHoverOut={scheduleClose}
+        onPress={() => setOpen((prev) => !prev)}
+        accessibilityRole="button"
+        accessibilityLabel={a11yLabel}
+        testID="context-window-meter"
+        style={[styles.draftTrigger, { width: slotSize, height: slotSize }]}
+      >
+        <Icon icon={{ svg: RING_EMPTY_SVG }} size={ringSize} color={ringTrackColor} />
+      </Pressable>
+      {open ? (
+        <View
+          onPointerEnter={openNow}
+          onPointerLeave={scheduleClose}
+          testID="context-window-details"
+          style={[
+            styles.draftPopover,
+            {
+              bottom: slotSize + 8,
+              backgroundColor: colors.surface1,
+              borderColor: colors.border,
+            },
+          ]}
+        >
+          {detailsBody}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
+  draftSlot: {
+    position: "relative",
+    flexShrink: 0,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  draftTrigger: {
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  draftPopover: {
+    position: "absolute",
+    right: 0,
+    width: 300,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    zIndex: 1000,
+    shadowColor: "#000000",
+    shadowOpacity: 0.28,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 8,
+  },
+  draftDetailsBody: {
+    gap: 12,
+  },
+  draftSummary: {
+    gap: 6,
+    minWidth: 200,
+  },
+  draftTitle: {
+    fontSize: 14,
+  },
+  draftPct: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  draftTokens: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  draftMetricsList: {
+    gap: 6,
+  },
+  draftMetricRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 8,
+  },
+  draftMetricLabel: {
+    fontSize: 12,
+  },
+  draftMetricValue: {
+    fontSize: 12,
+  },
   divider: {
     height: 1,
     width: "100%",

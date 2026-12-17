@@ -10,6 +10,7 @@ import {
   forkAtTurn,
   getContextState,
   getContextWindowData,
+  getDraftContextWindowData,
   getTurnMetrics,
   listTurns,
   refreshUsageReport,
@@ -23,6 +24,7 @@ import {
   forkAtTurnRpc,
   getContextStateRpc,
   getContextWindowDataRpc,
+  getDraftContextWindowDataRpc,
   getListingAssetsRpc,
   getTurnMetricsRpc,
   listTurnsRpc,
@@ -43,6 +45,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(applyContextWindowRpc, applyContextWindow);
   server.handle(getTurnMetricsRpc, getTurnMetrics);
   server.handle(getContextWindowDataRpc, getContextWindowData);
+  server.handle(getDraftContextWindowDataRpc, getDraftContextWindowData);
   server.handle(refreshUsageReportRpc, refreshUsageReport);
   server.handle(getListingAssetsRpc, getListingAssets);
 

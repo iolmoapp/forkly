@@ -7,6 +7,7 @@ import {
   type forkAtTurnRpc,
   type getContextStateRpc,
   type getContextWindowDataRpc,
+  type getDraftContextWindowDataRpc,
   type getTurnMetricsRpc,
   type listTurnsRpc,
   type refreshUsageReportRpc,
@@ -51,6 +52,7 @@ import { type LocalDaemon, withLocalDaemon } from "./local-daemon";
 import {
   collectAgentContextWindowData,
   collectAgentTurnMetrics,
+  collectDraftContextWindowData,
   refreshFallbackUsageReport,
   type AgentLastUsageLike,
   type TimelineTurnTarget,
@@ -1552,6 +1554,18 @@ export async function getContextWindowData(
     segments,
     entries,
     timelineTurns,
+  });
+}
+
+export async function getDraftContextWindowData({
+  provider,
+  model,
+  contextWindowMaxTokens,
+}: RpcInput<typeof getDraftContextWindowDataRpc>) {
+  return collectDraftContextWindowData({
+    provider,
+    model,
+    contextWindowMaxTokens,
   });
 }
 

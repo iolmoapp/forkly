@@ -23,6 +23,7 @@ import {
   forkAtTurnRpc,
   getContextStateRpc,
   getContextWindowDataRpc,
+  getDraftContextWindowDataRpc,
   getListingAssetsRpc,
   getTurnMetricsRpc,
   refreshUsageReportRpc,
@@ -257,6 +258,14 @@ export default function contribute(client: PluginClientContext) {
     return client.rpc(getContextWindowDataRpc, { agentId });
   };
 
+  const handleLoadDraftContextWindow = async (input: {
+    provider: string;
+    model?: string | null;
+    contextWindowMaxTokens?: number | null;
+  }) => {
+    return client.rpc(getDraftContextWindowDataRpc, input);
+  };
+
   const handleRefreshUsageReport = async (reportId: string, provider: string) => {
     return client.rpc(refreshUsageReportRpc, { reportId, provider });
   };
@@ -332,6 +341,7 @@ export default function contribute(client: PluginClientContext) {
     onApplyContextWindow: handleApplyContextWindow,
     onLoadTurnMetrics: handleLoadTurnMetrics,
     onLoadContextWindow: handleLoadContextWindow,
+    onLoadDraftContextWindow: handleLoadDraftContextWindow,
     onRefreshUsageReport: handleRefreshUsageReport,
   });
   if (stopReactOverrides) {

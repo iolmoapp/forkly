@@ -1982,6 +1982,25 @@ interface ModelLimitCache {
 
 let piModelsCache: ModelLimitCache | null = null;
 let opencodeModelsCache: ModelLimitCache | null = null;
+let codexConfigLimitCache: { signature: string; limit: number | null } | null = null;
+
+function loadCodexConfigContextWindow(): number | null {
+  const codexHome = process.env.CODEX_HOME ?? path.join(homedir(), ".codex");
+  const filePath = path.join(codexHome, "config.toml");
+  const sig = getFileSignature(filePath);
+  if (!sig) return null;
+  if (codexConfigLimitCache?.signature === sig) return codexConfigLimitCache.limit;
+  try {
+    const raw = readFileSync(filePath, "utf8");
+    const match = /^\s*model_context_window\s*=\s*(\d+)/m.exec(raw);
+    const parsed = match?.[1] ? Number.parseInt(match[1], 10) : Number.NaN;
+    const limit = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    codexConfigLimitCache = { signature: sig, limit };
+    return limit;
+  } catch {
+    return null;
+  }
+}
 
 function loadPiModelLimits(): ModelLimitCache | null {
   const piDir = process.env.PI_CODING_AGENT_DIR ?? path.join(homedir(), ".pi", "agent");
@@ -2076,6 +2095,9 @@ export function resolveModelContextWindow(params: {
   } else if (provider === "opencode") {
     const found = lookupModelLimit(loadOpenCodeModelLimits(), m) ?? lookupModelLimit(loadPiModelLimits(), m);
     if (found) return found;
+  } else if (provider === "codex") {
+    const configured = loadCodexConfigContextWindow();
+    if (configured) return configured;
   }
 
   const lower = m.toLowerCase();
@@ -2399,8 +2421,7 @@ function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUs
 const HOST_USAGE_CACHE_TTL_MS = 15_000;
 let hostUsageCache: { fetchedAt: number; reports: RawUsageReportEntryLike[] } | null = null;
 
-async function fetchProviderUsageState(
-  agentId: string,
+async function fetchHostFallbackUsageState(
   provider: string,
 ): Promise<{ hasNativeAgentUsage: boolean; fallbackUsageReports: FallbackUsageReport[] }> {
   if (!SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
@@ -2408,27 +2429,6 @@ async function fetchProviderUsageState(
   }
 
   return withLocalDaemon(async (daemon) => {
-    let agentReports: RawUsageReportEntryLike[] = [];
-    try {
-      const res = await daemon.listUsageReports({ agentId, forceRefresh: false });
-      agentReports = (res?.reports ?? []) as unknown as RawUsageReportEntryLike[];
-    } catch {
-      agentReports = [];
-    }
-
-    if (agentReports.length > 0) {
-      const hasRawOpenCodeNullError = agentReports.some(
-        (r) => r.report.status === "error" && isOpenCodeGoNullSubscriptionError(r.sourceId, r.report.error),
-      );
-      if (!hasRawOpenCodeNullError) {
-        return { hasNativeAgentUsage: true, fallbackUsageReports: [] };
-      }
-      return {
-        hasNativeAgentUsage: false,
-        fallbackUsageReports: agentReports.map((r) => normalizeUsageReportEntry(r, provider)),
-      };
-    }
-
     const now = Date.now();
     let hostReports: RawUsageReportEntryLike[];
     if (hostUsageCache && now - hostUsageCache.fetchedAt < HOST_USAGE_CACHE_TTL_MS) {
@@ -2459,6 +2459,78 @@ async function fetchProviderUsageState(
     hasNativeAgentUsage: false,
     fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(provider)],
   }));
+}
+
+async function fetchProviderUsageState(
+  agentId: string,
+  provider: string,
+): Promise<{ hasNativeAgentUsage: boolean; fallbackUsageReports: FallbackUsageReport[] }> {
+  if (!SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
+    return { hasNativeAgentUsage: false, fallbackUsageReports: [] };
+  }
+
+  return withLocalDaemon(async (daemon) => {
+    let agentReports: RawUsageReportEntryLike[] = [];
+    try {
+      const res = await daemon.listUsageReports({ agentId, forceRefresh: false });
+      agentReports = (res?.reports ?? []) as unknown as RawUsageReportEntryLike[];
+    } catch {
+      agentReports = [];
+    }
+
+    if (agentReports.length > 0) {
+      const hasRawOpenCodeNullError = agentReports.some(
+        (r) => r.report.status === "error" && isOpenCodeGoNullSubscriptionError(r.sourceId, r.report.error),
+      );
+      if (!hasRawOpenCodeNullError) {
+        return { hasNativeAgentUsage: true, fallbackUsageReports: [] };
+      }
+      return {
+        hasNativeAgentUsage: false,
+        fallbackUsageReports: agentReports.map((r) => normalizeUsageReportEntry(r, provider)),
+      };
+    }
+
+    return fetchHostFallbackUsageState(provider);
+  }).catch(() => ({
+    hasNativeAgentUsage: false,
+    fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(provider)],
+  }));
+}
+
+export async function collectDraftContextWindowData(params: {
+  provider: string;
+  model?: string | null;
+  contextWindowMaxTokens?: number | null;
+}): Promise<ContextWindowData> {
+  const provider = params.provider.trim();
+  const supported = isSupportedProvider(provider);
+  const maxTokens = resolveModelContextWindow({
+    provider,
+    model: params.model ?? null,
+    liveMaxTokens: params.contextWindowMaxTokens ?? null,
+  });
+  const usageState = supported
+    ? await fetchHostFallbackUsageState(provider)
+    : { hasNativeAgentUsage: false, fallbackUsageReports: [] };
+
+  const sessionMetrics: TurnMetricRow[] = supported
+    ? [
+        { label: "Tokens", value: formatTokenPair(0, 0) },
+        { label: "Cache (last reply)", value: "0%" },
+      ]
+    : [];
+
+  return {
+    supported,
+    provider,
+    maxTokens,
+    usedTokens: maxTokens !== null ? 0 : null,
+    totalCostUsd: null,
+    sessionMetrics,
+    anchorActive: false,
+    ...usageState,
+  };
 }
 
 export async function refreshFallbackUsageReport(params: {
@@ -2759,9 +2831,17 @@ export async function collectAgentContextWindowData(params: {
   const anchorActive = selectedAnchor !== null;
   const baseOverheadTokens = estimateBaseOverheadTokens(split.merged, fullUsedTokens);
 
-  let usedTokens: number | null = fullUsedTokens;
+  const isBrandNewFreshAgent = timelineTurns.length === 0 && fullUsedTokens === null && maxTokens !== null;
+
+  let usedTokens: number | null = isBrandNewFreshAgent ? 0 : fullUsedTokens;
   let totalCostUsd: number | null = baseTotalCost;
   let sessionMetrics: TurnMetricRow[] = buildBaselineSessionMetrics();
+  if (isBrandNewFreshAgent && sessionMetrics.length === 0) {
+    sessionMetrics = [
+      { label: "Tokens", value: formatTokenPair(0, 0) },
+      { label: "Cache (last reply)", value: "0%" },
+    ];
+  }
 
   if (selectedAnchor && needsSync) {
     // User selected or moved Context Start (not yet applied to the live provider session).
