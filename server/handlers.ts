@@ -6,8 +6,10 @@ import {
   type finalizeRewindRpc,
   type forkAtTurnRpc,
   type getContextStateRpc,
+  type getContextWindowDataRpc,
   type getTurnMetricsRpc,
   type listTurnsRpc,
+  type refreshUsageReportRpc,
   type rewindToMessageRpc,
   type SelectedAgentConfig,
   type setContextAnchorRpc,
@@ -46,7 +48,13 @@ import {
   type UserTurnAttachments,
 } from "./forkers";
 import { type LocalDaemon, withLocalDaemon } from "./local-daemon";
-import { collectAgentTurnMetrics, type TimelineTurnTarget } from "./turn-metrics";
+import {
+  collectAgentContextWindowData,
+  collectAgentTurnMetrics,
+  refreshFallbackUsageReport,
+  type AgentLastUsageLike,
+  type TimelineTurnTarget,
+} from "./turn-metrics";
 
 // Scopes agent deletion strictly to source chats that rewindToMessage just replaced.
 const REWIND_DELETE_TTL_MS = 60_000;
@@ -125,6 +133,8 @@ interface AuthoritativeAgentLike {
   updatedAt?: string | Date | null;
   lastUserMessageAt?: string | Date | null;
   labels?: Record<string, string> | null;
+  lastUsage?: AgentLastUsageLike | null;
+  sessionMetrics?: readonly unknown[] | null;
 }
 
 interface InheritedTimestamps {
@@ -1517,4 +1527,38 @@ export async function getTurnMetrics(
     timelineTurns,
   });
   return { turns };
+}
+
+export async function getContextWindowData(
+  { agentId }: RpcInput<typeof getContextWindowDataRpc>,
+  { paseo }: PluginHandlerContext,
+) {
+  const [agent, entries, previousSessions] = await Promise.all([
+    fetchAuthoritativeAgent(agentId),
+    fetchCanonicalTimeline(paseo, agentId),
+    loadStoredAgentPreviousSessions(agentId),
+  ]);
+  const segments = buildHarnessSegments(entries, agent, previousSessions);
+  const logicalTurns = extractLogicalUserTurns(entries);
+  const timelineTurns = buildTimelineTurnTargets(entries, logicalTurns, segments);
+  return collectAgentContextWindowData({
+    agentId,
+    provider: agent.provider,
+    model: agent.model ?? agent.runtimeInfo?.model ?? null,
+    title: agent.title,
+    cwd: agent.cwd,
+    lastUsage: agent.lastUsage,
+    liveSessionMetrics: agent.sessionMetrics,
+    segments,
+    entries,
+    timelineTurns,
+  });
+}
+
+export async function refreshUsageReport({
+  reportId,
+  provider,
+}: RpcInput<typeof refreshUsageReportRpc>) {
+  const report = await refreshFallbackUsageReport({ reportId, provider });
+  return { report };
 }

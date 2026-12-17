@@ -205,6 +205,88 @@ export const getTurnMetricsRpc = defineRpc({
   }),
 });
 
+export const usageWindowCardSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  usedPct: z.number().nullable().optional(),
+  remainingPct: z.number().nullable().optional(),
+  resetsAt: z.string().nullable().optional(),
+  durationSeconds: z.number().nullable().optional(),
+  runsOutAt: z.string().nullable().optional(),
+  tone: z.enum(["default", "ok", "warning", "danger"]).optional(),
+});
+
+export type UsageWindowCard = z.infer<typeof usageWindowCardSchema>;
+
+export const usageBalanceCardSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  formatted: z.string(),
+  usedPct: z.number().nullable().optional(),
+  remainingPct: z.number().nullable().optional(),
+  tone: z.enum(["default", "ok", "warning", "danger"]).optional(),
+});
+
+export type UsageBalanceCard = z.infer<typeof usageBalanceCardSchema>;
+
+export const usageDetailCardSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  value: z.string(),
+});
+
+export const fallbackUsageReportSchema = z.object({
+  id: z.string(),
+  sourceId: z.string(),
+  sourceLabel: z.string(),
+  provider: z.string(),
+  icon: z.string().nullable().optional(),
+  planLabel: z.string().nullable().optional(),
+  accountLabel: z.string().nullable().optional(),
+  status: z.enum(["available", "unavailable", "error"]),
+  message: z.string().nullable().optional(),
+  windows: z.array(usageWindowCardSchema),
+  balances: z.array(usageBalanceCardSchema),
+  details: z.array(usageDetailCardSchema),
+  successfulAt: z.string().nullable().optional(),
+  refreshable: z.boolean().optional(),
+});
+
+export type FallbackUsageReport = z.infer<typeof fallbackUsageReportSchema>;
+
+export const contextWindowDataSchema = z.object({
+  supported: z.boolean(),
+  provider: z.string(),
+  maxTokens: z.number().nullable(),
+  usedTokens: z.number().nullable(),
+  totalCostUsd: z.number().nullable(),
+  sessionMetrics: z.array(turnMetricRowSchema),
+  anchorActive: z.boolean(),
+  hasNativeAgentUsage: z.boolean(),
+  fallbackUsageReports: z.array(fallbackUsageReportSchema),
+});
+
+export type ContextWindowData = z.infer<typeof contextWindowDataSchema>;
+
+export const getContextWindowDataRpc = defineRpc({
+  name: "fork.context_window",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: contextWindowDataSchema,
+});
+
+export const refreshUsageReportRpc = defineRpc({
+  name: "fork.refresh_usage",
+  input: z.object({
+    reportId: z.string().min(1),
+    provider: z.string().min(1),
+  }),
+  output: z.object({
+    report: fallbackUsageReportSchema.nullable(),
+  }),
+});
+
 export const getListingAssetsRpc = defineRpc({
   name: "fork.listing_assets",
   input: z.object({}),

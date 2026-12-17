@@ -452,3 +452,54 @@ export function mergePiTurnMetrics(
 
   return Array.from(merged.values()).sort((a, b) => rowSortKey(a.label) - rowSortKey(b.label));
 }
+
+const OPENCODE_SESSION_ROW_ORDER = ["tokens", "cache (last reply)", "cost"] as const;
+
+function sessionRowSortKey(label: string): number {
+  const idx = (OPENCODE_SESSION_ROW_ORDER as readonly string[]).indexOf(label.toLowerCase());
+  return idx === -1 ? OPENCODE_SESSION_ROW_ORDER.length : idx;
+}
+
+/**
+ * Normalizes any provider's sessionMetrics array into OpenCode's consistent Context Window rows:
+ * `Tokens` (`<in> ↑ · <out> ↓`), `Cache (last reply)` (`<pct>%`, green when >= 50%), and optional `Cost`.
+ * Strips provider-specific extras (such as Pi's `Tool calls`) and standardizes Claude's `Cache (last turn)`.
+ */
+export function normalizeSessionMetricsToOpenCode(
+  rawMetrics: readonly unknown[] | undefined,
+): TurnMetricRow[] {
+  const input = sanitizeMetricList(rawMetrics);
+  if (input.length === 0) return [];
+
+  const byKey = new Map<string, TurnMetricRow>();
+  for (const row of input) {
+    const key = row.label.trim().toLowerCase();
+    if (key === "tokens") {
+      byKey.set("tokens", { label: "Tokens", value: row.value });
+      continue;
+    }
+    if (key === "cache (last reply)" || key === "cache (last turn)" || key === "cache") {
+      const pct = parseCachePercent(row.value);
+      const tone = row.tone ?? (pct !== null ? cacheHitTone(pct) : undefined);
+      byKey.set("cache (last reply)", {
+        label: "Cache (last reply)",
+        value: row.value,
+        ...(tone ? { tone } : {}),
+      });
+      continue;
+    }
+    if (key === "cost") {
+      if (row.value && row.value !== "$0.00" && row.value !== "$0.000" && row.value !== "$0") {
+        byKey.set("cost", { label: "Cost", value: row.value });
+      }
+    }
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => sessionRowSortKey(a.label) - sessionRowSortKey(b.label));
+}
+
+/** Zero-pads single-digit 24-hour clock hours ("0:29" -> "00:29") while leaving 12-hour AM/PM untouched. */
+export function padZeroHourInTimeString(value: string): string {
+  if (/[AaPp]\.?[Mm]\.?/.test(value)) return value;
+  return value.replace(/(^|[\s,·])(\d):(\d{2})(?=$|[\s,·])/g, "$10$2:$3");
+}

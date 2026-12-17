@@ -19,14 +19,19 @@ import * as jsxRuntimeNs from "react/jsx-runtime";
 import {
   isSupportedProvider,
   type ContextAnchor,
+  type ContextWindowData,
+  type FallbackUsageReport,
   type SelectedAgentConfig,
   type StagedProviderSwitch,
   type TurnMetricsEntry,
 } from "../shared/contracts";
 import {
   mergePiTurnMetrics,
+  normalizeSessionMetricsToOpenCode,
   normalizeTurnMetricsToPi,
+  padZeroHourInTimeString,
 } from "../shared/turn-metrics";
+import { ForklyFallbackUsageSection } from "./context-usage-card";
 import type { HostToastLike, NativeForkClickTarget } from "./web";
 
 type JsxFn = (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
@@ -112,6 +117,11 @@ interface RegisteredForkHandler {
     toast?: HostToastLike,
   ) => Promise<void>;
   onLoadTurnMetrics?: (agentId: string) => Promise<{ turns: TurnMetricsEntry[] }>;
+  onLoadContextWindow?: (agentId: string) => Promise<ContextWindowData>;
+  onRefreshUsageReport?: (
+    reportId: string,
+    provider: string,
+  ) => Promise<{ report: FallbackUsageReport | null }>;
 }
 
 interface PatchedRuntimeState {
@@ -129,7 +139,7 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v6");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v7");
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -196,6 +206,90 @@ function getCachedTurnMetrics(agentId: string): readonly TurnMetricsEntry[] {
 function setCachedTurnMetrics(agentId: string, turns: readonly TurnMetricsEntry[]): void {
   setBoundedMap(turnMetricsByAgent, agentId, turns);
   notifyTurnMetricsListeners();
+}
+
+// Reactive per-agent unified Context Window + subscription/credits usage store populated by `fork.context_window`.
+const contextWindowByAgent = new Map<string, ContextWindowData>();
+const contextWindowRevisionByAgent = new Map<string, number>();
+const contextWindowListeners = new Set<() => void>();
+
+function notifyContextWindowListeners(): void {
+  for (const listener of contextWindowListeners) listener();
+}
+
+function subscribeContextWindow(listener: () => void): () => void {
+  contextWindowListeners.add(listener);
+  return () => contextWindowListeners.delete(listener);
+}
+
+function getCachedContextWindow(agentId: string): ContextWindowData | null {
+  return contextWindowByAgent.get(agentId) ?? null;
+}
+
+function setCachedContextWindow(agentId: string, data: ContextWindowData): void {
+  setBoundedMap(contextWindowByAgent, agentId, data);
+  if (data.provider) {
+    setBoundedMap(liveProviderByAgent, agentId, data.provider);
+  }
+  notifyContextWindowListeners();
+}
+
+function getContextWindowRevision(agentId: string): number {
+  return contextWindowRevisionByAgent.get(agentId) ?? 0;
+}
+
+export function bumpContextWindowRevision(agentId: string): void {
+  const next = (contextWindowRevisionByAgent.get(agentId) ?? 0) + 1;
+  setBoundedMap(contextWindowRevisionByAgent, agentId, next);
+  notifyContextWindowListeners();
+}
+
+function updateCachedFallbackUsageReport(agentId: string, updated: FallbackUsageReport): void {
+  const existing = contextWindowByAgent.get(agentId);
+  if (!existing) return;
+  const idx = existing.fallbackUsageReports.findIndex(
+    (r) => r.id === updated.id || r.id.startsWith("forkly-fallback:") || r.sourceId === updated.sourceId,
+  );
+  const nextReports =
+    idx >= 0
+      ? existing.fallbackUsageReports.map((r, i) => (i === idx ? updated : r))
+      : [...existing.fallbackUsageReports, updated];
+  setCachedContextWindow(agentId, {
+    ...existing,
+    fallbackUsageReports: nextReports,
+  });
+}
+
+function padTextElementHours(node: unknown): unknown {
+  if (typeof node === "string") {
+    return padZeroHourInTimeString(node);
+  }
+  if (!isValidElement(node)) return node;
+  const el = node as ReactElement<{ children?: unknown }>;
+  const children = el.props?.children;
+  if (typeof children === "string") {
+    const padded = padZeroHourInTimeString(children);
+    return padded === children ? node : cloneElement(el, { children: padded });
+  }
+  if (Array.isArray(children)) {
+    let changed = false;
+    const mapped = children.map((child) => {
+      if (typeof child === "string") {
+        const padded = padZeroHourInTimeString(child);
+        if (padded !== child) changed = true;
+        return padded;
+      }
+      return child;
+    });
+    return changed ? cloneElement(el, { children: mapped }) : node;
+  }
+  return node;
+}
+
+function isTimingLabelElement(node: unknown): boolean {
+  if (!isValidElement(node)) return false;
+  const p = node.props as { testID?: unknown } | null | undefined;
+  return p?.testID === "turn-footer-timing-label";
 }
 
 function toSameDayTimeDate(date: Date): Date {
@@ -751,6 +845,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     useEffect(() => {
       if (!hasSupportedSegment) return;
+      bumpContextWindowRevision(agentId);
       const handler = pickHandler(state.handlers, serverId);
       if (!handler?.onLoadTurnMetrics) return;
       let cancelled = false;
@@ -890,9 +985,11 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         .onSetContextAnchor(agent.agentId, anchor, agent.toast)
         .then((confirmed) => {
           setCachedContextState(agent.agentId, confirmed);
+          bumpContextWindowRevision(agent.agentId);
         })
         .catch(() => {
           setCachedContextState(agent.agentId, prev);
+          bumpContextWindowRevision(agent.agentId);
         });
     }, [handler, agent, anchor]);
 
@@ -989,7 +1086,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       if (isValidElement(child)) {
         const childProps = child.props as Record<string, unknown> | null | undefined;
         if (!timestampEl && childProps?.testID === "user-message-timestamp") {
-          timestampEl = child;
+          timestampEl = padTextElementHours(child);
           continue;
         }
         if (!copyEl && typeof childProps?.getContent === "function") {
@@ -1363,6 +1460,174 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     });
   }
 
+  function ForklyContextWindowMeterWrapper(rawProps: Record<string, unknown>) {
+    const {
+      __forklyOrigType: OrigType,
+      agentId,
+      serverId,
+      maxTokens,
+      usedTokens,
+      totalCostUsd,
+      sessionMetrics,
+      ...rest
+    } = rawProps;
+    const id = typeof agentId === "string" ? agentId : "";
+    const sid = typeof serverId === "string" ? serverId : undefined;
+
+    const cached = useSyncExternalStore(
+      subscribeContextWindow,
+      () => (id ? getCachedContextWindow(id) : null),
+      () => null,
+    );
+    const revision = useSyncExternalStore(
+      subscribeContextWindow,
+      () => (id ? getContextWindowRevision(id) : 0),
+      () => 0,
+    );
+    const ctxState = useSyncExternalStore(
+      subscribeContextState,
+      () => (id ? getCachedContextState(id) : EMPTY_CONTEXT_STATE),
+      () => EMPTY_CONTEXT_STATE,
+    );
+
+    const liveMetricsCount = Array.isArray(sessionMetrics) ? sessionMetrics.length : 0;
+    const liveMetricsSig = Array.isArray(sessionMetrics)
+      ? sessionMetrics
+          .map((m) =>
+            m && typeof m === "object"
+              ? `${String((m as { label?: unknown }).label ?? "")}:${String((m as { value?: unknown }).value ?? "")}`
+              : "",
+          )
+          .join("|")
+      : "";
+
+    useEffect(() => {
+      if (!id) return;
+      const handler = pickHandler(state.handlers, sid);
+      if (!handler?.onLoadContextWindow) return;
+      let cancelled = false;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const load = (allowRetry: boolean) => {
+        void handler
+          .onLoadContextWindow!(id)
+          .then((res) => {
+            if (cancelled || !res) return;
+            setCachedContextWindow(id, res);
+            if (allowRetry && res.supported && res.usedTokens === null && res.sessionMetrics.length === 0) {
+              // Retry once in case SQLite WAL / JSONL flushes right after turn end.
+              retryTimer = setTimeout(() => {
+                if (!cancelled) load(false);
+              }, 1000);
+            }
+          })
+          .catch(() => undefined);
+      };
+
+      load(true);
+      return () => {
+        cancelled = true;
+        if (retryTimer) clearTimeout(retryTimer);
+      };
+    }, [id, sid, revision, maxTokens, usedTokens, totalCostUsd, liveMetricsCount, liveMetricsSig]);
+
+    const normalizedLiveMetrics = useMemo(
+      () =>
+        Array.isArray(sessionMetrics) ? normalizeSessionMetricsToOpenCode(sessionMetrics) : [],
+      [sessionMetrics],
+    );
+
+    const resolvedProps = useMemo(() => {
+      if (!cached || !cached.supported) {
+        return {
+          maxTokens,
+          usedTokens,
+          totalCostUsd,
+          sessionMetrics:
+            normalizedLiveMetrics.length > 0 ? normalizedLiveMetrics : sessionMetrics,
+        };
+      }
+
+      const anchorControlsData = cached.anchorActive || ctxState.needsSync;
+      const resolvedMax = cached.maxTokens ?? (typeof maxTokens === "number" ? maxTokens : null);
+      const resolvedUsed = anchorControlsData
+        ? cached.usedTokens
+        : cached.usedTokens ?? (typeof usedTokens === "number" ? usedTokens : null);
+      const resolvedCost = anchorControlsData
+        ? cached.totalCostUsd
+        : cached.totalCostUsd ?? (typeof totalCostUsd === "number" ? totalCostUsd : null);
+      const resolvedMetrics = anchorControlsData
+        ? cached.sessionMetrics
+        : cached.sessionMetrics.length > 0
+          ? cached.sessionMetrics
+          : normalizedLiveMetrics;
+
+      return {
+        maxTokens: resolvedMax,
+        usedTokens: resolvedUsed,
+        totalCostUsd: resolvedCost,
+        sessionMetrics: resolvedMetrics,
+      };
+    }, [cached, ctxState.needsSync, maxTokens, usedTokens, totalCostUsd, sessionMetrics, normalizedLiveMetrics]);
+
+    return origJsx(OrigType, {
+      ...rest,
+      agentId,
+      serverId,
+      maxTokens: resolvedProps.maxTokens,
+      usedTokens: resolvedProps.usedTokens,
+      totalCostUsd: resolvedProps.totalCostUsd,
+      sessionMetrics: resolvedProps.sessionMetrics,
+    });
+  }
+
+  function ForklyAgentUsageWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, serverId, agentId, refreshable, ...rest } = rawProps;
+    const id = typeof agentId === "string" ? agentId : "";
+    const sid = typeof serverId === "string" ? serverId : undefined;
+
+    const cached = useSyncExternalStore(
+      subscribeContextWindow,
+      () => (id ? getCachedContextWindow(id) : null),
+      () => null,
+    );
+
+    const provider = cached?.provider ?? (id ? liveProviderByAgent.get(id) : undefined) ?? "";
+
+    const handleRefresh = useCallback(
+      async (reportId: string, reportProvider: string) => {
+        const handler = pickHandler(state.handlers, sid);
+        if (!handler?.onRefreshUsageReport) return;
+        const res = await handler.onRefreshUsageReport(reportId, reportProvider);
+        if (res?.report && id) {
+          updateCachedFallbackUsageReport(id, res.report);
+        }
+      },
+      [sid, id],
+    );
+
+    // Pi has no subscription or free-credits quota; suppress any cross-provider usage cards.
+    if (provider === "pi") {
+      return null;
+    }
+
+    if (cached && cached.supported) {
+      if (cached.hasNativeAgentUsage) {
+        return origJsx(OrigType, { ...rest, serverId, agentId, refreshable });
+      }
+      if (cached.fallbackUsageReports.length > 0) {
+        return origJsx(ForklyFallbackUsageSection, {
+          reports: cached.fallbackUsageReports,
+          refreshable: Boolean(refreshable),
+          onRefresh: handleRefresh,
+        });
+      }
+      return null;
+    }
+
+    return origJsx(OrigType, { ...rest, serverId, agentId, refreshable });
+  }
+
   function ForklyPluginTileWrapper(rawProps: Record<string, unknown>) {
     const { __forklyOrigType: OrigType, ...props } = rawProps;
     const iconUri = useSyncExternalStore(subscribeIcon, getIconSnapshot, getIconSnapshot);
@@ -1379,6 +1644,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     ForklyAssistantForkSlotWrapper,
     ForklyMessageInputWrapper,
     ForklyRewindMenuWrapper,
+    ForklyContextWindowMeterWrapper,
+    ForklyAgentUsageWrapper,
     ForklyPluginTileWrapper,
     hasForklyContextButton,
   };
@@ -1418,6 +1685,8 @@ export function installNativeReactOverrides(
       ForklyAssistantForkSlotWrapper,
       ForklyMessageInputWrapper,
       ForklyRewindMenuWrapper,
+      ForklyContextWindowMeterWrapper,
+      ForklyAgentUsageWrapper,
       ForklyPluginTileWrapper,
       hasForklyContextButton,
     } = createForklyRuntimeComponents(state);
@@ -1482,6 +1751,43 @@ export function installNativeReactOverrides(
             );
           }
 
+          // 0e. Intercept ContextWindowMeter for OpenCode-style top stats + live Context Start adjustment.
+          if (
+            typeof props.agentId === "string" &&
+            props.agentId.length > 0 &&
+            typeof props.serverId === "string" &&
+            "maxTokens" in props &&
+            "usedTokens" in props &&
+            "toolbarRing" in props &&
+            (typeof type === "function" || (typeof type === "object" && type !== null)) &&
+            type !== ForklyContextWindowMeterWrapper
+          ) {
+            return origJsx(
+              ForklyContextWindowMeterWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          // 0f. Intercept AgentUsage inside ContextWindowDetails (show subscription/credits card for 4 harnesses, hide for Pi).
+          if (
+            typeof props.serverId === "string" &&
+            typeof props.agentId === "string" &&
+            props.agentId.length > 0 &&
+            typeof props.refreshable === "boolean" &&
+            (typeof type === "function" || (typeof type === "object" && type !== null)) &&
+            type !== ForklyAgentUsageWrapper &&
+            Object.keys(props).every(
+              (k) => k === "serverId" || k === "agentId" || k === "refreshable" || k === "key",
+            )
+          ) {
+            return origJsx(
+              ForklyAgentUsageWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
           // 1. Mobile fork icon Pressable rendered by MenuTrigger (Desktop/Web uses client/web.ts DOM capture).
           if (
             isNativeMobile &&
@@ -1536,6 +1842,71 @@ export function installNativeReactOverrides(
               { ...props, __forklyOrigType: type },
               resolvedKey,
             );
+          }
+
+          // 1d. Zero-pad single-digit 24h hours ("0:29" -> "00:29") on AssistantTurnFooter timing labels,
+          // UserMessage timestamps, and UsageCard reset/runs-out lines.
+          if (
+            (props.testID === "turn-footer-timing-label" || props.testID === "user-message-timestamp") &&
+            typeof props.children === "string"
+          ) {
+            const padded = padZeroHourInTimeString(props.children);
+            if (padded !== props.children) {
+              return orig(type, { ...props, children: padded }, key);
+            }
+          }
+
+          if (
+            typeof props.onHoverIn === "function" &&
+            Array.isArray(props.children) &&
+            props.children.length === 2 &&
+            props.children.some(isTimingLabelElement)
+          ) {
+            const nextChildren = props.children.map((child) => padTextElementHours(child));
+            const nextA11y =
+              typeof props.accessibilityLabel === "string"
+                ? padZeroHourInTimeString(props.accessibilityLabel)
+                : props.accessibilityLabel;
+            if (
+              nextChildren[0] !== props.children[0] ||
+              nextChildren[1] !== props.children[1] ||
+              nextA11y !== props.accessibilityLabel
+            ) {
+              return orig(
+                type,
+                { ...props, children: nextChildren, accessibilityLabel: nextA11y },
+                key,
+              );
+            }
+          }
+
+          if (
+            Array.isArray(props.datapoints) &&
+            props.datapoints.length > 0 &&
+            props.datapoints.length <= 5 &&
+            typeof type === "function" &&
+            Object.keys(props).every((k) => k === "datapoints" || k === "testID" || k === "key")
+          ) {
+            let changed = false;
+            const nextDatapoints = props.datapoints.map((item) => {
+              if (typeof item !== "string") return item;
+              const padded = padZeroHourInTimeString(item);
+              if (padded !== item) changed = true;
+              return padded;
+            });
+            if (changed) {
+              return orig(type, { ...props, datapoints: nextDatapoints }, key);
+            }
+          }
+
+          if (
+            typeof props.children === "string" &&
+            (props.children.includes("resets in ") || props.children.includes("runs out "))
+          ) {
+            const padded = padZeroHourInTimeString(props.children);
+            if (padded !== props.children) {
+              return orig(type, { ...props, children: padded }, key);
+            }
           }
 
           // 2. RewindMenu rendered inside UserMessage (all platforms).
@@ -1614,6 +1985,8 @@ export function installNativeReactOverrides(
           ) {
             const ctx = props.context as Record<string, unknown>;
             if (typeof ctx.provider === "string" && ctx.provider) {
+              // Capture provider synchronously so sibling ContextWindowMeter/AgentUsage knows it on frame 0.
+              setBoundedMap(liveProviderByAgent, props.agentId, ctx.provider);
               const serverId =
                 typeof props.serverId === "string" && props.serverId
                   ? props.serverId

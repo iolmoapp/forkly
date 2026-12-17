@@ -1,8 +1,11 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginChatFooterItemProps, PluginClientContext } from "@getpaseo/plugin/client";
+import { useEffect } from "react";
 import { Platform } from "react-native";
+import { setLivePluginTheme } from "./client/context-usage-card";
 import { createMobileFallbackPill, openForkedAgent } from "./client/fork-ui";
 import {
   buildComposerAttachments,
+  bumpContextWindowRevision,
   getCachedContextState,
   getLiveSelectedConfig,
   installNativeReactOverrides,
@@ -19,14 +22,23 @@ import {
   finalizeRewindRpc,
   forkAtTurnRpc,
   getContextStateRpc,
+  getContextWindowDataRpc,
   getListingAssetsRpc,
   getTurnMetricsRpc,
+  refreshUsageReportRpc,
   rewindToMessageRpc,
   setContextAnchorRpc,
   syncSettingsRpc,
   type ContextAnchor,
   type StagedProviderSwitch,
 } from "./shared/contracts";
+
+function ForklyThemeBridge({ theme }: PluginChatFooterItemProps) {
+  useEffect(() => {
+    setLivePluginTheme(theme);
+  }, [theme]);
+  return null;
+}
 
 function parseSlashArgs(raw: string): { cutoffTurn?: number; prompt?: string } {
   const trimmed = raw.trim();
@@ -241,6 +253,14 @@ export default function contribute(client: PluginClientContext) {
     return client.rpc(getTurnMetricsRpc, { agentId });
   };
 
+  const handleLoadContextWindow = async (agentId: string) => {
+    return client.rpc(getContextWindowDataRpc, { agentId });
+  };
+
+  const handleRefreshUsageReport = async (reportId: string, provider: string) => {
+    return client.rpc(refreshUsageReportRpc, { reportId, provider });
+  };
+
   const handleSetContextAnchor = async (
     agentId: string,
     anchor: ContextAnchor | null,
@@ -289,6 +309,7 @@ export default function contribute(client: PluginClientContext) {
       appliedAnchorKey: res.appliedAnchorKey,
       needsSync: (cur.anchor?.anchorKey ?? null) !== res.appliedAnchorKey,
     });
+    bumpContextWindowRevision(agentId);
 
     if (res.resetPerformed) {
       toast?.show?.(
@@ -300,7 +321,7 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
-  // Run react/jsx-runtime overrides on all platforms (Rewind + Context Start + local PluginTile everywhere, Fork icon on mobile).
+  // Run react/jsx-runtime overrides on all platforms (Rewind + Context Start + Context Window + Turn stats everywhere).
   const stopReactOverrides = installNativeReactOverrides({
     getOwnServerId: () => ownServerId,
     onFork: handleFork,
@@ -310,10 +331,20 @@ export default function contribute(client: PluginClientContext) {
     onSetContextAnchor: handleSetContextAnchor,
     onApplyContextWindow: handleApplyContextWindow,
     onLoadTurnMetrics: handleLoadTurnMetrics,
+    onLoadContextWindow: handleLoadContextWindow,
+    onRefreshUsageReport: handleRefreshUsageReport,
   });
   if (stopReactOverrides) {
     cleanups.push(stopReactOverrides);
   }
+
+  // Zero-UI bridge that forwards Paseo's live theme tokens to Forkly's native Context Window usage cards.
+  cleanups.push(
+    client.addChatFooterItem({
+      id: "forkly-theme-bridge",
+      Component: ForklyThemeBridge,
+    }),
+  );
 
   if (Platform.OS === "web") {
     // Desktop and web also install the DOM capture fork override for already-mounted chats & Alt+click escape hatch.

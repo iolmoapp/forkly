@@ -1,24 +1,44 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { isSupportedProvider, type TurnMetricsEntry } from "../shared/contracts";
+import {
+  isSupportedProvider,
+  type ContextWindowData,
+  type FallbackUsageReport,
+  type TurnMetricsEntry,
+  type UsageBalanceCard,
+  type UsageWindowCard,
+} from "../shared/contracts";
 import {
   buildPiTurnMetrics,
+  cacheHitTone,
+  computeCacheHitPercent,
+  formatMetricCost,
+  formatTokenPair,
   mergePiTurnMetrics,
   normalizeEffortTag,
+  normalizeSessionMetricsToOpenCode,
   normalizeTurnMetricsToPi,
   totalIntervalsMs,
   type MeasuredTurnData,
   type TurnMetricRow,
 } from "../shared/turn-metrics";
 import {
+  buildContextPromptFromEntries,
+  computeNeedsSync,
+  getStoredContextRecord,
+  resolveAnchorStartIndex,
+  type ContextTimelineEntry,
+} from "./context-window";
+import {
   findClaudeTranscript,
   findCodexRollout,
   findPiSessionFile,
   findPreResetBackup,
 } from "./forkers";
+import { withLocalDaemon } from "./local-daemon";
 
 interface NativeTurnStats {
   turnIndex: number;
@@ -28,6 +48,10 @@ interface NativeTurnStats {
   endedAtMs?: number | null;
   hasOutput: boolean;
   data: MeasuredTurnData;
+  lastStepContextTokens?: number | null;
+  firstStepPromptTokens?: number | null;
+  lastStepCacheHitPct?: number | null;
+  modelContextWindow?: number | null;
 }
 
 export interface TimelineTurnTarget {
@@ -333,6 +357,9 @@ function readAntigravityDbTurns(dbPath: string): NativeTurnStats[] {
       let cacheReadTokens = 0;
       let cacheWriteTokens = 0;
       let hasUsage = false;
+      let firstStepPromptTokens: number | null = null;
+      let lastStepContextTokens: number | null = null;
+      let lastStepCacheHitPct: number | null = null;
       let lastEndMs = startedAtMs;
       let model: string | null = null;
       let effort: string | null = null;
@@ -361,10 +388,26 @@ function readAntigravityDbTurns(dbPath: string): NativeTurnStats[] {
           const uCR = protoVarint(usage, 5);
           if (uIn !== null || uOut !== null || uCR !== null) {
             hasUsage = true;
-            inputTokens += uIn ?? 0;
-            outputTokens += uOut ?? 0;
-            cacheWriteTokens += uCW ?? 0;
-            cacheReadTokens += uCR ?? 0;
+            const sIn = uIn ?? 0;
+            const sOut = uOut ?? 0;
+            const sCW = uCW ?? 0;
+            const sCR = uCR ?? 0;
+            inputTokens += sIn;
+            outputTokens += sOut;
+            cacheWriteTokens += sCW;
+            cacheReadTokens += sCR;
+            const stepPrompt = sIn + sCR + sCW;
+            const stepContext = stepPrompt + sOut;
+            if (firstStepPromptTokens === null && stepPrompt > 0) {
+              firstStepPromptTokens = stepPrompt;
+            }
+            if (stepContext > 0) {
+              lastStepContextTokens = stepContext;
+            }
+            const stepCachePct = computeCacheHitPercent({ input: sIn, cacheRead: sCR, cacheWrite: sCW });
+            if (stepCachePct !== null) {
+              lastStepCacheHitPct = stepCachePct;
+            }
           }
 
           if (usage || sEnd !== null) {
@@ -422,6 +465,9 @@ function readAntigravityDbTurns(dbPath: string): NativeTurnStats[] {
         startedAtMs,
         endedAtMs: lastEndMs,
         hasOutput: stepCount > 0,
+        lastStepContextTokens,
+        firstStepPromptTokens,
+        lastStepCacheHitPct,
         data: {
           model,
           effort,
@@ -540,6 +586,7 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
     const turns: NativeTurnStats[] = [];
     let inheritedModel: string | null = null;
     let inheritedEffort: string | null = null;
+    let inheritedContextWindow: number | null = null;
 
     // Scan header lines before first turn for initial model/effort.
     const firstTurnIdx = turnStarts[0] ?? entries.length;
@@ -564,10 +611,13 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
       const startEntry = entries[startIdx]!;
       const startPayload = (startEntry.payload ?? {}) as Record<string, unknown>;
       const startedAtMs = parseIsoMs(startEntry.timestamp) ?? parseIsoMs(startPayload.started_at);
+      const startCtxWin = numOrNull(startPayload.model_context_window);
+      if (startCtxWin !== null && startCtxWin > 0) inheritedContextWindow = startCtxWin;
 
       let userText = "";
       let model = inheritedModel;
       let effort = inheritedEffort;
+      let modelContextWindow = inheritedContextWindow;
       let endedAtMs: number | null = null;
       let elapsedMs: number | null = null;
       let ttftMs: number | null = null;
@@ -681,6 +731,11 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
 
         if (e.type === "event_msg" && p.type === "token_count") {
           const info = p.info as Record<string, unknown> | undefined;
+          const infoCtxWin = numOrNull(info?.model_context_window);
+          if (infoCtxWin !== null && infoCtxWin > 0) {
+            modelContextWindow = infoCtxWin;
+            inheritedContextWindow = infoCtxWin;
+          }
           if (typeof info?.last_usage_includes_reasoning === "boolean") {
             includesReasoningHint = info.last_usage_includes_reasoning;
           }
@@ -722,6 +777,9 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
       let cacheReadTokens = 0;
       let cacheWriteTokens = 0;
       let hasUsage = false;
+      let firstStepPromptTokens: number | null = null;
+      let lastStepContextTokens: number | null = null;
+      let lastStepCacheHitPct: number | null = null;
 
       for (const step of activeSteps) {
         const hint =
@@ -735,6 +793,22 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
         outputTokens += parsed.output;
         cacheReadTokens += parsed.cacheRead;
         cacheWriteTokens += parsed.cacheWrite;
+        const stepPrompt = parsed.input + parsed.cacheRead + parsed.cacheWrite;
+        const stepContext = stepPrompt + parsed.output;
+        if (firstStepPromptTokens === null && stepPrompt > 0) {
+          firstStepPromptTokens = stepPrompt;
+        }
+        if (stepContext > 0) {
+          lastStepContextTokens = stepContext;
+        }
+        const stepCachePct = computeCacheHitPercent({
+          input: parsed.input,
+          cacheRead: parsed.cacheRead,
+          cacheWrite: parsed.cacheWrite,
+        });
+        if (stepCachePct !== null) {
+          lastStepCacheHitPct = stepCachePct;
+        }
       }
 
       let modelMs: number | null = null;
@@ -753,6 +827,10 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
         startedAtMs,
         endedAtMs,
         hasOutput: hasUsage || (hasAgentText && !hasError),
+        lastStepContextTokens,
+        firstStepPromptTokens,
+        lastStepCacheHitPct,
+        modelContextWindow,
         data: {
           model,
           effort,
@@ -956,6 +1034,9 @@ async function readClaudeFileTurns(filePath: string): Promise<NativeTurnStats[]>
       let cacheReadTokens = 0;
       let cacheWriteTokens = 0;
       let hasUsage = false;
+      let firstStepPromptTokens: number | null = null;
+      let lastStepContextTokens: number | null = null;
+      let lastStepCacheHitPct: number | null = null;
       let modelMs = 0;
       let hasModelMs = false;
       let lastAsstModel: string | null = null;
@@ -973,6 +1054,22 @@ async function readClaudeFileTurns(filePath: string): Promise<NativeTurnStats[]>
           outputTokens += step.usage.output;
           cacheReadTokens += step.usage.cacheRead;
           cacheWriteTokens += step.usage.cacheWrite;
+          const stepPrompt = step.usage.input + step.usage.cacheRead + step.usage.cacheWrite;
+          const stepContext = stepPrompt + step.usage.output;
+          if (firstStepPromptTokens === null && stepPrompt > 0) {
+            firstStepPromptTokens = stepPrompt;
+          }
+          if (stepContext > 0) {
+            lastStepContextTokens = stepContext;
+          }
+          const stepCachePct = computeCacheHitPercent({
+            input: step.usage.input,
+            cacheRead: step.usage.cacheRead,
+            cacheWrite: step.usage.cacheWrite,
+          });
+          if (stepCachePct !== null) {
+            lastStepCacheHitPct = stepCachePct;
+          }
         }
         if (step.reqStartMs !== null && step.endMs !== null && step.endMs >= step.reqStartMs) {
           modelMs += step.endMs - step.reqStartMs;
@@ -994,6 +1091,9 @@ async function readClaudeFileTurns(filePath: string): Promise<NativeTurnStats[]>
         startedAtMs,
         endedAtMs: endedAtMs ?? lastEventMs,
         hasOutput: stepOrder.length > 0,
+        lastStepContextTokens,
+        firstStepPromptTokens,
+        lastStepCacheHitPct,
         data: {
           model: configuredModel ?? lastAsstModel,
           effort,
@@ -1114,6 +1214,9 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
           let crTok = 0;
           let cwTok = 0;
           let hasUsage = false;
+          let firstStepPromptTokens: number | null = null;
+          let lastStepContextTokens: number | null = null;
+          let lastStepCacheHitPct: number | null = null;
           let costUsd = 0;
           let hasCost = false;
           let lastEndMs: number | null = null;
@@ -1164,10 +1267,25 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
               const uOut = numOrNull(tok.output);
               if (uIn !== null && uOut !== null) {
                 hasUsage = true;
+                const sOut = uOut + (numOrNull(tok.reasoning) ?? 0);
+                const sCR = numOrNull(tok.cache?.read) ?? 0;
+                const sCW = numOrNull(tok.cache?.write) ?? 0;
                 inTok += uIn;
-                outTok += uOut + (numOrNull(tok.reasoning) ?? 0);
-                crTok += numOrNull(tok.cache?.read) ?? 0;
-                cwTok += numOrNull(tok.cache?.write) ?? 0;
+                outTok += sOut;
+                crTok += sCR;
+                cwTok += sCW;
+                const stepPrompt = uIn + sCR + sCW;
+                const stepContext = stepPrompt + sOut;
+                if (firstStepPromptTokens === null && stepPrompt > 0) {
+                  firstStepPromptTokens = stepPrompt;
+                }
+                if (stepContext > 0) {
+                  lastStepContextTokens = stepContext;
+                }
+                const stepCachePct = computeCacheHitPercent({ input: uIn, cacheRead: sCR, cacheWrite: sCW });
+                if (stepCachePct !== null) {
+                  lastStepCacheHitPct = stepCachePct;
+                }
               }
             }
             const c = numOrNull(st.data.cost);
@@ -1190,6 +1308,9 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
             startedAtMs: g.startedAtMs,
             endedAtMs: lastEndMs,
             hasOutput: g.steps.length > 0,
+            lastStepContextTokens,
+            firstStepPromptTokens,
+            lastStepCacheHitPct,
             data: {
               model,
               effort,
@@ -1275,6 +1396,9 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
         let crTok = 0;
         let cwTok = 0;
         let hasUsage = false;
+        let firstStepPromptTokens: number | null = null;
+        let lastStepContextTokens: number | null = null;
+        let lastStepCacheHitPct: number | null = null;
         let costUsd = 0;
         let hasCost = false;
         let lastEndMs: number | null = null;
@@ -1315,10 +1439,25 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
             const uOut = numOrNull(tok.output);
             if (uIn !== null && uOut !== null) {
               hasUsage = true;
+              const sOut = uOut + (numOrNull(tok.reasoning) ?? 0);
+              const sCR = numOrNull(tok.cache?.read) ?? 0;
+              const sCW = numOrNull(tok.cache?.write) ?? 0;
               inTok += uIn;
-              outTok += uOut + (numOrNull(tok.reasoning) ?? 0);
-              crTok += numOrNull(tok.cache?.read) ?? 0;
-              cwTok += numOrNull(tok.cache?.write) ?? 0;
+              outTok += sOut;
+              crTok += sCR;
+              cwTok += sCW;
+              const stepPrompt = uIn + sCR + sCW;
+              const stepContext = stepPrompt + sOut;
+              if (firstStepPromptTokens === null && stepPrompt > 0) {
+                firstStepPromptTokens = stepPrompt;
+              }
+              if (stepContext > 0) {
+                lastStepContextTokens = stepContext;
+              }
+              const stepCachePct = computeCacheHitPercent({ input: uIn, cacheRead: sCR, cacheWrite: sCW });
+              if (stepCachePct !== null) {
+                lastStepCacheHitPct = stepCachePct;
+              }
             }
           }
           const c = numOrNull(st.data.cost);
@@ -1340,6 +1479,9 @@ function readOpenCodeDbTurns(sessionId: string): NativeTurnStats[] {
           startedAtMs: g.startedAtMs,
           endedAtMs: lastEndMs,
           hasOutput: g.steps.length > 0,
+          lastStepContextTokens,
+          firstStepPromptTokens,
+          lastStepCacheHitPct,
           data: {
             model,
             effort,
@@ -1445,6 +1587,9 @@ async function readPiFileTurns(filePath: string): Promise<NativeTurnStats[]> {
       let crTok = 0;
       let cwTok = 0;
       let hasUsage = false;
+      let firstStepPromptTokens: number | null = null;
+      let lastStepContextTokens: number | null = null;
+      let lastStepCacheHitPct: number | null = null;
       let costUsd = 0;
       let hasCost = false;
       let lastEndMs: number | null = null;
@@ -1490,10 +1635,24 @@ async function readPiFileTurns(filePath: string): Promise<NativeTurnStats[]> {
             const uOut = numOrNull(u.output);
             if (uIn !== null && uOut !== null) {
               hasUsage = true;
+              const sCR = numOrNull(u.cacheRead) ?? 0;
+              const sCW = numOrNull(u.cacheWrite) ?? 0;
               inTok += uIn;
               outTok += uOut;
-              crTok += numOrNull(u.cacheRead) ?? 0;
-              cwTok += numOrNull(u.cacheWrite) ?? 0;
+              crTok += sCR;
+              cwTok += sCW;
+              const stepPrompt = uIn + sCR + sCW;
+              const stepContext = stepPrompt + uOut;
+              if (firstStepPromptTokens === null && stepPrompt > 0) {
+                firstStepPromptTokens = stepPrompt;
+              }
+              if (stepContext > 0) {
+                lastStepContextTokens = stepContext;
+              }
+              const stepCachePct = computeCacheHitPercent({ input: uIn, cacheRead: sCR, cacheWrite: sCW });
+              if (stepCachePct !== null) {
+                lastStepCacheHitPct = stepCachePct;
+              }
             }
             const c = numOrNull(u.cost?.total);
             if (c !== null && c > 0) {
@@ -1524,6 +1683,9 @@ async function readPiFileTurns(filePath: string): Promise<NativeTurnStats[]> {
         startedAtMs,
         endedAtMs: lastEndMs,
         hasOutput: stepCount > 0,
+        lastStepContextTokens,
+        firstStepPromptTokens,
+        lastStepCacheHitPct,
         data: {
           model,
           effort,
@@ -1551,13 +1713,19 @@ async function readPiFileTurns(filePath: string): Promise<NativeTurnStats[]> {
 // Segment Reader & Multi-Harness Timeline Alignment
 // ============================================================================
 
-async function readNativeSegmentTurns(params: {
+interface SplitNativeSegmentTurns {
+  merged: NativeTurnStats[];
+  live: NativeTurnStats[];
+  backup: NativeTurnStats[];
+}
+
+async function readNativeSegmentSplitTurns(params: {
   agentId: string;
   provider: string;
   rawSessionId: string;
   nativeHandle: string | null;
   cwd: string;
-}): Promise<NativeTurnStats[]> {
+}): Promise<SplitNativeSegmentTurns> {
   const { agentId, provider, rawSessionId, nativeHandle, cwd } = params;
   const backupFile = findPreResetBackup(agentId, provider, rawSessionId);
 
@@ -1576,8 +1744,8 @@ async function readNativeSegmentTurns(params: {
   if (provider === "antigravity") {
     const dbPath = path.join(homedir(), ".gemini", "antigravity-cli", "conversations", `${rawSessionId}.db`);
     const live = readAntigravityDbTurns(dbPath);
-    const bak = backupFile ? readAntigravityDbTurns(backupFile) : [];
-    return mergeWithBackup(live, bak);
+    const backup = backupFile ? readAntigravityDbTurns(backupFile) : [];
+    return { merged: mergeWithBackup(live, backup), live, backup };
   }
 
   if (provider === "codex") {
@@ -1588,8 +1756,8 @@ async function readNativeSegmentTurns(params: {
     } catch {
       live = [];
     }
-    const bak = backupFile ? await readCodexFileTurns(backupFile) : [];
-    return mergeWithBackup(live, bak);
+    const backup = backupFile ? await readCodexFileTurns(backupFile) : [];
+    return { merged: mergeWithBackup(live, backup), live, backup };
   }
 
   if (provider === "claude") {
@@ -1600,12 +1768,13 @@ async function readNativeSegmentTurns(params: {
     } catch {
       live = [];
     }
-    const bak = backupFile ? await readClaudeFileTurns(backupFile) : [];
-    return mergeWithBackup(live, bak);
+    const backup = backupFile ? await readClaudeFileTurns(backupFile) : [];
+    return { merged: mergeWithBackup(live, backup), live, backup };
   }
 
   if (provider === "opencode") {
-    return readOpenCodeDbTurns(rawSessionId);
+    const live = readOpenCodeDbTurns(rawSessionId);
+    return { merged: live, live, backup: [] };
   }
 
   if (provider === "pi") {
@@ -1616,11 +1785,22 @@ async function readNativeSegmentTurns(params: {
     } catch {
       live = [];
     }
-    const bak = backupFile ? await readPiFileTurns(backupFile) : [];
-    return mergeWithBackup(live, bak);
+    const backup = backupFile ? await readPiFileTurns(backupFile) : [];
+    return { merged: mergeWithBackup(live, backup), live, backup };
   }
 
-  return [];
+  return { merged: [], live: [], backup: [] };
+}
+
+async function readNativeSegmentTurns(params: {
+  agentId: string;
+  provider: string;
+  rawSessionId: string;
+  nativeHandle: string | null;
+  cwd: string;
+}): Promise<NativeTurnStats[]> {
+  const split = await readNativeSegmentSplitTurns(params);
+  return split.merged;
 }
 
 function pairSegmentTurns(
@@ -1785,4 +1965,939 @@ export async function collectAgentTurnMetrics(params: {
   }
 
   return results;
+}
+
+// ============================================================================
+// Unified Context Window Display & Subscription/Credits Usage Engine
+// ============================================================================
+
+export const SUBSCRIPTION_USAGE_PROVIDERS = new Set(["antigravity", "codex", "claude", "opencode"]);
+
+interface ModelLimitCache {
+  signature: string;
+  exact: Map<string, number>;
+  lower: Map<string, number>;
+  bare: Map<string, number>;
+}
+
+let piModelsCache: ModelLimitCache | null = null;
+let opencodeModelsCache: ModelLimitCache | null = null;
+
+function loadPiModelLimits(): ModelLimitCache | null {
+  const piDir = process.env.PI_CODING_AGENT_DIR ?? path.join(homedir(), ".pi", "agent");
+  const filePath = path.join(piDir, "models.json");
+  const sig = getFileSignature(filePath);
+  if (!sig) return null;
+  if (piModelsCache?.signature === sig) return piModelsCache;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as {
+      providers?: Record<string, { models?: Array<{ id?: unknown; contextWindow?: unknown }> }>;
+    };
+    const exact = new Map<string, number>();
+    const lower = new Map<string, number>();
+    const bare = new Map<string, number>();
+    for (const [provKey, prov] of Object.entries(parsed.providers ?? {})) {
+      for (const m of prov?.models ?? []) {
+        const id = typeof m.id === "string" ? m.id.trim() : "";
+        const cw = numOrNull(m.contextWindow);
+        if (!id || cw === null || cw <= 0) continue;
+        const full = `${provKey}/${id}`;
+        exact.set(full, cw);
+        lower.set(full.toLowerCase(), cw);
+        if (!bare.has(id.toLowerCase())) bare.set(id.toLowerCase(), cw);
+      }
+    }
+    piModelsCache = { signature: sig, exact, lower, bare };
+    return piModelsCache;
+  } catch {
+    return null;
+  }
+}
+
+function loadOpenCodeModelLimits(): ModelLimitCache | null {
+  const cfgHome = process.env.XDG_CONFIG_HOME ?? path.join(homedir(), ".config");
+  const filePath = path.join(cfgHome, "opencode", "opencode.json");
+  const sig = getFileSignature(filePath);
+  if (!sig) return null;
+  if (opencodeModelsCache?.signature === sig) return opencodeModelsCache;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as {
+      provider?: Record<string, { models?: Record<string, { limit?: { context?: unknown } }> }>;
+    };
+    const exact = new Map<string, number>();
+    const lower = new Map<string, number>();
+    const bare = new Map<string, number>();
+    for (const [provKey, prov] of Object.entries(parsed.provider ?? {})) {
+      for (const [id, m] of Object.entries(prov?.models ?? {})) {
+        const cw = numOrNull(m?.limit?.context);
+        if (!id || cw === null || cw <= 0) continue;
+        const full = `${provKey}/${id}`;
+        exact.set(full, cw);
+        lower.set(full.toLowerCase(), cw);
+        if (!bare.has(id.toLowerCase())) bare.set(id.toLowerCase(), cw);
+      }
+    }
+    opencodeModelsCache = { signature: sig, exact, lower, bare };
+    return opencodeModelsCache;
+  } catch {
+    return null;
+  }
+}
+
+function lookupModelLimit(cache: ModelLimitCache | null, model: string): number | null {
+  if (!cache || !model) return null;
+  const trimmed = model.trim();
+  const exact = cache.exact.get(trimmed);
+  if (exact) return exact;
+  const low = cache.lower.get(trimmed.toLowerCase());
+  if (low) return low;
+  const bareName = trimmed.includes("/") ? trimmed.slice(trimmed.lastIndexOf("/") + 1) : trimmed;
+  return cache.bare.get(bareName.toLowerCase()) ?? null;
+}
+
+export function resolveModelContextWindow(params: {
+  provider: string;
+  model: string | null | undefined;
+  nativeLimit?: number | null;
+  liveMaxTokens?: number | null;
+}): number | null {
+  const { provider, model, nativeLimit, liveMaxTokens } = params;
+  if (typeof liveMaxTokens === "number" && Number.isFinite(liveMaxTokens) && liveMaxTokens > 0) {
+    return Math.round(liveMaxTokens);
+  }
+  if (typeof nativeLimit === "number" && Number.isFinite(nativeLimit) && nativeLimit > 0) {
+    return Math.round(nativeLimit);
+  }
+
+  const m = (model ?? "").trim();
+  if (provider === "pi") {
+    const found = lookupModelLimit(loadPiModelLimits(), m) ?? lookupModelLimit(loadOpenCodeModelLimits(), m);
+    if (found) return found;
+  } else if (provider === "opencode") {
+    const found = lookupModelLimit(loadOpenCodeModelLimits(), m) ?? lookupModelLimit(loadPiModelLimits(), m);
+    if (found) return found;
+  }
+
+  const lower = m.toLowerCase();
+  if (provider === "antigravity") {
+    if (lower.includes("claude") || lower.includes("gpt") || lower.includes("o3") || lower.includes("o4")) {
+      return lower.includes("1m") ? 1_000_000 : 200_000;
+    }
+    return 1_048_576;
+  }
+  if (provider === "claude" || lower.includes("claude")) {
+    return lower.includes("1m") ? 1_000_000 : 200_000;
+  }
+  if (lower.includes("gemini")) {
+    return 1_048_576;
+  }
+  if (lower.includes("gpt-5.4")) {
+    return 1_050_000;
+  }
+  if (provider === "codex" || lower.includes("gpt-5") || lower.includes("codex")) {
+    return 400_000;
+  }
+  if (lower.includes("o3") || lower.includes("o4") || lower.includes("gpt-4.1")) {
+    return lower.includes("gpt-4.1") ? 1_047_576 : 200_000;
+  }
+  if (lower.includes("deepseek") || lower.includes("qwen") || lower.includes("glm") || lower.includes("llama")) {
+    return 128_000;
+  }
+  return null;
+}
+
+interface RawUsageReportEntryLike {
+  id: string;
+  sourceId: string;
+  sourceLabel: string;
+  icon?: string | null;
+  account?: { label?: string | null } | null;
+  fetchedAt?: string | null;
+  successfulAt?: string | null;
+  report: {
+    status: string;
+    planLabel?: string | null;
+    windows?: Array<{
+      id: string;
+      label: string;
+      usedPct?: number | null;
+      remainingPct?: number | null;
+      resetsAt?: string | null;
+      durationSeconds?: number | null;
+      runsOutAt?: string | null;
+      tone?: string | null;
+    }>;
+    balances?: Array<{
+      id: string;
+      label: string;
+      used?: number | null;
+      remaining?: number | null;
+      limit?: number | null;
+      unit: string;
+      tone?: string | null;
+    }>;
+    details?: Array<{
+      id: string;
+      label: string;
+      value: string;
+    }>;
+    problem?: {
+      kind: string;
+      status?: number;
+      detail?: string;
+    };
+    error?: string;
+  };
+}
+
+function formatUsageBalanceAmount(amount: number, unit: string): string {
+  if (unit === "usd") {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: "USD",
+      maximumFractionDigits: amount !== 0 && Math.abs(amount) < 1 ? 4 : 2,
+    }).format(amount);
+  }
+  if (unit === "tokens") {
+    return `${new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(amount)} tok`;
+  }
+  const formatted = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(amount);
+  return unit === "credits" ? `${formatted} credits` : unit === "requests" ? `${formatted} req` : formatted;
+}
+
+function sanitizeTone(raw: unknown): "default" | "ok" | "warning" | "danger" | undefined {
+  return raw === "default" || raw === "ok" || raw === "warning" || raw === "danger" ? raw : undefined;
+}
+
+function isOpenCodeGoNullSubscriptionError(sourceId: string, errorText: string | undefined): boolean {
+  if (sourceId.toLowerCase() !== "opencode-go" || !errorText) return false;
+  return /expected object,\s*received null/i.test(errorText);
+}
+
+function cleanUsageErrorMessage(raw: string | undefined): string {
+  if (!raw) return "Unable to fetch usage";
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed) && parsed[0] && typeof (parsed[0] as { message?: unknown }).message === "string") {
+        return String((parsed[0] as { message: string }).message);
+      }
+      if (parsed && typeof parsed === "object" && typeof (parsed as { message?: unknown }).message === "string") {
+        return String((parsed as { message: string }).message);
+      }
+    } catch {
+      // Keep raw string below.
+    }
+  }
+  return trimmed.length > 160 ? `${trimmed.slice(0, 159)}…` : trimmed;
+}
+
+function normalizeUsageReportEntry(
+  raw: RawUsageReportEntryLike,
+  provider: string,
+): FallbackUsageReport {
+  const rep = raw.report;
+  const base = {
+    id: raw.id,
+    sourceId: raw.sourceId,
+    sourceLabel: raw.sourceLabel,
+    provider,
+    icon: raw.icon ?? null,
+    planLabel: rep.planLabel ?? null,
+    accountLabel: raw.account?.label ?? null,
+    successfulAt: raw.successfulAt ?? raw.fetchedAt ?? null,
+    refreshable: true,
+  };
+
+  if (rep.status === "available") {
+    const windows: UsageWindowCard[] = (rep.windows ?? []).map((w) => ({
+      id: w.id,
+      label: w.label,
+      usedPct: typeof w.usedPct === "number" && Number.isFinite(w.usedPct) ? w.usedPct : null,
+      remainingPct:
+        typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct) ? w.remainingPct : null,
+      resetsAt: typeof w.resetsAt === "string" ? w.resetsAt : null,
+      durationSeconds:
+        typeof w.durationSeconds === "number" && Number.isFinite(w.durationSeconds)
+          ? w.durationSeconds
+          : null,
+      runsOutAt: typeof w.runsOutAt === "string" ? w.runsOutAt : null,
+      ...(sanitizeTone(w.tone) ? { tone: sanitizeTone(w.tone) } : {}),
+    }));
+
+    const balances: UsageBalanceCard[] = (rep.balances ?? []).map((b) => {
+      const limit = typeof b.limit === "number" && Number.isFinite(b.limit) && b.limit > 0 ? b.limit : null;
+      const used =
+        typeof b.used === "number" && Number.isFinite(b.used)
+          ? b.used
+          : limit !== null && typeof b.remaining === "number" && Number.isFinite(b.remaining)
+            ? Math.max(0, limit - b.remaining)
+            : null;
+      const remaining =
+        typeof b.remaining === "number" && Number.isFinite(b.remaining)
+          ? b.remaining
+          : limit !== null && used !== null
+            ? Math.max(0, limit - used)
+            : null;
+      const usedPct = limit !== null && used !== null ? Math.max(0, Math.min(100, (used / limit) * 100)) : null;
+      const remainingPct = usedPct !== null ? Math.max(0, Math.min(100, 100 - usedPct)) : null;
+      const formatted =
+        limit !== null && used !== null
+          ? `${formatUsageBalanceAmount(used, b.unit)} / ${formatUsageBalanceAmount(limit, b.unit)}`
+          : remaining !== null
+            ? `${formatUsageBalanceAmount(remaining, b.unit)} left`
+            : used !== null
+              ? `${formatUsageBalanceAmount(used, b.unit)} used`
+              : "—";
+      return {
+        id: b.id,
+        label: b.label,
+        formatted,
+        usedPct,
+        remainingPct,
+        ...(sanitizeTone(b.tone) ? { tone: sanitizeTone(b.tone) } : {}),
+      };
+    });
+
+    const details = (rep.details ?? []).map((d) => ({
+      id: d.id,
+      label: d.label,
+      value: d.value,
+    }));
+
+    return {
+      ...base,
+      status: "available",
+      message: null,
+      windows,
+      balances,
+      details,
+    };
+  }
+
+  if (rep.status === "unavailable") {
+    let message = "Usage unavailable";
+    if (rep.problem?.kind === "expired") {
+      message = "Session expired — sign in again to view usage";
+    } else if (rep.problem?.kind === "rejected") {
+      message = `Usage request rejected (HTTP ${rep.problem.status ?? "error"})`;
+    } else if (rep.problem?.kind === "no_quota" && rep.problem.detail) {
+      message = rep.problem.detail;
+    }
+    return {
+      ...base,
+      status: "unavailable",
+      message,
+      windows: [],
+      balances: [],
+      details: [],
+    };
+  }
+
+  if (isOpenCodeGoNullSubscriptionError(raw.sourceId, rep.error)) {
+    return {
+      ...base,
+      status: "unavailable",
+      message: "No active OpenCode Go subscription",
+      windows: [],
+      balances: [],
+      details: [],
+    };
+  }
+
+  return {
+    ...base,
+    status: "error",
+    message: cleanUsageErrorMessage(rep.error),
+    windows: [],
+    balances: [],
+    details: [],
+  };
+}
+
+function usageSourceMatchesProvider(sourceId: string, provider: string): boolean {
+  const src = sourceId.toLowerCase();
+  const prov = provider.toLowerCase();
+  if (prov === "opencode") return src === "opencode-go" || src === "opencode";
+  return src === prov;
+}
+
+function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUsageReport {
+  switch (provider) {
+    case "claude":
+      return {
+        id: "forkly-fallback:claude",
+        sourceId: "claude",
+        sourceLabel: "Claude",
+        provider: "claude",
+        icon: null,
+        planLabel: null,
+        accountLabel: null,
+        status: "unavailable",
+        message: "Sign in to Claude to view subscription limits",
+        windows: [],
+        balances: [],
+        details: [],
+        successfulAt: null,
+        refreshable: true,
+      };
+    case "codex":
+      return {
+        id: "forkly-fallback:codex",
+        sourceId: "codex",
+        sourceLabel: "Codex",
+        provider: "codex",
+        icon: null,
+        planLabel: null,
+        accountLabel: null,
+        status: "unavailable",
+        message: "Sign in to Codex to view usage limits",
+        windows: [],
+        balances: [],
+        details: [],
+        successfulAt: null,
+        refreshable: true,
+      };
+    case "opencode":
+      return {
+        id: "forkly-fallback:opencode",
+        sourceId: "opencode-go",
+        sourceLabel: "OpenCode Go",
+        provider: "opencode",
+        icon: null,
+        planLabel: null,
+        accountLabel: null,
+        status: "unavailable",
+        message: "No active OpenCode Go subscription",
+        windows: [],
+        balances: [],
+        details: [],
+        successfulAt: null,
+        refreshable: true,
+      };
+    default:
+      return {
+        id: `forkly-fallback:${provider}`,
+        sourceId: provider,
+        sourceLabel: provider === "antigravity" ? "Antigravity" : provider,
+        provider,
+        icon: null,
+        planLabel: null,
+        accountLabel: null,
+        status: "unavailable",
+        message: `Sign in to ${provider === "antigravity" ? "Antigravity" : provider} to view quota limits`,
+        windows: [],
+        balances: [],
+        details: [],
+        successfulAt: null,
+        refreshable: true,
+      };
+  }
+}
+
+const HOST_USAGE_CACHE_TTL_MS = 15_000;
+let hostUsageCache: { fetchedAt: number; reports: RawUsageReportEntryLike[] } | null = null;
+
+async function fetchProviderUsageState(
+  agentId: string,
+  provider: string,
+): Promise<{ hasNativeAgentUsage: boolean; fallbackUsageReports: FallbackUsageReport[] }> {
+  if (!SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
+    return { hasNativeAgentUsage: false, fallbackUsageReports: [] };
+  }
+
+  return withLocalDaemon(async (daemon) => {
+    let agentReports: RawUsageReportEntryLike[] = [];
+    try {
+      const res = await daemon.listUsageReports({ agentId, forceRefresh: false });
+      agentReports = (res?.reports ?? []) as unknown as RawUsageReportEntryLike[];
+    } catch {
+      agentReports = [];
+    }
+
+    if (agentReports.length > 0) {
+      const hasRawOpenCodeNullError = agentReports.some(
+        (r) => r.report.status === "error" && isOpenCodeGoNullSubscriptionError(r.sourceId, r.report.error),
+      );
+      if (!hasRawOpenCodeNullError) {
+        return { hasNativeAgentUsage: true, fallbackUsageReports: [] };
+      }
+      return {
+        hasNativeAgentUsage: false,
+        fallbackUsageReports: agentReports.map((r) => normalizeUsageReportEntry(r, provider)),
+      };
+    }
+
+    const now = Date.now();
+    let hostReports: RawUsageReportEntryLike[];
+    if (hostUsageCache && now - hostUsageCache.fetchedAt < HOST_USAGE_CACHE_TTL_MS) {
+      hostReports = hostUsageCache.reports;
+    } else {
+      try {
+        const res = await daemon.listUsageReports({ forceRefresh: false });
+        hostReports = (res?.reports ?? []) as unknown as RawUsageReportEntryLike[];
+        hostUsageCache = { fetchedAt: now, reports: hostReports };
+      } catch {
+        hostReports = [];
+      }
+    }
+
+    const matched = hostReports.filter((r) => usageSourceMatchesProvider(r.sourceId, provider));
+    if (matched.length > 0) {
+      return {
+        hasNativeAgentUsage: false,
+        fallbackUsageReports: matched.map((r) => normalizeUsageReportEntry(r, provider)),
+      };
+    }
+
+    return {
+      hasNativeAgentUsage: false,
+      fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(provider)],
+    };
+  }).catch(() => ({
+    hasNativeAgentUsage: false,
+    fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(provider)],
+  }));
+}
+
+export async function refreshFallbackUsageReport(params: {
+  reportId: string;
+  provider: string;
+}): Promise<FallbackUsageReport | null> {
+  const { reportId, provider } = params;
+  if (!SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) return null;
+  hostUsageCache = null;
+
+  return withLocalDaemon(async (daemon) => {
+    const isPlaceholder = reportId.startsWith("forkly-fallback:");
+    const res = await daemon.listUsageReports(
+      isPlaceholder ? { forceRefresh: true } : { reportIds: [reportId], forceRefresh: true },
+    );
+    const reports = (res?.reports ?? []) as unknown as RawUsageReportEntryLike[];
+    if (!isPlaceholder) {
+      const exact = reports.find((r) => r.id === reportId);
+      if (exact) return normalizeUsageReportEntry(exact, provider);
+    }
+    const matched = reports.find((r) => usageSourceMatchesProvider(r.sourceId, provider));
+    if (matched) return normalizeUsageReportEntry(matched, provider);
+    return createUnavailableProviderUsagePlaceholder(provider);
+  });
+}
+
+export interface AgentLastUsageLike {
+  inputTokens?: number | null;
+  cachedInputTokens?: number | null;
+  outputTokens?: number | null;
+  totalCostUsd?: number | null;
+  contextWindowMaxTokens?: number | null;
+  contextWindowUsedTokens?: number | null;
+}
+
+function sumTurnsUsage(turns: readonly NativeTurnStats[]): {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  hasTokens: boolean;
+  lastStepContextTokens: number | null;
+  lastStepCacheHitPct: number | null;
+  nativeContextWindow: number | null;
+  lastModel: string | null;
+} {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let costUsd = 0;
+  let hasTokens = false;
+  let lastStepContextTokens: number | null = null;
+  let lastStepCacheHitPct: number | null = null;
+  let nativeContextWindow: number | null = null;
+  let lastModel: string | null = null;
+
+  for (const t of turns) {
+    if (t.modelContextWindow && t.modelContextWindow > 0) nativeContextWindow = t.modelContextWindow;
+    if (t.data.model) lastModel = t.data.model;
+    if (typeof t.data.inputTokens === "number" && typeof t.data.outputTokens === "number") {
+      hasTokens = true;
+      inputTokens += t.data.inputTokens;
+      outputTokens += t.data.outputTokens;
+    }
+    if (typeof t.data.costUsd === "number" && t.data.costUsd > 0) {
+      costUsd += t.data.costUsd;
+    }
+    if (typeof t.lastStepContextTokens === "number" && t.lastStepContextTokens > 0) {
+      lastStepContextTokens = t.lastStepContextTokens;
+    }
+    if (typeof t.lastStepCacheHitPct === "number") {
+      lastStepCacheHitPct = t.lastStepCacheHitPct;
+    }
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    costUsd,
+    hasTokens,
+    lastStepContextTokens,
+    lastStepCacheHitPct,
+    nativeContextWindow,
+    lastModel,
+  };
+}
+
+function buildOpenCodeSessionMetrics(params: {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachePct: number | null;
+  costUsd: number | null;
+}): TurnMetricRow[] {
+  const rows: TurnMetricRow[] = [];
+  if (
+    typeof params.inputTokens === "number" &&
+    typeof params.outputTokens === "number" &&
+    (params.inputTokens > 0 || params.outputTokens > 0)
+  ) {
+    rows.push({
+      label: "Tokens",
+      value: formatTokenPair(params.inputTokens, params.outputTokens),
+    });
+  }
+  if (typeof params.cachePct === "number" && Number.isFinite(params.cachePct)) {
+    const pct = Math.max(0, Math.min(100, Math.round(params.cachePct)));
+    const tone = cacheHitTone(pct);
+    rows.push({
+      label: "Cache (last reply)",
+      value: `${pct}%`,
+      ...(tone ? { tone } : {}),
+    });
+  }
+  const formattedCost = formatMetricCost(params.costUsd);
+  if (formattedCost) {
+    rows.push({ label: "Cost", value: formattedCost });
+  }
+  return rows;
+}
+
+function estimateBaseOverheadTokens(
+  turns: readonly NativeTurnStats[],
+  fullUsedTokens: number | null,
+): number {
+  const firstTurn = turns.find(
+    (t) => typeof t.firstStepPromptTokens === "number" && t.firstStepPromptTokens > 0,
+  );
+  if (firstTurn?.firstStepPromptTokens) {
+    const userApprox = Math.ceil((firstTurn.userText?.length ?? 0) / 4);
+    const measured = firstTurn.firstStepPromptTokens - userApprox;
+    if (measured >= 500 && measured <= 35_000) {
+      return measured;
+    }
+  }
+  if (typeof fullUsedTokens === "number" && fullUsedTokens > 0) {
+    return Math.min(8_000, Math.max(500, Math.round(fullUsedTokens * 0.4)));
+  }
+  return 4_000;
+}
+
+function estimateTimelineChars(entries: readonly ContextTimelineEntry[]): number {
+  let chars = 0;
+  for (const e of entries) {
+    if (e.rejected) continue;
+    if (e.item.type === "user_message" || e.item.type === "assistant_message") {
+      chars += (e.item.text ?? "").length;
+    } else if (e.item.type === "tool_call") {
+      chars += 64;
+    }
+  }
+  return chars;
+}
+
+export async function collectAgentContextWindowData(params: {
+  agentId: string;
+  provider: string;
+  model: string | null | undefined;
+  title: string | null | undefined;
+  cwd: string;
+  lastUsage: AgentLastUsageLike | null | undefined;
+  liveSessionMetrics: readonly unknown[] | null | undefined;
+  segments: readonly MetricsSegmentInput[];
+  entries: readonly ContextTimelineEntry[];
+  timelineTurns: readonly TimelineTurnTarget[];
+}): Promise<ContextWindowData> {
+  const {
+    agentId,
+    provider,
+    model,
+    title,
+    cwd,
+    lastUsage,
+    liveSessionMetrics,
+    segments,
+    entries,
+    timelineTurns,
+  } = params;
+
+  const supported = isSupportedProvider(provider);
+  const usagePromise = supported
+    ? fetchProviderUsageState(agentId, provider)
+    : Promise.resolve({ hasNativeAgentUsage: false, fallbackUsageReports: [] });
+
+  if (!supported) {
+    const usageState = await usagePromise;
+    return {
+      supported: false,
+      provider,
+      maxTokens: numOrNull(lastUsage?.contextWindowMaxTokens),
+      usedTokens: numOrNull(lastUsage?.contextWindowUsedTokens),
+      totalCostUsd: numOrNull(lastUsage?.totalCostUsd),
+      sessionMetrics: normalizeSessionMetricsToOpenCode(liveSessionMetrics ?? undefined),
+      anchorActive: false,
+      ...usageState,
+    };
+  }
+
+  const activeSegmentIndex = Math.max(0, segments.length - 1);
+  const activeSegment = segments[activeSegmentIndex];
+  const splitPromise =
+    activeSegment && isSupportedProvider(activeSegment.provider) && activeSegment.rawSessionId
+      ? readNativeSegmentSplitTurns({
+          agentId,
+          provider: activeSegment.provider,
+          rawSessionId: activeSegment.rawSessionId,
+          nativeHandle: activeSegment.nativeHandle,
+          cwd,
+        })
+      : Promise.resolve<SplitNativeSegmentTurns>({ merged: [], live: [], backup: [] });
+
+  const [usageState, split] = await Promise.all([usagePromise, splitPromise]);
+
+  const mergedSummary = sumTurnsUsage(split.merged);
+  const liveSummary = sumTurnsUsage(split.live);
+  const resolvedModel = model || mergedSummary.lastModel;
+
+  const liveMax = numOrNull(lastUsage?.contextWindowMaxTokens);
+  const maxTokens = resolveModelContextWindow({
+    provider,
+    model: resolvedModel,
+    nativeLimit: mergedSummary.nativeContextWindow,
+    liveMaxTokens: liveMax && liveMax > 0 ? liveMax : null,
+  });
+
+  const liveUsedRaw = numOrNull(lastUsage?.contextWindowUsedTokens);
+  const liveInRaw = numOrNull(lastUsage?.inputTokens);
+  const liveCachedRaw = numOrNull(lastUsage?.cachedInputTokens);
+  const liveOutRaw = numOrNull(lastUsage?.outputTokens);
+  const liveFallbackUsed =
+    liveInRaw !== null || liveOutRaw !== null
+      ? (liveInRaw ?? 0) + (liveCachedRaw ?? 0) + (liveOutRaw ?? 0)
+      : null;
+
+  const fullUsedTokens =
+    liveUsedRaw !== null && liveUsedRaw > 0
+      ? Math.round(liveUsedRaw)
+      : mergedSummary.lastStepContextTokens !== null && mergedSummary.lastStepContextTokens > 0
+        ? Math.round(mergedSummary.lastStepContextTokens)
+        : liveFallbackUsed !== null && liveFallbackUsed > 0
+          ? Math.round(liveFallbackUsed)
+          : null;
+
+  const liveCostRaw = numOrNull(lastUsage?.totalCostUsd);
+  const baseTotalCost =
+    liveCostRaw !== null && liveCostRaw > 0
+      ? liveCostRaw
+      : mergedSummary.costUsd > 0
+        ? mergedSummary.costUsd
+        : null;
+
+  const buildBaselineSessionMetrics = (): TurnMetricRow[] => {
+    const normalizedLive = normalizeSessionMetricsToOpenCode(liveSessionMetrics ?? undefined);
+    const hasLiveTokens = normalizedLive.some((r) => r.label === "Tokens");
+    const hasLiveCache = normalizedLive.some((r) => r.label === "Cache (last reply)");
+    const hasLiveCost = normalizedLive.some((r) => r.label === "Cost");
+
+    const rows = [...normalizedLive];
+    if (!hasLiveTokens) {
+      if (mergedSummary.hasTokens && (mergedSummary.inputTokens > 0 || mergedSummary.outputTokens > 0)) {
+        rows.push({
+          label: "Tokens",
+          value: formatTokenPair(mergedSummary.inputTokens, mergedSummary.outputTokens),
+        });
+      } else if (
+        (liveInRaw !== null && liveInRaw > 0) ||
+        (liveOutRaw !== null && liveOutRaw > 0)
+      ) {
+        rows.push({
+          label: "Tokens",
+          value: formatTokenPair(liveInRaw ?? 0, liveOutRaw ?? 0),
+        });
+      }
+    }
+    if (!hasLiveCache) {
+      const liveCachePct =
+        liveInRaw !== null && liveCachedRaw !== null
+          ? computeCacheHitPercent({ input: liveInRaw, cacheRead: liveCachedRaw, cacheWrite: 0 })
+          : null;
+      const pct = mergedSummary.lastStepCacheHitPct ?? liveCachePct;
+      if (pct !== null) {
+        const tone = cacheHitTone(pct);
+        rows.push({
+          label: "Cache (last reply)",
+          value: `${pct}%`,
+          ...(tone ? { tone } : {}),
+        });
+      }
+    }
+    if (!hasLiveCost && baseTotalCost !== null && baseTotalCost > 0) {
+      const formatted = formatMetricCost(baseTotalCost);
+      if (formatted) rows.push({ label: "Cost", value: formatted });
+    }
+    return normalizeSessionMetricsToOpenCode(rows);
+  };
+
+  const ctxRecord = getStoredContextRecord(agentId);
+  const selectedAnchor = ctxRecord?.selectedAnchor ?? null;
+  const appliedAnchorKey = ctxRecord?.appliedAnchorKey ?? null;
+  const needsSync = computeNeedsSync(ctxRecord);
+  const anchorActive = selectedAnchor !== null;
+  const baseOverheadTokens = estimateBaseOverheadTokens(split.merged, fullUsedTokens);
+
+  let usedTokens: number | null = fullUsedTokens;
+  let totalCostUsd: number | null = baseTotalCost;
+  let sessionMetrics: TurnMetricRow[] = buildBaselineSessionMetrics();
+
+  if (selectedAnchor && needsSync) {
+    // User selected or moved Context Start (not yet applied to the live provider session).
+    let startIndex = 0;
+    try {
+      startIndex = resolveAnchorStartIndex(entries, selectedAnchor);
+    } catch {
+      startIndex = 0;
+    }
+    const firstUserIndex = entries.findIndex((e) => !e.rejected && e.item.type === "user_message");
+    const isUntouchedFirstMessagePin =
+      !appliedAnchorKey && firstUserIndex >= 0 && startIndex <= firstUserIndex;
+
+    if (!isUntouchedFirstMessagePin && entries.length > 0) {
+      const { prompt } = buildContextPromptFromEntries({
+        entries,
+        anchor: selectedAnchor,
+        agent: { title, cwd },
+      });
+      const slicedPromptTokens = Math.max(1, Math.ceil(prompt.length / 4));
+      let adjustedUsed = baseOverheadTokens + slicedPromptTokens;
+
+      if (!appliedAnchorKey && fullUsedTokens !== null && fullUsedTokens > 0) {
+        if (adjustedUsed >= fullUsedTokens && startIndex > Math.max(0, firstUserIndex)) {
+          const fullChars = Math.max(1, estimateTimelineChars(entries));
+          const slicedChars = estimateTimelineChars(entries.slice(startIndex));
+          const ratio = Math.max(0.05, Math.min(0.95, slicedChars / fullChars));
+          const scaled = Math.round(
+            baseOverheadTokens + Math.max(0, fullUsedTokens - baseOverheadTokens) * ratio,
+          );
+          adjustedUsed = Math.min(fullUsedTokens - 1, Math.max(slicedPromptTokens, scaled));
+        } else {
+          adjustedUsed = Math.min(adjustedUsed, fullUsedTokens);
+        }
+      }
+
+      // Compute token totals for turns at/after the selected anchor.
+      const anchorEntry = entries[startIndex];
+      const anchorSeq = anchorEntry?.seqStart ?? anchorEntry?.seqEnd ?? selectedAnchor.seq;
+      const activeSegTargets = timelineTurns.filter((t) => t.segmentIndex === activeSegmentIndex);
+      const pairedNative = pairSegmentTurns(activeSegTargets, split.merged);
+
+      let keptIn = 0;
+      let keptOut = 0;
+      let keptCost = 0;
+      let keptTurnCount = 0;
+      for (const tl of activeSegTargets) {
+        const tlSeq = tl.boundarySeqStart ?? tl.boundarySeq;
+        const afterAnchor =
+          typeof anchorSeq === "number" && typeof tlSeq === "number"
+            ? tlSeq >= anchorSeq
+            : false;
+        if (!afterAnchor) continue;
+        // If pinned on an assistant reply, only count turns strictly after that assistant reply.
+        if (
+          selectedAnchor.kind === "assistant" &&
+          typeof anchorSeq === "number" &&
+          typeof tl.boundarySeq === "number" &&
+          tl.boundarySeq <= anchorSeq
+        ) {
+          continue;
+        }
+        const nat = pairedNative.get(tl.turnNumber);
+        if (!nat) continue;
+        if (typeof nat.data.inputTokens === "number" && typeof nat.data.outputTokens === "number") {
+          keptIn += nat.data.inputTokens;
+          keptOut += nat.data.outputTokens;
+          keptTurnCount += 1;
+        }
+        if (typeof nat.data.costUsd === "number" && nat.data.costUsd > 0) {
+          keptCost += nat.data.costUsd;
+        }
+      }
+
+      usedTokens = Math.max(1, Math.round(adjustedUsed));
+      totalCostUsd = keptCost > 0 ? keptCost : null;
+      sessionMetrics = buildOpenCodeSessionMetrics({
+        inputTokens: keptTurnCount > 0 && (keptIn > 0 || keptOut > 0) ? keptIn : slicedPromptTokens,
+        outputTokens: keptTurnCount > 0 && (keptIn > 0 || keptOut > 0) ? keptOut : 0,
+        cachePct: 0,
+        costUsd: totalCostUsd,
+      });
+    }
+  } else if (selectedAnchor && !needsSync && ctxRecord?.baseContextPrompt) {
+    // Context Start was applied via session reset + `<forkly-active-context>`.
+    if (split.live.length > 0 && (liveSummary.hasTokens || liveSummary.lastStepContextTokens !== null)) {
+      usedTokens =
+        liveUsedRaw !== null && liveUsedRaw > 0
+          ? Math.round(liveUsedRaw)
+          : liveSummary.lastStepContextTokens !== null
+            ? Math.round(liveSummary.lastStepContextTokens)
+            : fullUsedTokens;
+      totalCostUsd = liveSummary.costUsd > 0 ? liveSummary.costUsd : null;
+      sessionMetrics = buildOpenCodeSessionMetrics({
+        inputTokens: liveSummary.hasTokens ? liveSummary.inputTokens : null,
+        outputTokens: liveSummary.hasTokens ? liveSummary.outputTokens : null,
+        cachePct: liveSummary.lastStepCacheHitPct,
+        costUsd: totalCostUsd,
+      });
+    } else {
+      const basePromptTokens = Math.max(1, Math.ceil(ctxRecord.baseContextPrompt.length / 4));
+      usedTokens = baseOverheadTokens + basePromptTokens;
+      totalCostUsd = null;
+      sessionMetrics = buildOpenCodeSessionMetrics({
+        inputTokens: basePromptTokens,
+        outputTokens: 0,
+        cachePct: 0,
+        costUsd: null,
+      });
+    }
+  } else if (!selectedAnchor && needsSync && appliedAnchorKey) {
+    // User cleared an applied Context Start pin to restore full context on next send.
+    const { prompt } = buildContextPromptFromEntries({
+      entries,
+      anchor: null,
+      agent: { title, cwd },
+    });
+    const fullPromptTokens = Math.max(1, Math.ceil(prompt.length / 4));
+    usedTokens = baseOverheadTokens + fullPromptTokens;
+    totalCostUsd = mergedSummary.costUsd > 0 ? mergedSummary.costUsd : null;
+    sessionMetrics = buildOpenCodeSessionMetrics({
+      inputTokens: mergedSummary.hasTokens ? mergedSummary.inputTokens : fullPromptTokens,
+      outputTokens: mergedSummary.hasTokens ? mergedSummary.outputTokens : 0,
+      cachePct: 0,
+      costUsd: totalCostUsd,
+    });
+  }
+
+  return {
+    supported: true,
+    provider,
+    maxTokens,
+    usedTokens,
+    totalCostUsd,
+    sessionMetrics,
+    anchorActive,
+    ...usageState,
+  };
 }
