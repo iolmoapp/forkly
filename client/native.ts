@@ -26,6 +26,7 @@ import {
   type TurnMetricsEntry,
 } from "../shared/contracts";
 import {
+  formatDateTimeDdMmYyyyHhMm,
   mergePiTurnMetrics,
   normalizeSessionMetricsToOpenCode,
   normalizeTurnMetricsToPi,
@@ -147,7 +148,7 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v8");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v9");
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -157,6 +158,8 @@ const CONTEXT_START_SVG =
 const AgentCtx = createContext<AgentContextValue | null>(null);
 const BoundaryCtx = createContext<BoundaryContextValue | null>(null);
 const UserMsgCtx = createContext<UserMessageContextValue | null>(null);
+const UserTimestampCtx = createContext<number | null>(null);
+const FooterTimestampCtx = createContext<string | null>(null);
 
 // Live per-agent registries populated from Paseo's AgentControls and Composer props.
 const liveControlsByAgent = new Map<string, SelectedAgentConfig>();
@@ -436,28 +439,16 @@ function padTextElementHours(node: unknown): unknown {
   return node;
 }
 
+function replaceTextElementContent(node: unknown, text: string): unknown {
+  if (!isValidElement(node)) return node;
+  const el = node as ReactElement<{ children?: unknown }>;
+  return el.props?.children === text ? node : cloneElement(el, { children: text });
+}
+
 function isTimingLabelElement(node: unknown): boolean {
   if (!isValidElement(node)) return false;
   const p = node.props as { testID?: unknown } | null | undefined;
   return p?.testID === "turn-footer-timing-label";
-}
-
-function toSameDayTimeDate(date: Date): Date {
-  const now = new Date();
-  const sameDay = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-    date.getHours(),
-    date.getMinutes(),
-    date.getSeconds(),
-    date.getMilliseconds(),
-  );
-  // Guard against DST spring-forward skipped hour shifting displayed clock time.
-  if (sameDay.getHours() === date.getHours() && sameDay.getMinutes() === date.getMinutes()) {
-    return sameDay;
-  }
-  return date;
 }
 
 function matchTurnMetricsEntry(
@@ -1206,6 +1197,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const { __forklyOrigType: OrigType, children, style, pointerEvents, ...rest } = rawProps;
     const agent = useContext(AgentCtx);
     const userMsg = useContext(UserMsgCtx);
+    const userTimestamp = useContext(UserTimestampCtx) ?? userMsg?.timestamp ?? null;
+    const formattedUserTimestamp = formatDateTimeDdMmYyyyHhMm(userTimestamp);
     const anchor = buildContextAnchorForSlot("user", userMsg, null);
     const agentId = agent?.agentId ?? "";
     const ctxState = useSyncExternalStore(
@@ -1236,7 +1229,9 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       if (isValidElement(child)) {
         const childProps = child.props as Record<string, unknown> | null | undefined;
         if (!timestampEl && childProps?.testID === "user-message-timestamp") {
-          timestampEl = padTextElementHours(child);
+          timestampEl = formattedUserTimestamp
+            ? replaceTextElementContent(child, formattedUserTimestamp)
+            : padTextElementHours(child);
           continue;
         }
         if (!copyEl && typeof childProps?.getContent === "function") {
@@ -1288,15 +1283,12 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const rawCompletedAt =
       completedAt instanceof Date && Number.isFinite(completedAt.getTime()) ? completedAt : null;
     const completedAtMs = rawCompletedAt?.getTime() ?? null;
-    const now = new Date();
-    const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
-    const hasDuration = typeof durationMs === "number" && Number.isFinite(durationMs);
 
-    // Strip weekday/date prefix on "Worked for ..." hover so only the clock time is shown.
-    const displayCompletedAt = useMemo(() => {
-      if (!rawCompletedAt || !hasDuration) return completedAt;
-      return toSameDayTimeDate(rawCompletedAt);
-    }, [completedAt, rawCompletedAt, completedAtMs, hasDuration, todayKey]);
+    // Format completedAt as "DD/MM/YYYY HH:MM" for AssistantTurnFooter's timing hover & fallback label.
+    const formattedCompletedAt = useMemo(
+      () => (completedAtMs !== null ? formatDateTimeDdMmYyyyHhMm(completedAtMs) : null),
+      [completedAtMs],
+    );
 
     const resolvedMetrics = useMemo(() => {
       const liveArr = Array.isArray(metrics) ? metrics : undefined;
@@ -1311,12 +1303,60 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       return metrics;
     }, [agent?.hasSupportedSegment, metrics, cachedTurns, boundary, rawCompletedAt]);
 
-    return origJsx(OrigType, {
+    const inner = origJsx(OrigType, {
       ...rest,
-      completedAt: displayCompletedAt,
+      completedAt,
       durationMs,
       metrics: resolvedMetrics,
     });
+    return origJsx(FooterTimestampCtx.Provider, {
+      value: formattedCompletedAt,
+      children: inner,
+    });
+  }
+
+  function ForklyTurnTimingPressableWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, children, accessibilityLabel, ...rest } = rawProps;
+    const formattedTs = useContext(FooterTimestampCtx);
+
+    if (Array.isArray(children) && children.length === 2) {
+      const [first, second] = children;
+      if (formattedTs) {
+        if (isValidElement(second)) {
+          // Hoverable "Worked for ..." label: child 0 is duration, child 1 is the hovered completion timestamp.
+          const nextSecond = replaceTextElementContent(second, formattedTs);
+          const nextA11y =
+            typeof accessibilityLabel === "string"
+              ? accessibilityLabel.replace(/, ended .*$/, `, ended ${formattedTs}`)
+              : accessibilityLabel;
+          return origJsx(OrigType, {
+            ...rest,
+            accessibilityLabel: nextA11y,
+            children: [first, nextSecond],
+          });
+        }
+        // Timestamp-only footer (no duration): child 0 is the completion timestamp.
+        const nextFirst = replaceTextElementContent(first, formattedTs);
+        return origJsx(OrigType, {
+          ...rest,
+          accessibilityLabel: formattedTs,
+          children: [nextFirst, second],
+        });
+      }
+
+      const nextChildren = children.map((child) => padTextElementHours(child));
+      const nextA11y =
+        typeof accessibilityLabel === "string"
+          ? padZeroHourInTimeString(accessibilityLabel)
+          : accessibilityLabel;
+      return origJsx(OrigType, {
+        ...rest,
+        accessibilityLabel: nextA11y,
+        children: nextChildren,
+      });
+    }
+
+    return origJsx(OrigType, { ...rest, accessibilityLabel, children });
   }
 
   function ForklyAssistantForkSlotWrapper(rawProps: Record<string, unknown>) {
@@ -1667,8 +1707,14 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       [handler, shouldInject, resolvedSeq, rawMessageId, itemId, timestamp, message, images, attachments],
     );
 
+    const validTimestamp =
+      typeof props.timestamp === "number" && Number.isFinite(props.timestamp) && props.timestamp > 0
+        ? props.timestamp
+        : null;
+
     if (!handler || !userMsgValue) {
-      return origJsx(OrigType, props);
+      const inner = origJsx(OrigType, props);
+      return origJsx(UserTimestampCtx.Provider, { value: validTimestamp, children: inner });
     }
 
     const child = origJsx(
@@ -1681,7 +1727,10 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
           }
         : props,
     );
-    return origJsx(UserMsgCtx.Provider, { value: userMsgValue, children: child });
+    return origJsx(UserTimestampCtx.Provider, {
+      value: validTimestamp,
+      children: origJsx(UserMsgCtx.Provider, { value: userMsgValue, children: child }),
+    });
   }
 
   function ForklyRewindMenuWrapper(rawProps: Record<string, unknown>) {
@@ -1952,6 +2001,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     ForklyUserMessageWrapper,
     ForklyUserTrailingRowWrapper,
     ForklyAssistantTurnFooterWrapper,
+    ForklyTurnTimingPressableWrapper,
     ForklyAssistantForkSlotWrapper,
     ForklyMessageInputWrapper,
     ForklyRewindMenuWrapper,
@@ -1993,6 +2043,7 @@ export function installNativeReactOverrides(
       ForklyUserMessageWrapper,
       ForklyUserTrailingRowWrapper,
       ForklyAssistantTurnFooterWrapper,
+      ForklyTurnTimingPressableWrapper,
       ForklyAssistantForkSlotWrapper,
       ForklyMessageInputWrapper,
       ForklyRewindMenuWrapper,
@@ -2168,8 +2219,22 @@ export function installNativeReactOverrides(
             );
           }
 
-          // 1d. Zero-pad single-digit 24h hours ("0:29" -> "00:29") on AssistantTurnFooter timing labels,
-          // UserMessage timestamps, and UsageCard reset/runs-out lines.
+          // 1d. Format AssistantTurnFooter timing hover/fallback timestamp as "DD/MM/YYYY HH:MM",
+          // and zero-pad single-digit 24h hours on standalone labels & UsageCard reset/runs-out lines.
+          if (
+            typeof props.onHoverIn === "function" &&
+            Array.isArray(props.children) &&
+            props.children.length === 2 &&
+            props.children.some(isTimingLabelElement) &&
+            type !== ForklyTurnTimingPressableWrapper
+          ) {
+            return origJsx(
+              ForklyTurnTimingPressableWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
           if (
             (props.testID === "turn-footer-timing-label" || props.testID === "user-message-timestamp") &&
             typeof props.children === "string"
@@ -2177,30 +2242,6 @@ export function installNativeReactOverrides(
             const padded = padZeroHourInTimeString(props.children);
             if (padded !== props.children) {
               return orig(type, { ...props, children: padded }, key);
-            }
-          }
-
-          if (
-            typeof props.onHoverIn === "function" &&
-            Array.isArray(props.children) &&
-            props.children.length === 2 &&
-            props.children.some(isTimingLabelElement)
-          ) {
-            const nextChildren = props.children.map((child) => padTextElementHours(child));
-            const nextA11y =
-              typeof props.accessibilityLabel === "string"
-                ? padZeroHourInTimeString(props.accessibilityLabel)
-                : props.accessibilityLabel;
-            if (
-              nextChildren[0] !== props.children[0] ||
-              nextChildren[1] !== props.children[1] ||
-              nextA11y !== props.accessibilityLabel
-            ) {
-              return orig(
-                type,
-                { ...props, children: nextChildren, accessibilityLabel: nextA11y },
-                key,
-              );
             }
           }
 

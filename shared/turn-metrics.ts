@@ -503,3 +503,25 @@ export function padZeroHourInTimeString(value: string): string {
   if (/[AaPp]\.?[Mm]\.?/.test(value)) return value;
   return value.replace(/(^|[\s,·])(\d):(\d{2})(?=$|[\s,·])/g, "$10$2:$3");
 }
+
+/** Formats a Date, epoch ms/s, or ISO string in local time as `"DD/MM/YYYY HH:MM"` (e.g. `"18/12/2026 00:08"`). */
+export function formatDateTimeDdMmYyyyHhMm(
+  input: Date | number | string | null | undefined,
+): string | null {
+  let date: Date | null = null;
+  if (input instanceof Date) {
+    date = input;
+  } else if (typeof input === "number" && Number.isFinite(input) && input > 0) {
+    date = new Date(input > 1e12 ? input : input * 1000);
+  } else if (typeof input === "string" && input.trim()) {
+    const parsed = Date.parse(input);
+    if (Number.isFinite(parsed)) date = new Date(parsed);
+  }
+  if (!date || !Number.isFinite(date.getTime())) return null;
+  const dd = String(date.getDate()).padStart(2, "0");
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const yyyy = String(date.getFullYear()).padStart(4, "0");
+  const hh = String(date.getHours()).padStart(2, "0");
+  const min = String(date.getMinutes()).padStart(2, "0");
+  return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
+}
