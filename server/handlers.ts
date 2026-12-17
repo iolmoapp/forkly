@@ -32,6 +32,7 @@ import {
   forkPiSession,
   loadStoredAgentPreviousSessions,
   patchStoredAgentTimestamps,
+  preserveMultiHarnessTimeline,
   renameOpenCodeSessionBestEffort,
   restoreTimelineUserAttachments,
   type AgentPersistenceLike,
@@ -164,6 +165,7 @@ interface HarnessSegment {
   provider: string;
   rawSessionId: string | null;
   nativeHandle: string | null;
+  switchSeq: number | null;
   globalStartTurn: number;
   globalEndTurn: number;
   localTurnCount: number;
@@ -377,6 +379,7 @@ function buildHarnessSegments(
   let segStartTurn = 1;
   let curProvider: string | null = null;
   let curRawSid: string | null = null;
+  let curSwitchSeq: number | null = null;
   let lastDedupKey: string | null = null;
 
   const findPreviousHandle = (provider: string, rawSid: string | null): { rawSid: string | null; nativeHandle: string | null } => {
@@ -426,6 +429,7 @@ function buildHarnessSegments(
         provider: fromProvider,
         rawSessionId: enriched.rawSid,
         nativeHandle: enriched.nativeHandle,
+        switchSeq: curSwitchSeq,
         globalStartTurn: segStartTurn,
         globalEndTurn: totalTurns,
         localTurnCount,
@@ -437,6 +441,7 @@ function buildHarnessSegments(
       curProvider && entry.item.toSessionId
         ? extractRawSessionId(curProvider, { sessionId: entry.item.toSessionId })
         : null;
+    curSwitchSeq = typeof entry.seqStart === "number" ? entry.seqStart : curSwitchSeq;
     segStartTurn = totalTurns + 1;
   }
 
@@ -453,6 +458,7 @@ function buildHarnessSegments(
       provider: finalProvider,
       rawSessionId: finalRawSid,
       nativeHandle: parent.persistence?.nativeHandle ?? null,
+      switchSeq: curSwitchSeq,
       globalStartTurn: segStartTurn,
       globalEndTurn: totalTurns,
       localTurnCount: finalTurnCount,
@@ -465,8 +471,9 @@ function buildHarnessSegments(
 function resolveSegmentForGlobalTurn(
   segments: readonly HarnessSegment[],
   targetGlobalTurn: number,
-): { segment: HarnessSegment; localTurn: number } {
-  for (const segment of segments) {
+): { segment: HarnessSegment; segmentIndex: number; localTurn: number } {
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i]!;
     if (
       segment.localTurnCount > 0 &&
       targetGlobalTurn >= segment.globalStartTurn &&
@@ -474,18 +481,58 @@ function resolveSegmentForGlobalTurn(
     ) {
       return {
         segment,
+        segmentIndex: i,
         localTurn: targetGlobalTurn - (segment.globalStartTurn - 1),
       };
     }
   }
-  const fallback = [...segments].reverse().find((s) => s.localTurnCount > 0);
-  if (fallback) {
-    return {
-      segment: fallback,
-      localTurn: Math.max(1, Math.min(fallback.localTurnCount, targetGlobalTurn - (fallback.globalStartTurn - 1))),
-    };
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const fallback = segments[i]!;
+    if (fallback.localTurnCount > 0) {
+      return {
+        segment: fallback,
+        segmentIndex: i,
+        localTurn: Math.max(
+          1,
+          Math.min(fallback.localTurnCount, targetGlobalTurn - (fallback.globalStartTurn - 1)),
+        ),
+      };
+    }
   }
   throw new Error("Could not locate a persisted provider segment for that message.");
+}
+
+function selectPriorPreviousSessions(
+  segments: readonly HarnessSegment[],
+  segmentIndex: number,
+  sourcePreviousSessions: readonly AgentPersistenceLike[],
+): AgentPersistenceLike[] {
+  if (segmentIndex <= 0 || sourcePreviousSessions.length === 0) return [];
+  const priorSegments = segments.slice(0, segmentIndex);
+  const matched: AgentPersistenceLike[] = [];
+  const usedIndices = new Set<number>();
+
+  for (const seg of priorSegments) {
+    let idx = -1;
+    if (seg.rawSessionId) {
+      idx = sourcePreviousSessions.findIndex(
+        (prev, i) =>
+          !usedIndices.has(i) &&
+          prev.provider === seg.provider &&
+          extractRawSessionId(seg.provider, prev) === seg.rawSessionId,
+      );
+    }
+    if (idx === -1) {
+      idx = sourcePreviousSessions.findIndex(
+        (prev, i) => !usedIndices.has(i) && prev.provider === seg.provider,
+      );
+    }
+    if (idx !== -1) {
+      usedIndices.add(idx);
+      matched.push(sourcePreviousSessions[idx]!);
+    }
+  }
+  return matched;
 }
 
 /** Maps a clicked assistant-turn boundary (seq / messageId / timestamp) to its 1-based logical user turn number. */
@@ -722,6 +769,7 @@ function extractSegmentUserAttachments(
     .slice(segment.globalStartTurn - 1, segment.globalStartTurn - 1 + localTurnCount)
     .map((turn) => ({
       text: turn.text,
+      timestamp: turn.timestamp,
       images: turn.images,
       attachments: turn.attachments,
     }));
@@ -771,6 +819,8 @@ async function importAndMirrorAgent(params: {
   title: string | null | undefined;
   labelKey: string;
   inheritedTimestamps?: InheritedTimestamps;
+  preserveHistoryFrom?: { sourceAgentId: string; switchSeq: number };
+  priorPreviousSessions?: readonly AgentPersistenceLike[];
   sourceTurnAttachments?: readonly UserTurnAttachments[];
 }): Promise<string> {
   return withLocalDaemon(async (daemon) => {
@@ -804,6 +854,27 @@ async function importAndMirrorAgent(params: {
       imported = await daemon.importAgent(baseImport);
     }
 
+    if (params.preserveHistoryFrom) {
+      try {
+        const importedAgent = imported as unknown as {
+          persistence?: { sessionId?: string | null } | null;
+          runtimeInfo?: { sessionId?: string | null } | null;
+        };
+        const newSegmentSessionId =
+          importedAgent.persistence?.sessionId ??
+          importedAgent.runtimeInfo?.sessionId ??
+          params.importSessionId;
+        preserveMultiHarnessTimeline({
+          sourceAgentId: params.preserveHistoryFrom.sourceAgentId,
+          targetAgentId: imported.id,
+          switchSeq: params.preserveHistoryFrom.switchSeq,
+          newSegmentSessionId,
+        });
+      } catch {
+        // Non-fatal if the daemon uses an in-memory or custom timeline store.
+      }
+    }
+
     if (params.sourceTurnAttachments && params.sourceTurnAttachments.length > 0) {
       try {
         restoreTimelineUserAttachments(imported.id, params.sourceTurnAttachments);
@@ -826,13 +897,20 @@ async function importAndMirrorAgent(params: {
       })
       .catch(() => undefined);
 
-    if (params.inheritedTimestamps) {
+    if (params.inheritedTimestamps || params.priorPreviousSessions?.length) {
       await patchStoredAgentTimestamps(imported.id, {
-        createdAt: params.inheritedTimestamps.sourceCreatedAt,
-        updatedAt:
-          params.inheritedTimestamps.sourceLastActivityAt ??
-          params.inheritedTimestamps.sourceCreatedAt,
-        lastUserMessageAt: params.inheritedTimestamps.sourceLastActivityAt,
+        ...(params.inheritedTimestamps
+          ? {
+              createdAt: params.inheritedTimestamps.sourceCreatedAt,
+              updatedAt:
+                params.inheritedTimestamps.sourceLastActivityAt ??
+                params.inheritedTimestamps.sourceCreatedAt,
+              lastUserMessageAt: params.inheritedTimestamps.sourceLastActivityAt,
+            }
+          : {}),
+        ...(params.priorPreviousSessions?.length
+          ? { previousSessions: params.priorPreviousSessions }
+          : {}),
       }).catch(() => undefined);
     }
 
@@ -991,7 +1069,10 @@ export async function forkAtTurn(
   }
 
   const segments = buildHarnessSegments(entries, parent, previousSessions);
-  const { segment, localTurn } = resolveSegmentForGlobalTurn(segments, resolvedCutoff);
+  const { segment, segmentIndex, localTurn } = resolveSegmentForGlobalTurn(
+    segments,
+    resolvedCutoff,
+  );
   if (!isSupportedProvider(segment.provider)) {
     throw new Error(
       `Message #${resolvedCutoff} belongs to provider "${segment.provider}", which Forkly does not support. Supported: antigravity, pi, codex, claude, opencode.`,
@@ -1021,6 +1102,11 @@ export async function forkAtTurn(
   }
 
   const inheritedTimestamps = extractInheritedTimestamps(parent);
+  const priorPreviousSessions = selectPriorPreviousSessions(
+    segments,
+    segmentIndex,
+    previousSessions,
+  );
   const sameAsLiveHarness = segment.provider === liveSelection.provider;
   const importedId = await importAndMirrorAgent({
     provider: segment.provider,
@@ -1032,6 +1118,10 @@ export async function forkAtTurn(
     title: forkTitle,
     labelKey: "forkly.source-agent-id",
     inheritedTimestamps,
+    ...(segment.switchSeq !== null
+      ? { preserveHistoryFrom: { sourceAgentId: parent.id, switchSeq: segment.switchSeq } }
+      : {}),
+    ...(priorPreviousSessions.length > 0 ? { priorPreviousSessions } : {}),
     sourceTurnAttachments: extractSegmentUserAttachments(logicalTurns, segment, localTurn),
   });
 
@@ -1099,7 +1189,7 @@ export async function rewindToMessage(
     });
   } else {
     const segments = buildHarnessSegments(entries, parent, previousSessions);
-    const { segment, localTurn } = resolveSegmentForGlobalTurn(segments, keepTurns);
+    const { segment, segmentIndex, localTurn } = resolveSegmentForGlobalTurn(segments, keepTurns);
     if (!isSupportedProvider(segment.provider)) {
       throw new Error(
         `Cannot rewind before message #${rewoundTurn}: prior turn #${keepTurns} belongs to unsupported provider "${segment.provider}".`,
@@ -1122,6 +1212,11 @@ export async function rewindToMessage(
       await renameOpenCodeSessionBestEffort(forkResult.importSessionId, parent.title);
     }
 
+    const priorPreviousSessions = selectPriorPreviousSessions(
+      segments,
+      segmentIndex,
+      previousSessions,
+    );
     const sameAsLiveHarness = segment.provider === liveSelection.provider;
     newAgentId = await importAndMirrorAgent({
       provider: segment.provider,
@@ -1133,6 +1228,10 @@ export async function rewindToMessage(
       title: parent.title,
       labelKey: "forkly.rewound-from-agent-id",
       inheritedTimestamps,
+      ...(segment.switchSeq !== null
+        ? { preserveHistoryFrom: { sourceAgentId: parent.id, switchSeq: segment.switchSeq } }
+        : {}),
+      ...(priorPreviousSessions.length > 0 ? { priorPreviousSessions } : {}),
       sourceTurnAttachments: extractSegmentUserAttachments(logicalTurns, segment, localTurn),
     });
 

@@ -1250,6 +1250,7 @@ export async function forkOpenCodeSession(
 
 export interface UserTurnAttachments {
   text: string;
+  timestamp?: string | null;
   images: readonly Record<string, unknown>[];
   attachments: readonly Record<string, unknown>[];
 }
@@ -1330,7 +1331,9 @@ export function restoreTimelineUserAttachments(
   targetAgentId: string,
   sourceTurns: readonly UserTurnAttachments[],
 ): number {
-  const hasAny = sourceTurns.some((t) => t.images.length > 0 || t.attachments.length > 0);
+  const hasAny = sourceTurns.some(
+    (t) => t.images.length > 0 || t.attachments.length > 0 || Boolean(t.timestamp),
+  );
   if (!hasAny) return 0;
 
   const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
@@ -1342,18 +1345,23 @@ export function restoreTimelineUserAttachments(
     db.exec("BEGIN IMMEDIATE");
     try {
       const scope = db
-        .prepare("SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
-        .get(targetAgentId) as { id?: number } | undefined;
+        .prepare(
+          "SELECT id, active_segment_start_seq FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL",
+        )
+        .get(targetAgentId) as { id?: number; active_segment_start_seq?: number } | undefined;
       if (!scope || typeof scope.id !== "number") {
         db.exec("ROLLBACK");
         return 0;
       }
 
+      const segmentStartSeq =
+        typeof scope.active_segment_start_seq === "number" ? scope.active_segment_start_seq : 0;
+
       const rawRows = db
         .prepare(
-          "SELECT seq_start, row FROM timeline_rows WHERE scope_id = ? AND item_type = 'user_message' AND retired_by IS NULL ORDER BY seq_start ASC",
+          "SELECT seq_start, row FROM timeline_rows WHERE scope_id = ? AND seq_start > ? AND item_type = 'user_message' AND retired_by IS NULL ORDER BY seq_start ASC",
         )
-        .all(scope.id) as Array<{ seq_start: number; row: string }>;
+        .all(scope.id, segmentStartSeq) as Array<{ seq_start: number; row: string }>;
 
       const targetRows: ParsedTargetUserRow[] = [];
       for (const raw of rawRows) {
@@ -1398,6 +1406,10 @@ export function restoreTimelineUserAttachments(
           target.item.attachments = [...source.attachments];
           changed = true;
         }
+        if (source.timestamp && target.parsed.timestamp !== source.timestamp) {
+          target.parsed.timestamp = source.timestamp;
+          changed = true;
+        }
         if (changed) {
           updateStmt.run(JSON.stringify(target.parsed), scope.id, target.seqStart);
           patched += 1;
@@ -1406,6 +1418,338 @@ export function restoreTimelineUserAttachments(
 
       db.exec("COMMIT");
       return patched;
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw error;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+interface StoredTimelineRowRec {
+  seq_start: number;
+  seq_end: number;
+  identity: string | null;
+  identity_live: number;
+  turn_id: string | null;
+  turn_trigger: number;
+  item_type: string;
+  client_message_id: string | null;
+  row: string;
+}
+
+interface StoredTimelineTextRec {
+  seq_start: number;
+  seq: number;
+  text_json: string;
+}
+
+const LEADING_SWITCH_SUMMARY_RE = /^\s*<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/;
+
+/**
+ * Preserves full pre-switch conversation history in `$PASEO_HOME/paseo.db` when forking or
+ * rewinding into a post-switch segment of a multi-harness session:
+ * 1. Prepends every active pre-switch row (`seq_start <= switchSeq`, including earlier harness
+ *    messages, replies, tool calls, images, and `provider_switch` markers) with contiguous seqs
+ *    `1..P` and `active_segment_start_seq = P`.
+ * 2. Moves Paseo's raw `<chat-history-summary>...</chat-history-summary>` handoff prefix off the
+ *    imported segment's first `user_message.item.text` into `row.providerPromptText` (deduplicating
+ *    Antigravity's split summary-only `user_message_chunk:1` prefix row when present) so the UI
+ *    shows the clean user message while Paseo's provider-history reconciliation stays aligned.
+ */
+export function preserveMultiHarnessTimeline(params: {
+  sourceAgentId: string;
+  targetAgentId: string;
+  switchSeq: number;
+  newSegmentSessionId?: string | null;
+}): { prependedRows: number; activeSegmentStartSeq: number } | null {
+  const { sourceAgentId, targetAgentId, switchSeq, newSegmentSessionId } = params;
+  if (!Number.isFinite(switchSeq) || switchSeq <= 0) return null;
+
+  const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
+  const dbPath = path.join(paseoHome, "paseo.db");
+  if (!existsSync(dbPath)) return null;
+
+  const db = new DatabaseSync(dbPath, { timeout: 5000 });
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const sourceScope = db
+        .prepare("SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
+        .get(sourceAgentId) as { id?: number } | undefined;
+      const targetScope = db
+        .prepare("SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
+        .get(targetAgentId) as { id?: number } | undefined;
+      if (
+        !sourceScope ||
+        typeof sourceScope.id !== "number" ||
+        !targetScope ||
+        typeof targetScope.id !== "number"
+      ) {
+        db.exec("ROLLBACK");
+        return null;
+      }
+
+      const sourceScopeId = sourceScope.id;
+      const targetScopeId = targetScope.id;
+
+      const preRows = db
+        .prepare(
+          "SELECT seq_start, seq_end, identity, identity_live, turn_id, turn_trigger, item_type, client_message_id, row " +
+            "FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND seq_start <= ? ORDER BY seq_start ASC",
+        )
+        .all(sourceScopeId, switchSeq) as unknown as StoredTimelineRowRec[];
+
+      if (preRows.length === 0) {
+        db.exec("ROLLBACK");
+        return null;
+      }
+
+      const preTextsRaw = db
+        .prepare(
+          "SELECT seq_start, seq, text_json FROM timeline_text WHERE scope_id = ? AND seq_start <= ? ORDER BY seq_start ASC, seq ASC",
+        )
+        .all(sourceScopeId, switchSeq) as unknown as StoredTimelineTextRec[];
+      const preTextBySeq = new Map<number, string[]>();
+      for (const chunk of preTextsRaw) {
+        const list = preTextBySeq.get(chunk.seq_start) ?? [];
+        list.push(chunk.text_json);
+        preTextBySeq.set(chunk.seq_start, list);
+      }
+
+      // Look up the source segment's clean first user_message (right after `switchSeq`).
+      const srcSegFirstUserRec = db
+        .prepare(
+          "SELECT row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND seq_start > ? AND item_type = 'user_message' ORDER BY seq_start ASC LIMIT 1",
+        )
+        .get(sourceScopeId, switchSeq) as { row?: string } | undefined;
+      let srcFirstUser: {
+        text?: string;
+        timestamp?: string;
+        images?: unknown[];
+        attachments?: unknown[];
+      } | null = null;
+      if (srcSegFirstUserRec?.row) {
+        try {
+          const parsed = JSON.parse(srcSegFirstUserRec.row) as {
+            timestamp?: string;
+            item?: { text?: string; images?: unknown[]; attachments?: unknown[] };
+          };
+          srcFirstUser = {
+            text: typeof parsed.item?.text === "string" ? parsed.item.text : undefined,
+            timestamp: typeof parsed.timestamp === "string" ? parsed.timestamp : undefined,
+            images: Array.isArray(parsed.item?.images) ? parsed.item.images : undefined,
+            attachments: Array.isArray(parsed.item?.attachments)
+              ? parsed.item.attachments
+              : undefined,
+          };
+        } catch {
+          srcFirstUser = null;
+        }
+      }
+
+      const rawTargetRows = db
+        .prepare(
+          "SELECT seq_start, seq_end, identity, identity_live, turn_id, turn_trigger, item_type, client_message_id, row " +
+            "FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL ORDER BY seq_start ASC",
+        )
+        .all(targetScope.id) as unknown as StoredTimelineRowRec[];
+
+      const targetTextsRaw = db
+        .prepare(
+          "SELECT seq_start, seq, text_json FROM timeline_text WHERE scope_id = ? ORDER BY seq_start ASC, seq ASC",
+        )
+        .all(targetScope.id) as unknown as StoredTimelineTextRec[];
+      const targetTextBySeq = new Map<number, string[]>();
+      for (const chunk of targetTextsRaw) {
+        const list = targetTextBySeq.get(chunk.seq_start) ?? [];
+        list.push(chunk.text_json);
+        targetTextBySeq.set(chunk.seq_start, list);
+      }
+
+      // Clean raw `<chat-history-summary>` handoff prefix off the imported segment's first user turn
+      // (and collapse Antigravity's split summary-only `user_message_chunk:1` prefix row if present).
+      const targetRows: Array<{
+        rec: StoredTimelineRowRec;
+        parsed: Record<string, unknown>;
+        chunks: string[];
+      }> = [];
+      for (const rec of rawTargetRows) {
+        try {
+          targetRows.push({
+            rec,
+            parsed: JSON.parse(rec.row) as Record<string, unknown>,
+            chunks: targetTextBySeq.get(rec.seq_start) ?? [],
+          });
+        } catch {
+          // Skip malformed rows.
+        }
+      }
+
+      const firstUserIdx = targetRows.findIndex((r) => r.rec.item_type === "user_message");
+      if (firstUserIdx !== -1) {
+        const firstEntry = targetRows[firstUserIdx]!;
+        const firstItem = firstEntry.parsed.item as Record<string, unknown> | undefined;
+        const firstText = typeof firstItem?.text === "string" ? firstItem.text : "";
+        const firstMsgId =
+          typeof firstItem?.messageId === "string" && firstItem.messageId
+            ? firstItem.messageId
+            : null;
+
+        if (LEADING_SWITCH_SUMMARY_RE.test(firstText)) {
+          // Check if Antigravity split turn 1 into consecutive `user_message` chunks sharing messageId.
+          let groupEnd = firstUserIdx;
+          if (firstMsgId) {
+            while (groupEnd + 1 < targetRows.length) {
+              const next = targetRows[groupEnd + 1]!;
+              if (next.rec.item_type !== "user_message") break;
+              const nextItem = next.parsed.item as Record<string, unknown> | undefined;
+              const nextMsgId =
+                typeof nextItem?.messageId === "string" ? nextItem.messageId : null;
+              const nextText = typeof nextItem?.text === "string" ? nextItem.text : "";
+              if (nextMsgId !== firstMsgId || !LEADING_SWITCH_SUMMARY_RE.test(nextText)) break;
+              groupEnd += 1;
+            }
+          }
+
+          // Drop earlier summary-only duplicate chunks, keeping the final chunk (which holds the full prompt).
+          if (groupEnd > firstUserIdx) {
+            targetRows.splice(firstUserIdx, groupEnd - firstUserIdx);
+          }
+
+          const kept = targetRows[firstUserIdx]!;
+          const keptItem = kept.parsed.item as Record<string, unknown>;
+          const rawPrompt = typeof keptItem.text === "string" ? keptItem.text : "";
+          const stripped = rawPrompt.replace(LEADING_SWITCH_SUMMARY_RE, "").trim();
+          const cleanText =
+            srcFirstUser?.text && !LEADING_SWITCH_SUMMARY_RE.test(srcFirstUser.text)
+              ? srcFirstUser.text
+              : stripped || rawPrompt;
+
+          kept.parsed.providerPromptText = rawPrompt;
+          keptItem.text = cleanText;
+          if (srcFirstUser?.timestamp) {
+            kept.parsed.timestamp = srcFirstUser.timestamp;
+          }
+          if (
+            srcFirstUser?.images?.length &&
+            (!Array.isArray(keptItem.images) || keptItem.images.length === 0)
+          ) {
+            keptItem.images = [...srcFirstUser.images];
+          }
+          if (
+            srcFirstUser?.attachments?.length &&
+            (!Array.isArray(keptItem.attachments) || keptItem.attachments.length === 0)
+          ) {
+            keptItem.attachments = [...srcFirstUser.attachments];
+          }
+        }
+      }
+
+      // Replace target scope rows/text/ranges atomically with contiguous 1..N sequence numbers.
+      db.prepare("DELETE FROM timeline_text WHERE scope_id = ?").run(targetScope.id);
+      db.prepare("DELETE FROM timeline_source_ranges WHERE scope_id = ?").run(targetScope.id);
+      db.prepare("DELETE FROM timeline_retirements WHERE scope_id = ?").run(targetScope.id);
+      db.prepare("DELETE FROM timeline_retired_keys WHERE scope_id = ?").run(targetScope.id);
+      db.prepare("DELETE FROM timeline_rows WHERE scope_id = ?").run(targetScope.id);
+
+      const insertRowStmt = db.prepare(
+        "INSERT INTO timeline_rows (scope_id, seq_start, seq_end, retired_by, span_start, identity, identity_live, turn_id, turn_trigger, item_type, client_message_id, row) " +
+          "VALUES (?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      const insertTextStmt = db.prepare(
+        "INSERT INTO timeline_text (scope_id, seq_start, seq, text_json) VALUES (?, ?, ?, ?)",
+      );
+      const insertRangeStmt = db.prepare(
+        "INSERT INTO timeline_source_ranges (scope_id, start_seq, end_seq, row_seq_start) VALUES (?, ?, ?, ?)",
+      );
+
+      let cursor = 1;
+      let activeSegmentStartSeq = 0;
+
+      const writeContiguousRow = (
+        rec: StoredTimelineRowRec,
+        parsed: Record<string, unknown>,
+        chunks: readonly string[],
+        identityLive: number,
+      ): number => {
+        const newSeqStart = cursor;
+        const newSeqEnd = chunks.length > 0 ? cursor + chunks.length - 1 : cursor;
+        cursor = newSeqEnd + 1;
+
+        parsed.seqStart = newSeqStart;
+        parsed.seqEnd = newSeqEnd;
+        parsed.seq = newSeqEnd;
+        parsed.sourceSeqRanges = [{ startSeq: newSeqStart, endSeq: newSeqEnd }];
+
+        insertRowStmt.run(
+          targetScopeId,
+          newSeqStart,
+          newSeqEnd,
+          rec.identity,
+          identityLive,
+          rec.turn_id,
+          rec.turn_trigger,
+          rec.item_type,
+          rec.client_message_id,
+          JSON.stringify(parsed),
+        );
+        for (let i = 0; i < chunks.length; i += 1) {
+          insertTextStmt.run(targetScopeId, newSeqStart, newSeqStart + i, chunks[i]!);
+        }
+        insertRangeStmt.run(targetScopeId, newSeqStart, newSeqEnd, newSeqStart);
+        return newSeqStart;
+      };
+
+      for (const rec of preRows) {
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rec.row) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (
+          rec.seq_start === switchSeq &&
+          rec.item_type === "provider_switch" &&
+          newSegmentSessionId &&
+          parsed.item &&
+          typeof parsed.item === "object"
+        ) {
+          (parsed.item as Record<string, unknown>).toSessionId = newSegmentSessionId;
+        }
+        const chunks = preTextBySeq.get(rec.seq_start) ?? [];
+        const assignedSeq = writeContiguousRow(rec, parsed, chunks, 0);
+        if (rec.item_type === "provider_switch") {
+          activeSegmentStartSeq = assignedSeq;
+        }
+      }
+
+      for (const entry of targetRows) {
+        writeContiguousRow(entry.rec, entry.parsed, entry.chunks, entry.rec.identity_live);
+      }
+
+      const activeCount = preRows.length + targetRows.length;
+      const activeMaxSeqEnd = cursor > 1 ? cursor - 1 : 0;
+
+      db.prepare(
+        "UPDATE timeline_scopes SET epoch = ?, min_seq = ?, next_seq = ?, active_count = ?, active_max_seq_end = ?, retirement_count = 0, rewind = NULL, provider_switch = NULL, active_segment_start_seq = ? WHERE id = ?",
+      ).run(
+        randomUUID(),
+        activeCount > 0 ? 1 : 0,
+        cursor,
+        activeCount,
+        activeMaxSeqEnd,
+        activeSegmentStartSeq,
+        targetScope.id,
+      );
+
+      db.exec("COMMIT");
+      return { prependedRows: preRows.length, activeSegmentStartSeq };
     } catch (error) {
       try {
         db.exec("ROLLBACK");
@@ -1467,8 +1811,9 @@ export async function loadStoredAgentPreviousSessions(
 }
 
 /**
- * Aligns `$PASEO_HOME/agents/<scope>/<agentId>.json` timestamps with the source chat so a forked
- * or rewound tab keeps its source creation and last-activity times across restarts and sidebars.
+ * Aligns `$PASEO_HOME/agents/<scope>/<agentId>.json` timestamps and prior multi-harness
+ * `previousSessions` with the source chat so a forked or rewound tab keeps its source creation
+ * time, last-activity time, and pre-switch session handles across restarts and chained forks.
  */
 export async function patchStoredAgentTimestamps(
   agentId: string,
@@ -1476,9 +1821,15 @@ export async function patchStoredAgentTimestamps(
     createdAt?: string | null;
     updatedAt?: string | null;
     lastUserMessageAt?: string | null;
+    previousSessions?: readonly AgentPersistenceLike[];
   },
 ): Promise<boolean> {
-  if (!timestamps.createdAt && !timestamps.updatedAt && timestamps.lastUserMessageAt === undefined) {
+  if (
+    !timestamps.createdAt &&
+    !timestamps.updatedAt &&
+    timestamps.lastUserMessageAt === undefined &&
+    !timestamps.previousSessions?.length
+  ) {
     return false;
   }
   const agentsDir = path.join(getPaseoHome(), "agents");
@@ -1498,6 +1849,9 @@ export async function patchStoredAgentTimestamps(
     if (timestamps.updatedAt) parsed.updatedAt = timestamps.updatedAt;
     if (timestamps.lastUserMessageAt !== undefined) {
       parsed.lastUserMessageAt = timestamps.lastUserMessageAt;
+    }
+    if (timestamps.previousSessions && timestamps.previousSessions.length > 0) {
+      parsed.previousSessions = [...timestamps.previousSessions];
     }
     const tmp = `${found}.forkly-${process.pid}-${Date.now()}.tmp`;
     await writeFile(tmp, JSON.stringify(parsed, null, 2), { mode: 0o600 });
