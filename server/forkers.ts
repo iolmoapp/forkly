@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1463,6 +1463,48 @@ export async function loadStoredAgentPreviousSessions(
     );
   } catch {
     return [];
+  }
+}
+
+/**
+ * Aligns `$PASEO_HOME/agents/<scope>/<agentId>.json` timestamps with the source chat so a forked
+ * or rewound tab keeps its source creation and last-activity times across restarts and sidebars.
+ */
+export async function patchStoredAgentTimestamps(
+  agentId: string,
+  timestamps: {
+    createdAt?: string | null;
+    updatedAt?: string | null;
+    lastUserMessageAt?: string | null;
+  },
+): Promise<boolean> {
+  if (!timestamps.createdAt && !timestamps.updatedAt && timestamps.lastUserMessageAt === undefined) {
+    return false;
+  }
+  const agentsDir = path.join(getPaseoHome(), "agents");
+  if (!existsSync(agentsDir)) return false;
+  const targetName = `${agentId}.json`;
+  let found: string | null = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    found = await walkFindFile(agentsDir, (name) => name === targetName, 2);
+    if (found) break;
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  if (!found) return false;
+  try {
+    const raw = await readFile(found, "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (timestamps.createdAt) parsed.createdAt = timestamps.createdAt;
+    if (timestamps.updatedAt) parsed.updatedAt = timestamps.updatedAt;
+    if (timestamps.lastUserMessageAt !== undefined) {
+      parsed.lastUserMessageAt = timestamps.lastUserMessageAt;
+    }
+    const tmp = `${found}.forkly-${process.pid}-${Date.now()}.tmp`;
+    await writeFile(tmp, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+    await rename(tmp, found);
+    return true;
+  } catch {
+    return false;
   }
 }
 

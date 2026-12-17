@@ -45,6 +45,7 @@ function parseSlashArgs(raw: string): { cutoffTurn?: number; prompt?: string } {
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
   const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+  const inFlightForkKeys = new Set<string>();
   let ownServerId: string | null = null;
 
   void client.paseo.hosts
@@ -63,6 +64,9 @@ export default function contribute(client: PluginClientContext) {
     .catch(() => undefined);
 
   const handleFork = async (target: NativeForkClickTarget) => {
+    const forkKey = `${target.agentId}:${target.boundarySeq ?? target.boundaryMessageId ?? "latest"}`;
+    if (inFlightForkKeys.has(forkKey)) return;
+    inFlightForkKeys.add(forkKey);
     try {
       const selectedConfig = getLiveSelectedConfig(target.agentId);
       const res = await client.rpc(forkAtTurnRpc, {
@@ -91,6 +95,8 @@ export default function contribute(client: PluginClientContext) {
       target.toast?.error?.(
         error instanceof Error ? error.message : "Failed to fork chat",
       );
+    } finally {
+      inFlightForkKeys.delete(forkKey);
     }
   };
 
@@ -98,7 +104,6 @@ export default function contribute(client: PluginClientContext) {
     try {
       const targetWorkspaceId = req.workspaceId ?? null;
       const selectedConfig = req.selectedConfig ?? getLiveSelectedConfig(req.agentId);
-      let oldTabId: string | null = null;
       let oldPaneId: string | null = null;
 
       if (targetWorkspaceId) {
@@ -110,7 +115,6 @@ export default function contribute(client: PluginClientContext) {
               (tab) => tab.panelId === "paseo/agent" && tab.params?.agentId === req.agentId,
             );
           if (oldTab) {
-            oldTabId = oldTab.id;
             oldPaneId = oldTab.paneId;
           }
         } catch {
@@ -134,9 +138,9 @@ export default function contribute(client: PluginClientContext) {
             { panelId: "paseo/agent", params: { agentId: res.agentId } },
             oldPaneId ? { placement: { type: "pane", paneId: oldPaneId } } : undefined,
           );
-          if (oldTabId) {
-            layout.close(oldTabId);
-          }
+          // Do NOT call layout.close(oldTabId): Paseo's closeWorkspaceTab triggers an async archiveAgent
+          // mutation that races finalizeRewind's deleteAgent and resurrects the deleted chat on error.
+          // Deleting the agent via finalizeRewind emits agent_update(remove) which prunes the old tab cleanly.
         } catch {
           // New agent still appears in workspace list.
         }

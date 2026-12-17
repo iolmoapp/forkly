@@ -31,6 +31,7 @@ import {
   forkOpenCodeSession,
   forkPiSession,
   loadStoredAgentPreviousSessions,
+  patchStoredAgentTimestamps,
   renameOpenCodeSessionBestEffort,
   restoreTimelineUserAttachments,
   type AgentPersistenceLike,
@@ -112,6 +113,43 @@ interface AuthoritativeAgentLike {
     thinkingOptionId?: string | null;
   } | null;
   persistence?: AgentPersistenceLike | null;
+  createdAt?: string | Date | null;
+  updatedAt?: string | Date | null;
+  lastUserMessageAt?: string | Date | null;
+  labels?: Record<string, string> | null;
+}
+
+interface InheritedTimestamps {
+  sourceCreatedAt: string | null;
+  sourceLastActivityAt: string | null;
+}
+
+function toIsoTimestamp(value: unknown): string | null {
+  if (typeof value === "string" && value.trim()) {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    return value.toISOString();
+  }
+  return null;
+}
+
+function extractInheritedTimestamps(parent: AuthoritativeAgentLike): InheritedTimestamps {
+  const labels = parent.labels ?? {};
+  const rawCreatedAt = toIsoTimestamp(parent.createdAt);
+  const rawUpdatedAt = toIsoTimestamp(parent.updatedAt);
+  const rawLastUserMessageAt = toIsoTimestamp(parent.lastUserMessageAt);
+  const inheritedCreatedAt = toIsoTimestamp(labels["forkly.sourceCreatedAt"]);
+  const inheritedLastActivityAt = toIsoTimestamp(labels["forkly.sourceLastActivityAt"]);
+
+  const sourceCreatedAt = inheritedCreatedAt ?? rawCreatedAt;
+  // Prefer real prompt activity on the source chat; if the source was an untouched fork/rewind,
+  // carry forward its inherited activity timestamp rather than treating fork creation as new activity.
+  const sourceLastActivityAt =
+    rawLastUserMessageAt ?? inheritedLastActivityAt ?? rawUpdatedAt ?? sourceCreatedAt;
+
+  return { sourceCreatedAt, sourceLastActivityAt };
 }
 
 interface ResolvedLiveSelection {
@@ -732,14 +770,24 @@ async function importAndMirrorAgent(params: {
   } | null;
   title: string | null | undefined;
   labelKey: string;
+  inheritedTimestamps?: InheritedTimestamps;
   sourceTurnAttachments?: readonly UserTurnAttachments[];
 }): Promise<string> {
   return withLocalDaemon(async (daemon) => {
+    const baseLabels: Record<string, string> = {
+      [params.labelKey]: params.parentId,
+      ...(params.inheritedTimestamps?.sourceCreatedAt
+        ? { "forkly.sourceCreatedAt": params.inheritedTimestamps.sourceCreatedAt }
+        : {}),
+      ...(params.inheritedTimestamps?.sourceLastActivityAt
+        ? { "forkly.sourceLastActivityAt": params.inheritedTimestamps.sourceLastActivityAt }
+        : {}),
+    };
     const baseImport = {
       provider: params.provider,
       sessionId: params.importSessionId,
       cwd: params.cwd,
-      labels: { [params.labelKey]: params.parentId },
+      labels: baseLabels,
     };
     let imported;
     if (params.workspaceId) {
@@ -767,9 +815,27 @@ async function importAndMirrorAgent(params: {
     if (params.mirrorSettings) {
       await mirrorAgentSettings(daemon, imported.id, params.mirrorSettings);
     }
-    if (params.title) {
-      await daemon.updateAgent(imported.id, { name: params.title }).catch(() => undefined);
+    const finalLabels: Record<string, string> = {
+      ...baseLabels,
+      "forkly.setupCompletedAt": new Date().toISOString(),
+    };
+    await daemon
+      .updateAgent(imported.id, {
+        ...(params.title ? { name: params.title } : {}),
+        labels: finalLabels,
+      })
+      .catch(() => undefined);
+
+    if (params.inheritedTimestamps) {
+      await patchStoredAgentTimestamps(imported.id, {
+        createdAt: params.inheritedTimestamps.sourceCreatedAt,
+        updatedAt:
+          params.inheritedTimestamps.sourceLastActivityAt ??
+          params.inheritedTimestamps.sourceCreatedAt,
+        lastUserMessageAt: params.inheritedTimestamps.sourceLastActivityAt,
+      }).catch(() => undefined);
     }
+
     return imported.id;
   });
 }
@@ -780,8 +846,18 @@ async function createCleanRewoundAgent(params: {
   workspaceId: string | null | undefined;
   title: string | null | undefined;
   parentId: string;
+  inheritedTimestamps?: InheritedTimestamps;
 }): Promise<string> {
   return withLocalDaemon(async (daemon) => {
+    const baseLabels: Record<string, string> = {
+      "forkly.rewound-from-agent-id": params.parentId,
+      ...(params.inheritedTimestamps?.sourceCreatedAt
+        ? { "forkly.sourceCreatedAt": params.inheritedTimestamps.sourceCreatedAt }
+        : {}),
+      ...(params.inheritedTimestamps?.sourceLastActivityAt
+        ? { "forkly.sourceLastActivityAt": params.inheritedTimestamps.sourceLastActivityAt }
+        : {}),
+    };
     const baseCreate = {
       provider: params.selection.provider,
       cwd: params.cwd,
@@ -794,7 +870,7 @@ async function createCleanRewoundAgent(params: {
         ? { providerOptions: params.selection.options }
         : {}),
       ...(params.title ? { title: params.title } : {}),
-      labels: { "forkly.rewound-from-agent-id": params.parentId },
+      labels: baseLabels,
     };
 
     let created;
@@ -814,9 +890,27 @@ async function createCleanRewoundAgent(params: {
 
     // Re-apply settings that a provider may not accept solely via create config.
     await mirrorAgentSettings(daemon, created.id, params.selection);
-    if (params.title) {
-      await daemon.updateAgent(created.id, { name: params.title }).catch(() => undefined);
+    const finalLabels: Record<string, string> = {
+      ...baseLabels,
+      "forkly.setupCompletedAt": new Date().toISOString(),
+    };
+    await daemon
+      .updateAgent(created.id, {
+        ...(params.title ? { name: params.title } : {}),
+        labels: finalLabels,
+      })
+      .catch(() => undefined);
+
+    if (params.inheritedTimestamps) {
+      await patchStoredAgentTimestamps(created.id, {
+        createdAt: params.inheritedTimestamps.sourceCreatedAt,
+        updatedAt:
+          params.inheritedTimestamps.sourceLastActivityAt ??
+          params.inheritedTimestamps.sourceCreatedAt,
+        lastUserMessageAt: params.inheritedTimestamps.sourceLastActivityAt,
+      }).catch(() => undefined);
     }
+
     return created.id;
   });
 }
@@ -926,6 +1020,7 @@ export async function forkAtTurn(
     await renameOpenCodeSessionBestEffort(forkResult.importSessionId, forkTitle);
   }
 
+  const inheritedTimestamps = extractInheritedTimestamps(parent);
   const sameAsLiveHarness = segment.provider === liveSelection.provider;
   const importedId = await importAndMirrorAgent({
     provider: segment.provider,
@@ -936,6 +1031,7 @@ export async function forkAtTurn(
     mirrorSettings: sameAsLiveHarness ? liveSelection : null,
     title: forkTitle,
     labelKey: "forkly.source-agent-id",
+    inheritedTimestamps,
     sourceTurnAttachments: extractSegmentUserAttachments(logicalTurns, segment, localTurn),
   });
 
@@ -986,6 +1082,7 @@ export async function rewindToMessage(
   const rewoundAttachments = matchedTurn.attachments;
   const effectiveRewoundText = rewoundText || matchedTurn.text || "";
 
+  const inheritedTimestamps = extractInheritedTimestamps(parent);
   const keepTurns = rewoundTurn - 1;
   let newAgentId: string;
   let stagedProviderSwitch: StagedProviderSwitch | null = null;
@@ -998,6 +1095,7 @@ export async function rewindToMessage(
       workspaceId: parent.workspaceId,
       title: parent.title,
       parentId: parent.id,
+      inheritedTimestamps,
     });
   } else {
     const segments = buildHarnessSegments(entries, parent, previousSessions);
@@ -1034,6 +1132,7 @@ export async function rewindToMessage(
       mirrorSettings: sameAsLiveHarness ? liveSelection : null,
       title: parent.title,
       labelKey: "forkly.rewound-from-agent-id",
+      inheritedTimestamps,
       sourceTurnAttachments: extractSegmentUserAttachments(logicalTurns, segment, localTurn),
     });
 
