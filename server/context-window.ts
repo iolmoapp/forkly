@@ -193,6 +193,7 @@ export function setAgentContextAnchor(
 function remapAnchorSeq(
   anchor: ContextAnchor | null,
   remappedSeq: number | null | undefined,
+  remappedMessageId?: string,
 ): ContextAnchor | null {
   if (!anchor) return null;
   if (typeof remappedSeq !== "number" || !Number.isFinite(remappedSeq) || remappedSeq <= 0) {
@@ -202,46 +203,85 @@ function remapAnchorSeq(
     ...anchor,
     seq: remappedSeq,
     anchorKey: `${anchor.kind}:seq:${remappedSeq}`,
+    ...(remappedMessageId ? { messageId: remappedMessageId } : {}),
   };
 }
 
 /**
- * Copies active Context Start state onto a forked/rewound agent when the branch point is after a
- * context reset, remapping anchor and reset sequence numbers to the new agent's timeline scope.
+ * Copies Context Start state onto a forked/rewound agent whenever the source chat's selected
+ * Context Start pin falls within the kept history (or when the branch point follows an applied
+ * reset), remapping anchor and reset sequence numbers to the new agent's timeline scope.
  */
 export function inheritContextStateOnFork(params: {
   sourceAgentId: string;
   newAgentId: string;
-  cutoffMaxSeq: number | undefined;
+  isPostReset: boolean;
+  anchorInRange: boolean;
+  remappedAnchorSeq?: number | null;
+  remappedAnchorMessageId?: string;
   remappedAppliedAtSeq?: number;
   newRawSessionId?: string | null;
-  remappedAnchorSeq?: number | null;
 }): void {
   const {
     sourceAgentId,
     newAgentId,
-    cutoffMaxSeq,
+    isPostReset,
+    anchorInRange,
+    remappedAnchorSeq,
+    remappedAnchorMessageId,
     remappedAppliedAtSeq,
     newRawSessionId,
-    remappedAnchorSeq,
   } = params;
   const src = loadStateMap().get(sourceAgentId);
-  if (!src?.baseContextPrompt || !src.appliedAnchorKey) return;
-  if (cutoffMaxSeq !== undefined && src.appliedAtSeq > 0 && cutoffMaxSeq <= src.appliedAtSeq) {
+  if (!src) return;
+
+  const hadReset = Boolean(src.baseContextPrompt && src.appliedAnchorKey);
+  const wasSelectedApplied = Boolean(
+    src.selectedAnchor &&
+      src.appliedAnchorKey &&
+      src.selectedAnchor.anchorKey === src.appliedAnchorKey,
+  );
+  const remappedAnchor =
+    anchorInRange && src.selectedAnchor
+      ? remapAnchorSeq(src.selectedAnchor, remappedAnchorSeq, remappedAnchorMessageId)
+      : null;
+
+  const map = loadStateMap();
+
+  if (isPostReset && hadReset) {
+    const nextAppliedKey = remappedAnchor
+      ? wasSelectedApplied
+        ? remappedAnchor.anchorKey
+        : src.appliedAnchorKey !== remappedAnchor.anchorKey
+          ? src.appliedAnchorKey
+          : "__forkly_needs_sync__"
+      : src.appliedAnchorKey;
+    map.set(newAgentId, {
+      selectedAnchor: remappedAnchor,
+      appliedAnchorKey: nextAppliedKey,
+      appliedAtSeq:
+        typeof remappedAppliedAtSeq === "number" && remappedAppliedAtSeq > 0
+          ? remappedAppliedAtSeq
+          : 0,
+      appliedSessionId: newRawSessionId ?? null,
+      baseContextPrompt: src.baseContextPrompt,
+      suppressSwitchHandoff: false,
+      updatedAt: new Date().toISOString(),
+    });
+    persistStateMap();
     return;
   }
-  const nextAnchor = remapAnchorSeq(src.selectedAnchor, remappedAnchorSeq);
-  const nextAppliedKey = nextAnchor?.anchorKey ?? src.appliedAnchorKey;
-  const map = loadStateMap();
+
+  // Non-reset chat or pre-reset backup fork/rewind: full native history 1..K is present, so only
+  // carry over the selected Context Start pin if it precedes/matches the branch point.
+  if (!remappedAnchor) return;
+  const preserveTurn1Applied = !src.baseContextPrompt && src.appliedAtSeq === 0 && wasSelectedApplied;
   map.set(newAgentId, {
-    selectedAnchor: nextAnchor,
-    appliedAnchorKey: nextAppliedKey,
-    appliedAtSeq:
-      typeof remappedAppliedAtSeq === "number" && remappedAppliedAtSeq > 0
-        ? remappedAppliedAtSeq
-        : 0,
-    appliedSessionId: newRawSessionId ?? null,
-    baseContextPrompt: src.baseContextPrompt,
+    selectedAnchor: remappedAnchor,
+    appliedAnchorKey: preserveTurn1Applied ? remappedAnchor.anchorKey : null,
+    appliedAtSeq: 0,
+    appliedSessionId: null,
+    baseContextPrompt: null,
     suppressSwitchHandoff: false,
     updatedAt: new Date().toISOString(),
   });
@@ -259,9 +299,17 @@ export function saveSyntheticContextStateForFork(params: {
   appliedAtSeq: number;
   baseContextPrompt: string;
   remappedAnchorSeq?: number | null;
+  remappedAnchorMessageId?: string;
 }): void {
-  const { newAgentId, selectedAnchor, appliedAtSeq, baseContextPrompt, remappedAnchorSeq } = params;
-  const nextAnchor = remapAnchorSeq(selectedAnchor, remappedAnchorSeq);
+  const {
+    newAgentId,
+    selectedAnchor,
+    appliedAtSeq,
+    baseContextPrompt,
+    remappedAnchorSeq,
+    remappedAnchorMessageId,
+  } = params;
+  const nextAnchor = remapAnchorSeq(selectedAnchor, remappedAnchorSeq, remappedAnchorMessageId);
   const map = loadStateMap();
   map.set(newAgentId, {
     selectedAnchor: nextAnchor,

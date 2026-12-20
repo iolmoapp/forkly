@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -140,11 +140,99 @@ function numOrNull(v: unknown): number | null {
 
 function normalizeMatchText(text: string | undefined): string {
   return (text ?? "")
+    .replace(/<forkly-active-context>[\s\S]*?(?:<\/forkly-active-context>|$)\s*/g, "")
     .replace(/<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/g, "")
     .replace(/<USER_REQUEST>|<\/USER_REQUEST>/g, "")
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/**
+ * Extracts only the actual user message string from an Antigravity `step_type = 14` protobuf
+ * payload (`f19.f2` on modern steps, `f19.f3[].f1` on legacy steps), ignoring `f19.f12` system
+ * context envelopes (which embed `<forkly-active-context>` prior turns and workspace metadata).
+ */
+function extractAntigravityUserPrompt(buf: Buffer): string {
+  const walkWire2 = (src: Buffer, onField: (fieldNum: number, slice: Buffer) => void): boolean => {
+    let pos = 0;
+    while (pos < src.length) {
+      let tag = 0;
+      let shift = 0;
+      while (pos < src.length) {
+        const b = src[pos++]!;
+        tag |= (b & 0x7f) << shift;
+        if (!(b & 0x80)) break;
+        shift += 7;
+        if (shift > 35) return false;
+      }
+      const field = tag >>> 3;
+      const wire = tag & 7;
+      if (field === 0 || wire > 5) return false;
+      if (wire === 0) {
+        let s = 0;
+        while (pos < src.length) {
+          const b = src[pos++]!;
+          if (!(b & 0x80)) break;
+          s += 7;
+          if (s > 70) return false;
+        }
+      } else if (wire === 1) {
+        if (pos + 8 > src.length) return false;
+        pos += 8;
+      } else if (wire === 2) {
+        let len = 0;
+        let s = 0;
+        while (pos < src.length) {
+          const b = src[pos++]!;
+          len |= (b & 0x7f) << s;
+          if (!(b & 0x80)) break;
+          s += 7;
+          if (s > 35) return false;
+        }
+        if (len < 0 || pos + len > src.length) return false;
+        const slice = src.subarray(pos, pos + len);
+        pos += len;
+        onField(field, slice);
+      } else if (wire === 5) {
+        if (pos + 4 > src.length) return false;
+        pos += 4;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  let f19: Buffer | null = null;
+  const okTop = walkWire2(buf, (field, slice) => {
+    if (field === 19 && f19 === null) f19 = slice;
+  });
+
+  if (okTop && f19) {
+    let directPrompt: string | null = null;
+    const itemTexts: string[] = [];
+    const okInner = walkWire2(f19, (field, slice) => {
+      if (field === 2 && directPrompt === null && slice.length > 0) {
+        directPrompt = slice.toString("utf8");
+      } else if (field === 3 && slice.length > 0) {
+        walkWire2(slice, (subField, subSlice) => {
+          if (subField === 1 && subSlice.length > 0) {
+            itemTexts.push(subSlice.toString("utf8"));
+          }
+        });
+      }
+    });
+    if (okInner) {
+      if (directPrompt) return directPrompt;
+      if (itemTexts.length > 0) return itemTexts.join("\n");
+    }
+  }
+
+  return buf
+    .toString("utf8")
+    .replace(/<forkly-active-context>[\s\S]*?(?:<\/forkly-active-context>|$)/g, " ")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, " ");
 }
 
 // ============================================================================
@@ -339,13 +427,13 @@ function readAntigravityDbTurns(dbPath: string): NativeTurnStats[] {
         : null;
       const startedAtMs = protoTimestampOrDurationMs(protoSub(uMeta, 1));
       const userText = userStep.user_payload
-        ? Buffer.from(
-            userStep.user_payload.buffer,
-            userStep.user_payload.byteOffset,
-            userStep.user_payload.byteLength,
+        ? extractAntigravityUserPrompt(
+            Buffer.from(
+              userStep.user_payload.buffer,
+              userStep.user_payload.byteOffset,
+              userStep.user_payload.byteLength,
+            ),
           )
-            .toString("utf8")
-            .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, " ")
         : "";
 
       let stepCount = 0;
@@ -1888,93 +1976,405 @@ function pairSegmentTurns(
         ? outputNative
         : nativeTurns;
 
-  if (candidates.length === timelineTurns.length) {
-    for (let i = 0; i < timelineTurns.length; i += 1) {
-      matched.set(timelineTurns[i]!.turnNumber, candidates[i]!);
+  // Detect importAgent batch timestamps (multiple turns stamped within the same second).
+  const secBuckets = new Map<number, number>();
+  for (const tl of timelineTurns) {
+    if (tl.userTimestampMs !== null) {
+      const sec = Math.floor(tl.userTimestampMs / 1000);
+      secBuckets.set(sec, (secBuckets.get(sec) ?? 0) + 1);
     }
-    return matched;
+  }
+  const hasRealUserTs = (tl: TimelineTurnTarget): boolean => {
+    if (tl.userTimestampMs === null) return false;
+    return (secBuckets.get(Math.floor(tl.userTimestampMs / 1000)) ?? 0) === 1;
+  };
+  const boundaryMsOf = (tl: TimelineTurnTarget): number | null => {
+    if (!tl.boundaryTimestamp) return null;
+    const ms = Date.parse(tl.boundaryTimestamp);
+    return Number.isFinite(ms) ? ms : null;
+  };
+
+  if (candidates.length === timelineTurns.length) {
+    // Verify positional 1-to-1 alignment doesn't contradict real timestamps (e.g. after resets).
+    let positionalValid = true;
+    for (let i = 0; i < timelineTurns.length; i += 1) {
+      const tl = timelineTurns[i]!;
+      const cand = candidates[i]!;
+      if (hasRealUserTs(tl) && cand.startedAtMs != null) {
+        if (Math.abs(tl.userTimestampMs! - cand.startedAtMs) > 120_000) {
+          positionalValid = false;
+          break;
+        }
+      }
+    }
+    if (positionalValid) {
+      for (let i = 0; i < timelineTurns.length; i += 1) {
+        matched.set(timelineTurns[i]!.turnNumber, candidates[i]!);
+      }
+      return matched;
+    }
   }
 
   const usedNative = new Set<number>();
+  const normTlText = timelineTurns.map((tl) => normalizeMatchText(tl.userText));
+  const normCandText = candidates.map((cand) => normalizeMatchText(cand.userText));
+  const tlBoundaryMs = timelineTurns.map(boundaryMsOf);
 
-  // Pass 1: exact message ID match.
-  for (const tl of timelineTurns) {
+  // Pass 1: exact message ID match (globally ranked by timestamp delta when repeated IDs occur).
+  const idPairs: Array<{ tlIdx: number; natIdx: number; tsDelta: number }> = [];
+  for (let tlIdx = 0; tlIdx < timelineTurns.length; tlIdx += 1) {
+    const tl = timelineTurns[tlIdx]!;
     if (tl.userMessageIds.length === 0) continue;
-    const idx = candidates.findIndex(
-      (n, i) => !usedNative.has(i) && Boolean(n.userMessageId && tl.userMessageIds.includes(n.userMessageId)),
-    );
-    if (idx !== -1) {
-      usedNative.add(idx);
-      matched.set(tl.turnNumber, candidates[idx]!);
+    for (let natIdx = 0; natIdx < candidates.length; natIdx += 1) {
+      const cand = candidates[natIdx]!;
+      if (!cand.userMessageId || !tl.userMessageIds.includes(cand.userMessageId)) continue;
+      const tsDelta =
+        hasRealUserTs(tl) && cand.startedAtMs != null
+          ? Math.abs(tl.userTimestampMs! - cand.startedAtMs)
+          : Math.abs(natIdx - tlIdx) * 60_000;
+      idPairs.push({ tlIdx, natIdx, tsDelta });
     }
   }
+  idPairs.sort((a, b) => a.tsDelta - b.tsDelta);
+  for (const pair of idPairs) {
+    const tl = timelineTurns[pair.tlIdx]!;
+    if (matched.has(tl.turnNumber) || usedNative.has(pair.natIdx)) continue;
+    usedNative.add(pair.natIdx);
+    matched.set(tl.turnNumber, candidates[pair.natIdx]!);
+  }
 
-  // Pass 2: normalized text + closest timestamp match.
-  for (const tl of timelineTurns) {
+  // Pass 2: exact normalized text match (works for short prompts like "keep going", "yes", etc.).
+  const exactPairs: Array<{
+    tlIdx: number;
+    natIdx: number;
+    hasRealDelta: number;
+    tsDelta: number;
+    posDelta: number;
+  }> = [];
+  for (let tlIdx = 0; tlIdx < timelineTurns.length; tlIdx += 1) {
+    const tl = timelineTurns[tlIdx]!;
     if (matched.has(tl.turnNumber)) continue;
-    const targetNorm = normalizeMatchText(tl.userText);
+    const targetNorm = normTlText[tlIdx]!;
     if (!targetNorm) continue;
-    let bestIdx = -1;
-    let bestScore = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < candidates.length; i += 1) {
-      if (usedNative.has(i)) continue;
-      const cand = candidates[i]!;
-      const candNorm = normalizeMatchText(cand.userText);
+    const realTs = hasRealUserTs(tl);
+    for (let natIdx = 0; natIdx < candidates.length; natIdx += 1) {
+      if (usedNative.has(natIdx)) continue;
+      const cand = candidates[natIdx]!;
+      if (normCandText[natIdx] !== targetNorm) continue;
+      let tsDelta = Number.POSITIVE_INFINITY;
+      let hasRealDelta = 1;
+      if (realTs && cand.startedAtMs != null) {
+        tsDelta = Math.abs(tl.userTimestampMs! - cand.startedAtMs);
+        if (tsDelta > 300_000) continue;
+        hasRealDelta = 0;
+      }
+      exactPairs.push({
+        tlIdx,
+        natIdx,
+        hasRealDelta,
+        tsDelta,
+        posDelta: Math.abs(natIdx - tlIdx),
+      });
+    }
+  }
+  exactPairs.sort(
+    (a, b) => a.hasRealDelta - b.hasRealDelta || a.tsDelta - b.tsDelta || a.posDelta - b.posDelta,
+  );
+  for (const pair of exactPairs) {
+    const tl = timelineTurns[pair.tlIdx]!;
+    if (matched.has(tl.turnNumber) || usedNative.has(pair.natIdx)) continue;
+    usedNative.add(pair.natIdx);
+    matched.set(tl.turnNumber, candidates[pair.natIdx]!);
+  }
+
+  // Pass 3: substring/prefix text match (>= 16 chars) with timestamp compatibility guard so
+  // quoted prompts or system context can never steal a turn from a different timestamp.
+  const subPairs: Array<{
+    tlIdx: number;
+    natIdx: number;
+    hasRealDelta: number;
+    tsDelta: number;
+    negOverlap: number;
+    posDelta: number;
+  }> = [];
+  for (let tlIdx = 0; tlIdx < timelineTurns.length; tlIdx += 1) {
+    const tl = timelineTurns[tlIdx]!;
+    if (matched.has(tl.turnNumber)) continue;
+    const targetNorm = normTlText[tlIdx]!;
+    if (!targetNorm) continue;
+    const realTs = hasRealUserTs(tl);
+    for (let natIdx = 0; natIdx < candidates.length; natIdx += 1) {
+      if (usedNative.has(natIdx)) continue;
+      const cand = candidates[natIdx]!;
+      const candNorm = normCandText[natIdx]!;
       if (!candNorm) continue;
       const textHit =
-        candNorm === targetNorm ||
         (targetNorm.length >= 16 && candNorm.includes(targetNorm)) ||
         (candNorm.length >= 16 && targetNorm.includes(candNorm));
       if (!textHit) continue;
-      const tsDelta =
-        tl.userTimestampMs !== null && cand.startedAtMs != null
-          ? Math.abs(tl.userTimestampMs - cand.startedAtMs)
-          : Math.abs(i - timelineTurns.indexOf(tl)) * 60_000;
-      if (tsDelta < bestScore) {
-        bestScore = tsDelta;
-        bestIdx = i;
+      let tsDelta = Number.POSITIVE_INFINITY;
+      let hasRealDelta = 1;
+      if (realTs && cand.startedAtMs != null) {
+        tsDelta = Math.abs(tl.userTimestampMs! - cand.startedAtMs);
+        if (tsDelta > 120_000) continue;
+        hasRealDelta = 0;
       }
-    }
-    if (bestIdx !== -1) {
-      usedNative.add(bestIdx);
-      matched.set(tl.turnNumber, candidates[bestIdx]!);
+      subPairs.push({
+        tlIdx,
+        natIdx,
+        hasRealDelta,
+        tsDelta,
+        negOverlap: -Math.min(targetNorm.length, candNorm.length),
+        posDelta: Math.abs(natIdx - tlIdx),
+      });
     }
   }
-
-  // Pass 3: timestamp proximity (within 30s) for attachment-only or transformed prompts.
-  for (const tl of timelineTurns) {
-    if (matched.has(tl.turnNumber) || tl.userTimestampMs === null) continue;
-    let bestIdx = -1;
-    let bestDelta = 30_000;
-    for (let i = 0; i < candidates.length; i += 1) {
-      if (usedNative.has(i)) continue;
-      const cand = candidates[i]!;
-      if (cand.startedAtMs == null) continue;
-      const delta = Math.abs(tl.userTimestampMs - cand.startedAtMs);
-      if (delta <= bestDelta) {
-        bestDelta = delta;
-        bestIdx = i;
-      }
-    }
-    if (bestIdx !== -1) {
-      usedNative.add(bestIdx);
-      matched.set(tl.turnNumber, candidates[bestIdx]!);
-    }
+  subPairs.sort(
+    (a, b) =>
+      a.hasRealDelta - b.hasRealDelta ||
+      a.tsDelta - b.tsDelta ||
+      a.negOverlap - b.negOverlap ||
+      a.posDelta - b.posDelta,
+  );
+  for (const pair of subPairs) {
+    const tl = timelineTurns[pair.tlIdx]!;
+    if (matched.has(tl.turnNumber) || usedNative.has(pair.natIdx)) continue;
+    usedNative.add(pair.natIdx);
+    matched.set(tl.turnNumber, candidates[pair.natIdx]!);
   }
 
-  // Pass 4: sequential tail alignment for any remaining unmatched turns.
-  const unmatchedTl = timelineTurns.filter((tl) => !matched.has(tl.turnNumber));
-  const unmatchedNative = candidates.filter((_, i) => !usedNative.has(i) && candidates[i]!.hasOutput);
+  // Pass 4: globally ranked timestamp proximity (<= 30s) for real non-batch timestamps.
+  const tsPairs: Array<{ tlIdx: number; natIdx: number; delta: number }> = [];
+  for (let tlIdx = 0; tlIdx < timelineTurns.length; tlIdx += 1) {
+    const tl = timelineTurns[tlIdx]!;
+    if (matched.has(tl.turnNumber)) continue;
+    const realTs = hasRealUserTs(tl);
+    const bMs = tlBoundaryMs[tlIdx]!;
+    if (!realTs && bMs === null) continue;
+    for (let natIdx = 0; natIdx < candidates.length; natIdx += 1) {
+      if (usedNative.has(natIdx)) continue;
+      const cand = candidates[natIdx]!;
+      const startDelta =
+        realTs && cand.startedAtMs != null
+          ? Math.abs(tl.userTimestampMs! - cand.startedAtMs)
+          : Number.POSITIVE_INFINITY;
+      const endDelta =
+        bMs !== null && cand.endedAtMs != null && realTs
+          ? Math.abs(bMs - cand.endedAtMs)
+          : Number.POSITIVE_INFINITY;
+      const delta = Math.min(startDelta, endDelta);
+      if (delta <= 30_000) {
+        tsPairs.push({ tlIdx, natIdx, delta });
+      }
+    }
+  }
+  tsPairs.sort((a, b) => a.delta - b.delta);
+  for (const pair of tsPairs) {
+    const tl = timelineTurns[pair.tlIdx]!;
+    if (matched.has(tl.turnNumber) || usedNative.has(pair.natIdx)) continue;
+    usedNative.add(pair.natIdx);
+    matched.set(tl.turnNumber, candidates[pair.natIdx]!);
+  }
+
+  // Pass 5: safe tail alignment for remaining unmatched turns, never crossing mismatched timestamps.
+  const unmatchedTl: number[] = [];
+  for (let tlIdx = 0; tlIdx < timelineTurns.length; tlIdx += 1) {
+    if (!matched.has(timelineTurns[tlIdx]!.turnNumber)) unmatchedTl.push(tlIdx);
+  }
+  const unmatchedNative: number[] = [];
+  for (let natIdx = 0; natIdx < candidates.length; natIdx += 1) {
+    if (!usedNative.has(natIdx) && candidates[natIdx]!.hasOutput) unmatchedNative.push(natIdx);
+  }
   if (unmatchedTl.length > 0 && unmatchedNative.length > 0) {
     const count = Math.min(unmatchedTl.length, unmatchedNative.length);
     for (let k = 0; k < count; k += 1) {
-      const tl = unmatchedTl[unmatchedTl.length - 1 - k]!;
-      const nat = unmatchedNative[unmatchedNative.length - 1 - k]!;
-      matched.set(tl.turnNumber, nat);
+      const tlIdx = unmatchedTl[unmatchedTl.length - 1 - k]!;
+      const natIdx = unmatchedNative[unmatchedNative.length - 1 - k]!;
+      const tl = timelineTurns[tlIdx]!;
+      const cand = candidates[natIdx]!;
+      if (hasRealUserTs(tl) && cand.startedAtMs != null) {
+        if (Math.abs(tl.userTimestampMs! - cand.startedAtMs) > 120_000) continue;
+      }
+      const bMs = tlBoundaryMs[tlIdx]!;
+      if (bMs !== null && cand.endedAtMs != null && hasRealUserTs(tl)) {
+        if (Math.abs(bMs - cand.endedAtMs) > 120_000) continue;
+      }
+      usedNative.add(natIdx);
+      matched.set(tl.turnNumber, cand);
     }
   }
 
   return matched;
+}
+
+// ============================================================================
+// Persistent Turn Metrics Archive (survives multiple Context Start resets & forks)
+// ============================================================================
+
+interface ArchivedTurnMetricRecord {
+  turnNumber: number;
+  provider: string;
+  boundarySeq?: number;
+  boundarySeqStart?: number;
+  boundaryTimestamp?: string;
+  userTimestampMs?: number | null;
+  metrics: TurnMetricRow[];
+}
+
+interface ArchivedAgentTurnMetricsFile {
+  version: 1;
+  turns: ArchivedTurnMetricRecord[];
+}
+
+const MAX_ARCHIVE_CACHE = 48;
+const archiveCache = new Map<string, ArchivedTurnMetricRecord[]>();
+
+function getTurnMetricsArchivePath(agentId: string): string {
+  const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
+  const safeAgent = agentId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return path.join(paseoHome, "plugin-data", "forkly", "turn-metrics", `${safeAgent}.json`);
+}
+
+function loadArchivedTurnMetrics(agentId: string): ArchivedTurnMetricRecord[] {
+  const cached = archiveCache.get(agentId);
+  if (cached) return cached;
+  const filePath = getTurnMetricsArchivePath(agentId);
+  if (!existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as ArchivedAgentTurnMetricsFile;
+    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.turns)) return [];
+    const cleaned = parsed.turns.filter(
+      (r): r is ArchivedTurnMetricRecord =>
+        Boolean(r && typeof r === "object" && Array.isArray(r.metrics) && r.metrics.length > 1),
+    );
+    archiveCache.set(agentId, cleaned);
+    if (archiveCache.size > MAX_ARCHIVE_CACHE) {
+      const oldest = archiveCache.keys().next().value;
+      if (oldest !== undefined) archiveCache.delete(oldest);
+    }
+    return cleaned;
+  } catch {
+    return [];
+  }
+}
+
+function saveArchivedTurnMetrics(agentId: string, records: ArchivedTurnMetricRecord[]): void {
+  const rich = records.filter((r) => r.metrics.length > 1);
+  if (rich.length === 0) return;
+  archiveCache.set(agentId, rich);
+  if (archiveCache.size > MAX_ARCHIVE_CACHE) {
+    const oldest = archiveCache.keys().next().value;
+    if (oldest !== undefined) archiveCache.delete(oldest);
+  }
+  const filePath = getTurnMetricsArchivePath(agentId);
+  try {
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    const payload: ArchivedAgentTurnMetricsFile = { version: 1, turns: rich };
+    writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+    renameSync(tmp, filePath);
+  } catch {
+    // Non-fatal if plugin-data directory is read-only.
+  }
+}
+
+export function deleteAgentTurnMetricsArchive(agentId: string): void {
+  archiveCache.delete(agentId);
+  const filePath = getTurnMetricsArchivePath(agentId);
+  try {
+    if (existsSync(filePath)) unlinkSync(filePath);
+  } catch {
+    // Ignore cleanup errors.
+  }
+}
+
+function findArchivedRecordForTurn(
+  archived: readonly ArchivedTurnMetricRecord[],
+  tl: TimelineTurnTarget,
+): ArchivedTurnMetricRecord | null {
+  if (archived.length === 0) return null;
+  if (tl.boundarySeq !== undefined || tl.boundarySeqStart !== undefined) {
+    const seq = tl.boundarySeq ?? tl.boundarySeqStart!;
+    const bySeq = archived.find(
+      (rec) =>
+        rec.boundarySeq === seq ||
+        rec.boundarySeqStart === seq ||
+        (rec.boundarySeqStart !== undefined &&
+          rec.boundarySeq !== undefined &&
+          seq >= rec.boundarySeqStart &&
+          seq <= rec.boundarySeq),
+    );
+    if (bySeq) return bySeq;
+  }
+  if (tl.boundaryTimestamp) {
+    const targetMs = Date.parse(tl.boundaryTimestamp);
+    if (Number.isFinite(targetMs)) {
+      let best: ArchivedTurnMetricRecord | null = null;
+      let bestDelta = 5000;
+      for (const rec of archived) {
+        if (!rec.boundaryTimestamp) continue;
+        const recMs = Date.parse(rec.boundaryTimestamp);
+        if (!Number.isFinite(recMs)) continue;
+        const delta = Math.abs(recMs - targetMs);
+        if (delta <= bestDelta) {
+          bestDelta = delta;
+          best = rec;
+        }
+      }
+      if (best) return best;
+    }
+  }
+  return null;
+}
+
+/**
+ * Copies archived rich turn metrics from `sourceAgentId` onto `targetAgentId` for kept turns
+ * `1..keptTurns`, aligning each turn to its newly assigned boundary seqs in `targetAgentId`.
+ */
+export function inheritTurnMetricsArchiveOnFork(params: {
+  sourceAgentId: string;
+  targetAgentId: string;
+  keptTurns: number;
+  targetTurnBoundaries: ReadonlyArray<{
+    turnNumber: number;
+    boundarySeq?: number;
+    boundarySeqStart?: number;
+    boundaryTimestamp?: string;
+    userTimestampMs?: number | null;
+  }>;
+}): void {
+  const { sourceAgentId, targetAgentId, keptTurns, targetTurnBoundaries } = params;
+  if (keptTurns <= 0) return;
+  const sourceRecords = loadArchivedTurnMetrics(sourceAgentId);
+  if (sourceRecords.length === 0) return;
+
+  const byTurnNum = new Map<number, ArchivedTurnMetricRecord>();
+  for (const rec of sourceRecords) {
+    if (rec.turnNumber >= 1 && rec.turnNumber <= keptTurns && rec.metrics.length > 1) {
+      byTurnNum.set(rec.turnNumber, rec);
+    }
+  }
+  if (byTurnNum.size === 0) return;
+
+  const remapped: ArchivedTurnMetricRecord[] = [];
+  for (const target of targetTurnBoundaries) {
+    if (target.turnNumber < 1 || target.turnNumber > keptTurns) continue;
+    const src = byTurnNum.get(target.turnNumber);
+    if (!src) continue;
+    remapped.push({
+      turnNumber: target.turnNumber,
+      provider: src.provider,
+      ...(target.boundarySeq !== undefined ? { boundarySeq: target.boundarySeq } : {}),
+      ...(target.boundarySeqStart !== undefined ? { boundarySeqStart: target.boundarySeqStart } : {}),
+      ...(target.boundaryTimestamp ? { boundaryTimestamp: target.boundaryTimestamp } : src.boundaryTimestamp ? { boundaryTimestamp: src.boundaryTimestamp } : {}),
+      ...(target.userTimestampMs !== undefined ? { userTimestampMs: target.userTimestampMs } : {}),
+      metrics: src.metrics,
+    });
+  }
+
+  if (remapped.length > 0) {
+    saveArchivedTurnMetrics(targetAgentId, remapped);
+  }
 }
 
 export async function collectAgentTurnMetrics(params: {
@@ -2012,16 +2412,66 @@ export async function collectAgentTurnMetrics(params: {
     }),
   );
 
+  const archived = loadArchivedTurnMetrics(agentId);
+  const nextArchiveByKey = new Map<string, ArchivedTurnMetricRecord>();
+  for (const rec of archived) {
+    const key =
+      rec.boundarySeq !== undefined
+        ? `seq:${rec.boundarySeq}`
+        : rec.boundaryTimestamp
+          ? `ts:${rec.boundaryTimestamp}`
+          : `t:${rec.turnNumber}`;
+    nextArchiveByKey.set(key, rec);
+  }
+  let archiveDirty = false;
+
   const results: TurnMetricsEntry[] = [];
   for (const tl of timelineTurns) {
     if (!isSupportedProvider(tl.provider)) continue;
     const native = nativeByTurn.get(tl.turnNumber);
     const serverMetrics: TurnMetricRow[] = native ? buildPiTurnMetrics(native.data) : [];
+    const archivedHit =
+      serverMetrics.length <= 1 ? findArchivedRecordForTurn(archived, tl) : null;
+    const effectiveServer =
+      serverMetrics.length > 1
+        ? serverMetrics
+        : archivedHit
+          ? archivedHit.metrics
+          : serverMetrics;
     const merged =
-      serverMetrics.length > 0
-        ? mergePiTurnMetrics(tl.existingMetrics, serverMetrics)
+      effectiveServer.length > 0
+        ? mergePiTurnMetrics(tl.existingMetrics, effectiveServer)
         : normalizeTurnMetricsToPi(tl.existingMetrics);
     if (merged.length === 0) continue;
+
+    if (merged.length > 1) {
+      const recKey =
+        tl.boundarySeq !== undefined
+          ? `seq:${tl.boundarySeq}`
+          : tl.boundaryTimestamp
+            ? `ts:${tl.boundaryTimestamp}`
+            : `t:${tl.turnNumber}`;
+      const nextRec: ArchivedTurnMetricRecord = {
+        turnNumber: tl.turnNumber,
+        provider: tl.provider,
+        ...(tl.boundarySeq !== undefined ? { boundarySeq: tl.boundarySeq } : {}),
+        ...(tl.boundarySeqStart !== undefined ? { boundarySeqStart: tl.boundarySeqStart } : {}),
+        ...(tl.boundaryTimestamp ? { boundaryTimestamp: tl.boundaryTimestamp } : {}),
+        ...(tl.userTimestampMs !== null ? { userTimestampMs: tl.userTimestampMs } : {}),
+        metrics: merged,
+      };
+      const prevRec = nextArchiveByKey.get(recKey);
+      if (
+        !prevRec ||
+        prevRec.turnNumber !== nextRec.turnNumber ||
+        prevRec.metrics.length !== nextRec.metrics.length ||
+        JSON.stringify(prevRec.metrics) !== JSON.stringify(nextRec.metrics)
+      ) {
+        nextArchiveByKey.set(recKey, nextRec);
+        archiveDirty = true;
+      }
+    }
+
     results.push({
       turnNumber: tl.turnNumber,
       provider: tl.provider,
@@ -2031,6 +2481,10 @@ export async function collectAgentTurnMetrics(params: {
       ...(tl.boundaryTimestamp ? { boundaryTimestamp: tl.boundaryTimestamp } : {}),
       metrics: merged,
     });
+  }
+
+  if (archiveDirty) {
+    saveArchivedTurnMetrics(agentId, Array.from(nextArchiveByKey.values()));
   }
 
   return results;

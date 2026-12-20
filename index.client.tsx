@@ -78,6 +78,18 @@ export default function contribute(client: PluginClientContext) {
     })
     .catch(() => undefined);
 
+  // Immediately hydrate inherited Context Start state on newly forked/rewound tabs so the selected
+  // pin and trimmed Context Window meter render accurately on frame 0.
+  const hydrateAgentContextState = (agentId: string) => {
+    void client
+      .rpc(getContextStateRpc, { agentId })
+      .then((cs) => {
+        setCachedContextState(agentId, cs);
+        bumpContextWindowRevision(agentId);
+      })
+      .catch(() => undefined);
+  };
+
   const handleFork = async (target: NativeForkClickTarget) => {
     const forkKey = `${target.agentId}:${target.boundarySeq ?? target.boundaryMessageId ?? "latest"}`;
     if (inFlightForkKeys.has(forkKey)) return;
@@ -91,6 +103,7 @@ export default function contribute(client: PluginClientContext) {
         ...(target.boundaryTimestamp ? { boundaryTimestamp: target.boundaryTimestamp } : {}),
         ...(selectedConfig ? { selectedConfig } : {}),
       });
+      hydrateAgentContextState(res.agentId);
       openForkedAgent(client, res.workspaceId ?? target.workspaceId, res.agentId);
       if (res.stagedProviderSwitch) {
         restoreAgentComposerState(
@@ -129,6 +142,7 @@ export default function contribute(client: PluginClientContext) {
         rewoundText: req.rewoundText,
         ...(selectedConfig ? { selectedConfig } : {}),
       });
+      hydrateAgentContextState(res.agentId);
 
       const resolvedWorkspaceId = res.workspaceId ?? req.workspaceId ?? null;
       if (resolvedWorkspaceId) {
@@ -205,6 +219,7 @@ export default function contribute(client: PluginClientContext) {
         rewoundText: req.rewoundText,
         ...(selectedConfig ? { selectedConfig } : {}),
       });
+      hydrateAgentContextState(res.agentId);
 
       const resolvedWorkspaceId = res.workspaceId ?? targetWorkspaceId;
       if (resolvedWorkspaceId) {
@@ -279,6 +294,25 @@ export default function contribute(client: PluginClientContext) {
           ...(selected.options !== undefined ? { options: selected.options } : {}),
         })
         .catch(() => undefined);
+    }
+
+    // Preserve Context Start pin if it precedes the native rewind point; clear it if it was rewound away.
+    const curCtx = getCachedContextState(info.agentId);
+    if (
+      curCtx.anchor &&
+      info.seq !== undefined &&
+      curCtx.anchor.seq !== undefined &&
+      curCtx.anchor.seq >= info.seq
+    ) {
+      void client
+        .rpc(setContextAnchorRpc, { agentId: info.agentId, anchor: null })
+        .then((next) => {
+          setCachedContextState(info.agentId, next);
+          bumpContextWindowRevision(info.agentId);
+        })
+        .catch(() => undefined);
+    } else if (curCtx.anchor) {
+      hydrateAgentContextState(info.agentId);
     }
 
     const stagedProviderSwitch: StagedProviderSwitch | null =
@@ -462,6 +496,7 @@ export default function contribute(client: PluginClientContext) {
           ...(prompt ? { prompt } : {}),
           ...(selectedConfig ? { selectedConfig } : {}),
         });
+        hydrateAgentContextState(res.agentId);
         workspaceLayout.open({
           panelId: "paseo/agent",
           params: { agentId: res.agentId },
@@ -496,6 +531,7 @@ export default function contribute(client: PluginClientContext) {
           agentId: agent.id,
           ...(selectedConfig ? { selectedConfig } : {}),
         });
+        hydrateAgentContextState(res.agentId);
         workspaceLayout.open({
           panelId: "paseo/agent",
           params: { agentId: res.agentId },

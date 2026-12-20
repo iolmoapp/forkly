@@ -101,6 +101,7 @@ export interface AfterNativeRewindInfo {
   agentId: string;
   serverId?: string;
   provider: string;
+  seq?: number;
   rewoundText: string;
   composerAttachments: unknown[];
   selectedConfig?: SelectedAgentConfig;
@@ -158,11 +159,35 @@ const MAX_CACHED_AGENTS = 100;
 const CONTEXT_START_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18"/><path d="M7 9v10"/><path d="m4 16 3 3 3-3"/><path d="M13 11h8"/><path d="M13 16h6"/></svg>';
 
-const AgentCtx = createContext<AgentContextValue | null>(null);
-const BoundaryCtx = createContext<BoundaryContextValue | null>(null);
-const UserMsgCtx = createContext<UserMessageContextValue | null>(null);
-const UserTimestampCtx = createContext<number | null>(null);
-const FooterTimestampCtx = createContext<string | null>(null);
+const SHARED_CONTEXTS_KEY = Symbol.for("forkly.sharedContexts.v1");
+
+interface SharedForklyContexts {
+  AgentCtx: ReturnType<typeof createContext<AgentContextValue | null>>;
+  BoundaryCtx: ReturnType<typeof createContext<BoundaryContextValue | null>>;
+  UserMsgCtx: ReturnType<typeof createContext<UserMessageContextValue | null>>;
+  UserTimestampCtx: ReturnType<typeof createContext<number | null>>;
+  FooterTimestampCtx: ReturnType<typeof createContext<string | null>>;
+}
+
+function getSharedForklyContexts(): SharedForklyContexts {
+  const host = globalThis as Record<symbol, SharedForklyContexts | undefined>;
+  let existing = host[SHARED_CONTEXTS_KEY];
+  if (!existing) {
+    existing = {
+      AgentCtx: createContext<AgentContextValue | null>(null),
+      BoundaryCtx: createContext<BoundaryContextValue | null>(null),
+      UserMsgCtx: createContext<UserMessageContextValue | null>(null),
+      UserTimestampCtx: createContext<number | null>(null),
+      FooterTimestampCtx: createContext<string | null>(null),
+    };
+    host[SHARED_CONTEXTS_KEY] = existing;
+  }
+  return existing;
+}
+
+// Keep Context identities stable across hot plugin reloads so already-mounted tabs never lose Context Start or Turn stats.
+const { AgentCtx, BoundaryCtx, UserMsgCtx, UserTimestampCtx, FooterTimestampCtx } =
+  getSharedForklyContexts();
 
 // Live per-agent registries populated from Paseo's AgentControls and Composer props.
 const liveControlsByAgent = new Map<string, SelectedAgentConfig>();
@@ -454,6 +479,23 @@ function isTimingLabelElement(node: unknown): boolean {
   return p?.testID === "turn-footer-timing-label";
 }
 
+function contextAnchorsMatch(
+  slotAnchor: ContextAnchor | null,
+  savedAnchor: ContextAnchor | null,
+): boolean {
+  if (!slotAnchor || !savedAnchor) return false;
+  if (slotAnchor.anchorKey === savedAnchor.anchorKey) return true;
+  if (
+    slotAnchor.kind === savedAnchor.kind &&
+    slotAnchor.seq !== undefined &&
+    savedAnchor.seq !== undefined &&
+    slotAnchor.seq === savedAnchor.seq
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function matchTurnMetricsEntry(
   entries: readonly TurnMetricsEntry[],
   boundary: BoundaryContextValue | null,
@@ -473,16 +515,33 @@ function matchTurnMetricsEntry(
     );
     if (bySeq) return bySeq;
   }
-  if (boundary?.boundaryMessageId) {
-    const byId = entries.find((e) => e.boundaryMessageId === boundary.boundaryMessageId);
-    if (byId) return byId;
-  }
   const targetMs =
     completedAt && Number.isFinite(completedAt.getTime())
       ? completedAt.getTime()
       : boundary?.boundaryTimestamp
         ? Date.parse(boundary.boundaryTimestamp)
         : Number.NaN;
+  // Provider messageIds (e.g. Antigravity "step-1") repeat across Context Start resets;
+  // only short-circuit when unique, otherwise disambiguate with timestamp.
+  if (boundary?.boundaryMessageId) {
+    const idMatches = entries.filter((e) => e.boundaryMessageId === boundary.boundaryMessageId);
+    if (idMatches.length === 1) return idMatches[0]!;
+    if (idMatches.length > 1 && Number.isFinite(targetMs)) {
+      let bestId: TurnMetricsEntry | null = null;
+      let bestIdDelta = 60_000;
+      for (const entry of idMatches) {
+        if (!entry.boundaryTimestamp) continue;
+        const entryMs = Date.parse(entry.boundaryTimestamp);
+        if (!Number.isFinite(entryMs)) continue;
+        const delta = Math.abs(entryMs - targetMs);
+        if (delta <= bestIdDelta) {
+          bestIdDelta = delta;
+          bestId = entry;
+        }
+      }
+      if (bestId) return bestId;
+    }
+  }
   if (Number.isFinite(targetMs)) {
     let best: TurnMetricsEntry | null = null;
     let bestDelta = 60_000;
@@ -730,27 +789,38 @@ function unwrapAssistantReply(raw: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function extractBoundary(items: readonly unknown[], startIndex: number): BoundaryContextValue {
+function extractBoundary(
+  items: readonly unknown[],
+  startIndex: number,
+  timing?: unknown,
+): BoundaryContextValue {
   const raw = items[startIndex];
-  const reply =
-    unwrapAssistantReply(raw) ??
-    (raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null);
-  if (!reply) return {};
-  const cursor = reply.timelineCursor as { seq?: unknown } | undefined;
+  const rawObj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  const reply = unwrapAssistantReply(raw) ?? rawObj;
+  if (!reply && !rawObj) return {};
+  const cursor = ((rawObj?.timelineCursor ?? reply?.timelineCursor) as
+    | { seq?: unknown }
+    | undefined);
   const boundarySeq =
     typeof cursor?.seq === "number" && Number.isFinite(cursor.seq) ? cursor.seq : undefined;
   const boundaryMessageId =
-    typeof reply.messageId === "string" && reply.messageId ? reply.messageId : undefined;
+    typeof reply?.messageId === "string" && reply.messageId ? reply.messageId : undefined;
   let boundaryTimestamp: string | undefined;
-  if (reply.timestamp instanceof Date) {
-    boundaryTimestamp = reply.timestamp.toISOString();
-  } else if (typeof reply.timestamp === "string" && reply.timestamp) {
-    boundaryTimestamp = reply.timestamp;
-  } else if (typeof reply.timestamp === "number" && Number.isFinite(reply.timestamp)) {
-    boundaryTimestamp = new Date(reply.timestamp).toISOString();
+  const rawTs =
+    reply?.timestamp ??
+    rawObj?.timestamp ??
+    (timing && typeof timing === "object"
+      ? (timing as { completedAt?: unknown }).completedAt
+      : undefined);
+  if (rawTs instanceof Date && Number.isFinite(rawTs.getTime())) {
+    boundaryTimestamp = rawTs.toISOString();
+  } else if (typeof rawTs === "string" && rawTs) {
+    boundaryTimestamp = rawTs;
+  } else if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+    boundaryTimestamp = new Date(rawTs).toISOString();
   }
   const boundaryPreview =
-    typeof reply.text === "string" && reply.text.trim()
+    typeof reply?.text === "string" && reply.text.trim()
       ? reply.text.replace(/\s+/g, " ").trim().slice(0, 120)
       : undefined;
   return { boundarySeq, boundaryMessageId, boundaryTimestamp, boundaryPreview };
@@ -760,6 +830,7 @@ function inspectStreamMultiHarness(
   streamItems: unknown,
   activeProvider: string,
   agentStatus?: string,
+  streamHead?: unknown,
 ): {
   hasSupportedSegment: boolean;
   preSwitchItemIds: ReadonlySet<string>;
@@ -771,7 +842,11 @@ function inspectStreamMultiHarness(
   const preSwitchItemIds = new Set<string>();
   const userSeqByItemId = new Map<string, number>();
   const isRunning = agentStatus === "running";
-  if (!Array.isArray(streamItems) || streamItems.length === 0) {
+  const allItems: unknown[] = [
+    ...(Array.isArray(streamItems) ? streamItems : []),
+    ...(Array.isArray(streamHead) ? streamHead : []),
+  ];
+  if (allItems.length === 0) {
     return {
       hasSupportedSegment,
       preSwitchItemIds,
@@ -786,14 +861,21 @@ function inspectStreamMultiHarness(
   let lastBoundaryKey = "";
   const seenUserMessageIds = new Set<string>();
   const duplicateUserMessageIds = new Set<string>();
-  for (let i = 0; i < streamItems.length; i += 1) {
-    const item = streamItems[i] as Record<string, unknown> | null | undefined;
-    if (!item || typeof item !== "object") continue;
+  for (let i = 0; i < allItems.length; i += 1) {
+    const rawItem = allItems[i] as Record<string, unknown> | null | undefined;
+    if (!rawItem || typeof rawItem !== "object") continue;
+    const item =
+      rawItem.kind === "plugin" && rawItem.source && typeof rawItem.source === "object"
+        ? (rawItem.source as Record<string, unknown>)
+        : rawItem;
     if (item.kind === "user_message") {
       userTurnCount += 1;
-      const cursor = item.timelineCursor as { seq?: unknown } | undefined;
+      const cursor = ((rawItem.timelineCursor ?? item.timelineCursor) as
+        | { seq?: unknown }
+        | undefined);
       if (typeof cursor?.seq === "number" && Number.isFinite(cursor.seq)) {
         if (typeof item.id === "string" && item.id) userSeqByItemId.set(item.id, cursor.seq);
+        if (typeof rawItem.id === "string" && rawItem.id) userSeqByItemId.set(rawItem.id, cursor.seq);
         if (typeof item.messageId === "string" && item.messageId) {
           if (seenUserMessageIds.has(item.messageId)) {
             duplicateUserMessageIds.add(item.messageId);
@@ -807,7 +889,9 @@ function inspectStreamMultiHarness(
         }
       }
     } else if (item.kind === "assistant_message" || item.kind === "tool_call") {
-      const cursor = item.timelineCursor as { seq?: unknown } | undefined;
+      const cursor = ((rawItem.timelineCursor ?? item.timelineCursor) as
+        | { seq?: unknown }
+        | undefined);
       lastBoundaryKey =
         typeof cursor?.seq === "number"
           ? `seq:${cursor.seq}`
@@ -828,7 +912,7 @@ function inspectStreamMultiHarness(
 
   if (lastSwitchIdx > 0) {
     for (let i = 0; i < lastSwitchIdx; i += 1) {
-      const item = streamItems[i] as Record<string, unknown> | null | undefined;
+      const item = allItems[i] as Record<string, unknown> | null | undefined;
       if (!item || typeof item !== "object") continue;
       if (typeof item.id === "string" && item.id) preSwitchItemIds.add(item.id);
       if (typeof item.itemId === "string" && item.itemId) preSwitchItemIds.add(item.itemId);
@@ -1005,7 +1089,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       let cancelled = false;
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-      const load = (allowRetry: boolean) => {
+      const retryDelays = [600, 1500, 3000];
+      const load = (retryIndex: number) => {
         void handler
           .onLoadTurnMetrics!(agentId)
           .then((res) => {
@@ -1014,18 +1099,18 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
             setCachedTurnMetrics(agentId, turns);
             const last = turns[turns.length - 1];
             const needsFlushRetry =
-              allowRetry && !isRunning && (!last || last.metrics.length <= 1);
+              retryIndex < retryDelays.length && !isRunning && (!last || last.metrics.length <= 1);
             if (needsFlushRetry) {
-              // Retry once in case the provider flushes SQLite WAL / JSONL shortly after end_turn.
+              // Retry briefly in case the provider flushes SQLite WAL / JSONL after end_turn.
               retryTimer = setTimeout(() => {
-                if (!cancelled) load(false);
-              }, 1000);
+                if (!cancelled) load(retryIndex + 1);
+              }, retryDelays[retryIndex]!);
             }
           })
           .catch(() => undefined);
       };
 
-      load(true);
+      load(0);
       return () => {
         cancelled = true;
         if (retryTimer) clearTimeout(retryTimer);
@@ -1123,12 +1208,12 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         ? pickHandler(state.handlers, agent.serverId)
         : null;
 
-    const isSelected = Boolean(anchor && ctxState.anchor?.anchorKey === anchor.anchorKey);
+    const isSelected = contextAnchorsMatch(anchor, ctxState.anchor);
 
     const handlePress = useCallback(() => {
       if (!handler?.onSetContextAnchor || !agent || !anchor) return;
       const prev = getCachedContextState(agent.agentId);
-      const nextAnchor = prev.anchor?.anchorKey === anchor.anchorKey ? null : anchor;
+      const nextAnchor = contextAnchorsMatch(anchor, prev.anchor) ? null : anchor;
       const optimistic: AgentContextAnchorState = {
         anchor: nextAnchor,
         appliedAnchorKey: prev.appliedAnchorKey,
@@ -1291,7 +1376,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () => (agentId ? getCachedContextState(agentId) : EMPTY_CONTEXT_STATE),
       () => EMPTY_CONTEXT_STATE,
     );
-    const isSelected = Boolean(anchor && ctxState.anchor?.anchorKey === anchor.anchorKey);
+    const isSelected = contextAnchorsMatch(anchor, ctxState.anchor);
 
     if (hasForklyContextButton(children)) {
       return origJsx(OrigType, { ...rest, style, pointerEvents, children });
@@ -1878,6 +1963,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
           agentId: agent.agentId,
           serverId: agent.serverId,
           provider: agent.provider,
+          seq: userMsg.seq,
           rewoundText,
           composerAttachments,
           selectedConfig,
@@ -2403,7 +2489,7 @@ export function installNativeReactOverrides(
             "timing" in props &&
             "supportsTimelineCursor" in props
           ) {
-            const boundary = extractBoundary(props.items, props.startIndex);
+            const boundary = extractBoundary(props.items, props.startIndex, props.timing);
             const inner = orig(type, props);
             return origJsx(
               ForklyBoundaryProvider,
@@ -2463,7 +2549,12 @@ export function installNativeReactOverrides(
                 userSeqByItemId,
                 metricsRefreshKey,
                 isRunning,
-              } = inspectStreamMultiHarness(props.streamItems, ctx.provider, agentStatus);
+              } = inspectStreamMultiHarness(
+                props.streamItems,
+                ctx.provider,
+                agentStatus,
+                props.streamHead,
+              );
               const inner = orig(type, props);
               return origJsx(
                 ForklyAgentProvider,

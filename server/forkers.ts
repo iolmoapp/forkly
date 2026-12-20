@@ -2085,7 +2085,7 @@ export function preserveTimelinePrefix(params: {
         parsed: Record<string, unknown>,
         chunks: readonly string[],
         identityLive: number,
-      ): number => {
+      ): { seqStart: number; seqEnd: number } => {
         const newSeqStart = cursor;
         const newSeqEnd = chunks.length > 0 ? cursor + chunks.length - 1 : cursor;
         cursor = newSeqEnd + 1;
@@ -2111,7 +2111,7 @@ export function preserveTimelinePrefix(params: {
           insertTextStmt.run(targetScopeId, newSeqStart, newSeqStart + i, chunks[i]!);
         }
         insertRangeStmt.run(targetScopeId, newSeqStart, newSeqEnd, newSeqStart);
-        return newSeqStart;
+        return { seqStart: newSeqStart, seqEnd: newSeqEnd };
       };
 
       for (const rec of preRows) {
@@ -2132,7 +2132,7 @@ export function preserveTimelinePrefix(params: {
           (parsed.item as Record<string, unknown>).toSessionId = newSegmentSessionId;
         }
         const chunks = preTextBySeq.get(rec.seq_start) ?? [];
-        const assignedSeq = writeContiguousRow(rec, parsed, chunks, 0);
+        const assigned = writeContiguousRow(rec, parsed, chunks, 0);
         writtenPreRows += 1;
         prependedEndSeq = cursor - 1;
         if (
@@ -2142,10 +2142,11 @@ export function preserveTimelinePrefix(params: {
           trackSeq >= rec.seq_start &&
           trackSeq <= rec.seq_end
         ) {
-          remappedTrackedSeq = assignedSeq;
+          // Paseo exposes `timelineCursor.seq` as `seq_end` (`parsed.seq`), not `seq_start`.
+          remappedTrackedSeq = assigned.seqEnd;
         }
         if (rec.item_type === "provider_switch") {
-          activeSegmentStartSeq = assignedSeq;
+          activeSegmentStartSeq = assigned.seqStart;
         }
       }
 
@@ -2186,6 +2187,174 @@ export function preserveTimelinePrefix(params: {
   } finally {
     db.close();
   }
+}
+
+export interface StoredTimelineRowRef {
+  seqStart: number;
+  seqEnd: number;
+  messageId?: string;
+  timestamp?: string;
+}
+
+export interface StoredAgentTurnIndex {
+  turnNumber: number;
+  user: StoredTimelineRowRef;
+  assistants: StoredTimelineRowRef[];
+  lastTool: StoredTimelineRowRef | null;
+}
+
+/**
+ * Reads the active canonical turn structure of `agentId` directly from `$PASEO_HOME/paseo.db`
+ * so forked/rewound agents can remap Context Start anchors and Turn Metrics archives to exact
+ * post-import `seq_end` values (`timelineCursor.seq`).
+ */
+export function readStoredAgentTurnIndex(agentId: string): {
+  turns: StoredAgentTurnIndex[];
+  rowsBySeqEnd: Map<number, { itemType: string; ref: StoredTimelineRowRef }>;
+} {
+  const empty = { turns: [] as StoredAgentTurnIndex[], rowsBySeqEnd: new Map<number, { itemType: string; ref: StoredTimelineRowRef }>() };
+  const dbPath = path.join(getPaseoHome(), "paseo.db");
+  if (!existsSync(dbPath)) return empty;
+
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+    const scope = db
+      .prepare("SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
+      .get(agentId) as { id?: number } | undefined;
+    if (!scope || typeof scope.id !== "number") return empty;
+
+    const rows = db
+      .prepare(
+        "SELECT seq_start, seq_end, item_type, client_message_id, row " +
+          "FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL ORDER BY seq_start ASC",
+      )
+      .all(scope.id) as Array<{
+      seq_start: number;
+      seq_end: number;
+      item_type: string;
+      client_message_id: string | null;
+      row: string;
+    }>;
+
+    const turns: StoredAgentTurnIndex[] = [];
+    const rowsBySeqEnd = new Map<number, { itemType: string; ref: StoredTimelineRowRef }>();
+    let currentTurn: StoredAgentTurnIndex | null = null;
+    let lastUserDedupKey: string | null = null;
+
+    for (const rec of rows) {
+      let parsed: {
+        rejected?: boolean;
+        timestamp?: string;
+        item?: { messageId?: string; clientMessageId?: string };
+      };
+      try {
+        parsed = JSON.parse(rec.row) as typeof parsed;
+      } catch {
+        continue;
+      }
+      if (parsed.rejected) continue;
+
+      const msgId =
+        typeof parsed.item?.messageId === "string" && parsed.item.messageId
+          ? parsed.item.messageId
+          : undefined;
+      const ts =
+        typeof parsed.timestamp === "string" && parsed.timestamp ? parsed.timestamp : undefined;
+      const ref: StoredTimelineRowRef = {
+        seqStart: rec.seq_start,
+        seqEnd: rec.seq_end,
+        ...(msgId ? { messageId: msgId } : {}),
+        ...(ts ? { timestamp: ts } : {}),
+      };
+      rowsBySeqEnd.set(rec.seq_end, { itemType: rec.item_type, ref });
+
+      if (rec.item_type === "provider_switch") {
+        lastUserDedupKey = null;
+        continue;
+      }
+
+      if (rec.item_type === "user_message") {
+        const clientMsgId =
+          rec.client_message_id ||
+          (typeof parsed.item?.clientMessageId === "string" && parsed.item.clientMessageId
+            ? parsed.item.clientMessageId
+            : null);
+        const dedupKey = clientMsgId ?? msgId ?? null;
+        if (dedupKey && dedupKey === lastUserDedupKey && currentTurn) {
+          currentTurn.user.seqEnd = Math.max(currentTurn.user.seqEnd, rec.seq_end);
+          continue;
+        }
+        currentTurn = {
+          turnNumber: turns.length + 1,
+          user: ref,
+          assistants: [],
+          lastTool: null,
+        };
+        turns.push(currentTurn);
+        lastUserDedupKey = dedupKey;
+        continue;
+      }
+
+      if (!currentTurn) continue;
+      if (rec.item_type === "assistant_message") {
+        currentTurn.assistants.push(ref);
+      } else if (rec.item_type === "tool_call") {
+        currentTurn.lastTool = ref;
+      }
+    }
+
+    return { turns, rowsBySeqEnd };
+  } catch {
+    return empty;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close failure.
+    }
+  }
+}
+
+export function resolveRemappedAnchorInStoredTimeline(params: {
+  targetIndex: ReturnType<typeof readStoredAgentTurnIndex>;
+  kind: "user" | "assistant";
+  turnNumber: number;
+  assistantOrdinalFromEnd: number;
+  preferredSeqEnd?: number | null;
+}): { seq: number; messageId?: string } | null {
+  const { targetIndex, kind, turnNumber, assistantOrdinalFromEnd, preferredSeqEnd } = params;
+  const expectedItemType = kind === "user" ? "user_message" : "assistant_message";
+
+  if (typeof preferredSeqEnd === "number" && preferredSeqEnd > 0) {
+    const exact = targetIndex.rowsBySeqEnd.get(preferredSeqEnd);
+    if (exact && exact.itemType === expectedItemType) {
+      return {
+        seq: exact.ref.seqEnd,
+        ...(exact.ref.messageId ? { messageId: exact.ref.messageId } : {}),
+      };
+    }
+  }
+
+  if (turnNumber >= 1 && turnNumber <= targetIndex.turns.length) {
+    const turn = targetIndex.turns[turnNumber - 1]!;
+    if (kind === "user") {
+      return {
+        seq: turn.user.seqEnd,
+        ...(turn.user.messageId ? { messageId: turn.user.messageId } : {}),
+      };
+    }
+    if (turn.assistants.length > 0) {
+      const clampedFromEnd = Math.max(0, Math.min(turn.assistants.length - 1, assistantOrdinalFromEnd));
+      const row = turn.assistants[turn.assistants.length - 1 - clampedFromEnd]!;
+      return {
+        seq: row.seqEnd,
+        ...(row.messageId ? { messageId: row.messageId } : {}),
+      };
+    }
+  }
+
+  return null;
 }
 
 // ============================================================================

@@ -3,6 +3,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   isSupportedProvider,
   type applyContextWindowRpc,
+  type ContextAnchor,
   type finalizeRewindRpc,
   type forkAtTurnRpc,
   type forkFromUserMessageRpc,
@@ -22,10 +23,12 @@ import {
 import {
   applyContextWindowForAgent,
   buildContextPromptFromEntries,
+  computeNeedsSync,
   deleteAgentContextState,
   getAgentContextState,
   getStoredContextRecord,
   inheritContextStateOnFork,
+  resolveAnchorStartIndex,
   saveSyntheticContextStateForFork,
   setAgentContextAnchor,
 } from "./context-window";
@@ -44,7 +47,9 @@ import {
   patchStoredAgentTimestamps,
   preserveTimelinePrefix,
   readSourceTurnPromptMetadata,
+  readStoredAgentTurnIndex,
   renameOpenCodeSessionBestEffort,
+  resolveRemappedAnchorInStoredTimeline,
   restoreTimelineUserAttachments,
   splitFlattenedTextAttachments,
   type AgentPersistenceLike,
@@ -58,6 +63,8 @@ import {
   collectAgentContextWindowData,
   collectAgentTurnMetrics,
   collectDraftContextWindowData,
+  deleteAgentTurnMetricsArchive,
+  inheritTurnMetricsArchiveOnFork,
   refreshFallbackUsageReport,
   type AgentLastUsageLike,
   type TimelineTurnTarget,
@@ -1089,6 +1096,116 @@ async function createCleanBranchAgent(params: {
   });
 }
 
+interface LocatedAnchorPosition {
+  anchor: ContextAnchor;
+  seqStart: number;
+  seqEnd: number;
+  turnNumber: number;
+  assistantOrdinalFromEnd: number;
+}
+
+/**
+ * Checks whether the source chat's selected Context Start anchor falls within the kept history
+ * (`1..keptEndSeq`) and returns its 1-based logical turn number and within-turn position so it
+ * can be remapped onto any freshly imported or prefix-preserved branch timeline.
+ */
+function locateSelectedAnchorPosition(
+  entries: readonly TimelineEntryLike[],
+  anchor: ContextAnchor | null | undefined,
+  keptEndSeq: number,
+): LocatedAnchorPosition | null {
+  if (!anchor || keptEndSeq <= 0 || entries.length === 0) return null;
+  let anchorIdx = -1;
+  try {
+    anchorIdx = resolveAnchorStartIndex(entries, anchor);
+  } catch {
+    return null;
+  }
+  if (anchorIdx < 0 || anchorIdx >= entries.length) return null;
+  const anchorEntry = entries[anchorIdx]!;
+  const seqStart = anchorEntry.seqStart ?? anchorEntry.seqEnd ?? anchor.seq ?? 0;
+  const seqEnd = anchorEntry.seqEnd ?? anchorEntry.seqStart ?? anchor.seq ?? 0;
+  if (seqStart <= 0 || seqStart > keptEndSeq) return null;
+
+  let currentTurn = 0;
+  let anchorTurn = 0;
+  let lastDedupKey: string | null = null;
+  const turnAssistantIndices = new Map<number, number[]>();
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i]!;
+    if ((e.seqStart ?? 0) > keptEndSeq) break;
+    if (e.item.type === "provider_switch") {
+      lastDedupKey = null;
+      continue;
+    }
+    if (e.rejected) continue;
+    if (e.item.type === "user_message") {
+      const dedupKey =
+        (typeof e.item.clientMessageId === "string" && e.item.clientMessageId) ||
+        (typeof e.item.messageId === "string" && e.item.messageId) ||
+        null;
+      if (!(dedupKey && dedupKey === lastDedupKey)) {
+        currentTurn += 1;
+        lastDedupKey = dedupKey;
+      }
+      if (i === anchorIdx) anchorTurn = currentTurn;
+      continue;
+    }
+    if (e.item.type === "assistant_message" && currentTurn > 0) {
+      const list = turnAssistantIndices.get(currentTurn) ?? [];
+      list.push(i);
+      turnAssistantIndices.set(currentTurn, list);
+      if (i === anchorIdx) anchorTurn = currentTurn;
+    }
+  }
+
+  let assistantOrdinalFromEnd = 0;
+  if (anchor.kind === "assistant" && anchorTurn > 0) {
+    const list = turnAssistantIndices.get(anchorTurn) ?? [];
+    const pos = list.indexOf(anchorIdx);
+    if (pos !== -1) {
+      assistantOrdinalFromEnd = list.length - 1 - pos;
+    }
+  }
+
+  return {
+    anchor,
+    seqStart,
+    seqEnd,
+    turnNumber: anchorTurn,
+    assistantOrdinalFromEnd,
+  };
+}
+
+function inheritArchivedTurnMetricsToBranch(
+  sourceAgentId: string,
+  targetAgentId: string,
+  keptTurns: number,
+  targetIndex: ReturnType<typeof readStoredAgentTurnIndex>,
+): void {
+  if (keptTurns <= 0 || targetIndex.turns.length === 0) return;
+  const boundaries = targetIndex.turns
+    .filter((t) => t.turnNumber <= keptTurns)
+    .map((t) => {
+      const boundary =
+        t.assistants.length > 0 ? t.assistants[t.assistants.length - 1]! : t.lastTool;
+      const userMs = t.user.timestamp ? Date.parse(t.user.timestamp) : Number.NaN;
+      return {
+        turnNumber: t.turnNumber,
+        ...(boundary ? { boundarySeq: boundary.seqEnd, boundarySeqStart: boundary.seqStart } : {}),
+        ...(boundary?.timestamp ? { boundaryTimestamp: boundary.timestamp } : {}),
+        userTimestampMs: Number.isFinite(userMs) ? userMs : null,
+      };
+    });
+  inheritTurnMetricsArchiveOnFork({
+    sourceAgentId,
+    targetAgentId,
+    keptTurns,
+    targetTurnBoundaries: boundaries,
+  });
+}
+
 /**
  * Forks a single resolved segment up to `targetGlobalTurn` while preserving full `paseo.db`
  * chat history and Context Start state across pre-reset, post-reset, and multi-reset sessions.
@@ -1128,6 +1245,12 @@ async function forkSegmentAtTurn(params: {
 
   const ctxRecord = getStoredContextRecord(parent.id);
   const targetTurn = logicalTurns[targetGlobalTurn - 1];
+  const targetTurnFullEndSeq = computeTurnFullEndSeq(entries, logicalTurns, targetGlobalTurn);
+  const anchorPos = locateSelectedAnchorPosition(
+    entries,
+    ctxRecord?.selectedAnchor,
+    targetTurnFullEndSeq,
+  );
   const resetOnSegment = Boolean(
     ctxRecord &&
       ctxRecord.appliedAtSeq > 0 &&
@@ -1144,6 +1267,15 @@ async function forkSegmentAtTurn(params: {
       targetTurn?.seqStart !== undefined &&
       targetTurn.seqStart <= ctxRecord!.appliedAtSeq,
   );
+
+  // Snapshot source rich Turn stats into archive before branching so synthetic/pre-reset branches inherit them.
+  const sourceTargets = buildTimelineTurnTargets(entries, logicalTurns, segments);
+  await collectAgentTurnMetrics({
+    agentId: parent.id,
+    cwd: parent.cwd,
+    segments,
+    timelineTurns: sourceTargets,
+  }).catch(() => undefined);
 
   let preResetSegmentTurns = 0;
   if (isPostReset) {
@@ -1208,13 +1340,7 @@ async function forkSegmentAtTurn(params: {
   if (needsSyntheticFallback || !forkResult) {
     // Target turn predates the latest Context Start reset and is not covered by the one-time
     // native backup: copy the full Paseo timeline prefix `1..targetTurn` and seed active context.
-    const targetTurnFullEndSeq = computeTurnFullEndSeq(entries, logicalTurns, targetGlobalTurn);
-    const anchorInRange =
-      ctxRecord?.selectedAnchor &&
-      ctxRecord.selectedAnchor.seq !== undefined &&
-      ctxRecord.selectedAnchor.seq <= targetTurnFullEndSeq
-        ? ctxRecord.selectedAnchor
-        : null;
+    const anchorInRange = anchorPos?.anchor ?? null;
     const entriesUpToTarget = entries.filter((e) => (e.seqStart ?? 0) <= targetTurnFullEndSeq);
 
     const newAgentId = await createCleanBranchAgent({
@@ -1233,8 +1359,19 @@ async function forkSegmentAtTurn(params: {
       targetAgentId: newAgentId,
       prefixEndSeq: targetTurnFullEndSeq,
       switchSeq: null,
-      trackSeq: anchorInRange?.seq ?? null,
+      trackSeq: anchorPos ? anchorPos.seqEnd : null,
     });
+
+    const targetIndex = readStoredAgentTurnIndex(newAgentId);
+    const remapped = anchorPos
+      ? resolveRemappedAnchorInStoredTimeline({
+          targetIndex,
+          kind: anchorPos.anchor.kind,
+          turnNumber: anchorPos.turnNumber,
+          assistantOrdinalFromEnd: anchorPos.assistantOrdinalFromEnd,
+          preferredSeqEnd: prefixRes?.remappedTrackedSeq,
+        })
+      : null;
 
     const { prompt: baseContextPrompt } = buildContextPromptFromEntries({
       entries: entriesUpToTarget,
@@ -1247,9 +1384,11 @@ async function forkSegmentAtTurn(params: {
       selectedAnchor: anchorInRange,
       appliedAtSeq: prefixRes?.prependedEndSeq ?? 0,
       baseContextPrompt,
-      remappedAnchorSeq: prefixRes?.remappedTrackedSeq ?? null,
+      remappedAnchorSeq: remapped?.seq ?? prefixRes?.remappedTrackedSeq ?? null,
+      ...(remapped?.messageId ? { remappedAnchorMessageId: remapped.messageId } : {}),
     });
 
+    inheritArchivedTurnMetricsToBranch(parent.id, newAgentId, targetGlobalTurn, targetIndex);
     return { agentId: newAgentId, stagedProviderSwitch: null };
   }
 
@@ -1261,7 +1400,8 @@ async function forkSegmentAtTurn(params: {
   const prefixEndSeq = isPostReset
     ? Math.max(segment.switchSeq ?? 0, ctxRecord!.appliedAtSeq)
     : (segment.switchSeq ?? 0);
-  const trackAnchorSeq = isPostReset ? (ctxRecord?.selectedAnchor?.seq ?? null) : null;
+  const trackAnchorSeq =
+    prefixEndSeq > 0 && anchorPos && anchorPos.seqStart <= prefixEndSeq ? anchorPos.seqEnd : null;
 
   const imported = await importAndMirrorAgent({
     provider: segment.provider,
@@ -1293,18 +1433,33 @@ async function forkSegmentAtTurn(params: {
     ),
   });
 
+  const targetIndex = readStoredAgentTurnIndex(imported.agentId);
+  const remapped = anchorPos
+    ? resolveRemappedAnchorInStoredTimeline({
+        targetIndex,
+        kind: anchorPos.anchor.kind,
+        turnNumber: anchorPos.turnNumber,
+        assistantOrdinalFromEnd: anchorPos.assistantOrdinalFromEnd,
+        preferredSeqEnd: imported.remappedTrackedSeq,
+      })
+    : null;
+
   inheritContextStateOnFork({
     sourceAgentId: parent.id,
     newAgentId: imported.agentId,
-    cutoffMaxSeq: targetTurn?.seqEnd,
+    isPostReset,
+    anchorInRange: Boolean(anchorPos),
+    remappedAnchorSeq: remapped?.seq ?? imported.remappedTrackedSeq,
+    ...(remapped?.messageId ? { remappedAnchorMessageId: remapped.messageId } : {}),
     ...(isPostReset
       ? {
           remappedAppliedAtSeq: imported.prependedEndSeq,
           newRawSessionId: imported.newRawSessionId,
-          remappedAnchorSeq: imported.remappedTrackedSeq,
         }
       : {}),
   });
+
+  inheritArchivedTurnMetricsToBranch(parent.id, imported.agentId, targetGlobalTurn, targetIndex);
 
   if (isPostReset) {
     await inheritPreResetBackup({
@@ -1605,6 +1760,7 @@ export async function finalizeRewind(
   pendingRewindDeletions.delete(sourceAgentId);
   await withLocalDaemon((daemon) => daemon.deleteAgent(sourceAgentId));
   deleteAgentContextState(sourceAgentId);
+  deleteAgentTurnMetricsArchive(sourceAgentId);
   return { deleted: true };
 }
 
@@ -1638,10 +1794,25 @@ export async function applyContextWindow(
   { agentId, stagedProviderSwitch }: RpcInput<typeof applyContextWindowRpc>,
   { paseo }: PluginHandlerContext,
 ) {
-  const [agent, entries] = await Promise.all([
+  const [agent, entries, previousSessions] = await Promise.all([
     fetchAuthoritativeAgent(agentId),
     fetchCanonicalTimeline(paseo, agentId),
+    loadStoredAgentPreviousSessions(agentId),
   ]);
+  // Snapshot rich Turn stats before resetting the live provider session so multi-reset chats never lose stats.
+  if (computeNeedsSync(getStoredContextRecord(agentId))) {
+    const segments = buildHarnessSegments(entries, agent, previousSessions);
+    if (segments.some((seg) => isSupportedProvider(seg.provider))) {
+      const logicalTurns = extractLogicalUserTurns(entries);
+      const timelineTurns = buildTimelineTurnTargets(entries, logicalTurns, segments);
+      await collectAgentTurnMetrics({
+        agentId,
+        cwd: agent.cwd,
+        segments,
+        timelineTurns,
+      }).catch(() => undefined);
+    }
+  }
   return applyContextWindowForAgent({
     agentId,
     agent,
