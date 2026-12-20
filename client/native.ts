@@ -35,6 +35,7 @@ import {
 import {
   ForklyColdDraftContextMeter,
   ForklyFallbackUsageSection,
+  useLivePluginTheme,
 } from "./context-usage-card";
 import type { HostToastLike, NativeForkClickTarget } from "./web";
 
@@ -87,6 +88,7 @@ export interface NativeRewindRequest {
   serverId?: string;
   workspaceId?: string;
   provider: string;
+  seq?: number;
   messageId?: string;
   timestamp: number;
   rewoundText: string;
@@ -107,6 +109,7 @@ export interface AfterNativeRewindInfo {
 interface RegisteredForkHandler {
   getOwnServerId: () => string | null;
   onFork: (target: NativeForkClickTarget) => Promise<void>;
+  onForkUserMessage?: (request: NativeRewindRequest) => Promise<void>;
   onRewind: (request: NativeRewindRequest) => Promise<void>;
   onAfterNativeRewind?: (info: AfterNativeRewindInfo) => Promise<void>;
   onLoadContextState?: (agentId: string) => Promise<AgentContextAnchorState>;
@@ -148,7 +151,7 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v9");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v10");
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -1176,6 +1179,73 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     });
   }
 
+  function ForklyUserForkButton() {
+    const agent = useContext(AgentCtx);
+    const userMsg = useContext(UserMsgCtx);
+    const theme = useLivePluginTheme();
+    const [hovered, setHovered] = useState(false);
+    const [busy, setBusy] = useState(false);
+
+    const handler =
+      agent && agent.hasSupportedSegment && userMsg
+        ? pickHandler(state.handlers, agent.serverId)
+        : null;
+
+    const handlePress = useCallback(() => {
+      if (!handler?.onForkUserMessage || !agent || !userMsg || busy) return;
+      setBusy(true);
+      const selectedConfig = getLiveSelectedConfig(agent.agentId);
+      const composerAttachments = buildComposerAttachments(userMsg.images, userMsg.attachments);
+      void handler
+        .onForkUserMessage({
+          agentId: agent.agentId,
+          serverId: agent.serverId,
+          workspaceId: agent.workspaceId,
+          provider: agent.provider,
+          seq: userMsg.seq,
+          messageId: userMsg.messageId,
+          timestamp: userMsg.timestamp,
+          rewoundText: userMsg.message,
+          composerAttachments,
+          selectedConfig,
+          toast: agent.toast,
+        })
+        .catch(() => undefined)
+        .finally(() => setBusy(false));
+    }, [handler, agent, userMsg, busy]);
+
+    if (!handler?.onForkUserMessage || !agent || !userMsg) return null;
+
+    const label = "Fork & edit from here";
+    const iconColor = hovered ? theme.colors.foreground : theme.colors.foregroundMuted;
+
+    return origJsx(Pressable, {
+      onPress: handlePress,
+      onHoverIn: () => setHovered(true),
+      onHoverOut: () => setHovered(false),
+      disabled: busy,
+      accessibilityRole: "button",
+      accessibilityLabel: label,
+      hitSlop: 4,
+      testID: "forkly-fork-user-button",
+      ...(Platform.OS === "web" ? { title: label } : {}),
+      style: {
+        width: 24,
+        height: 24,
+        borderRadius: 6,
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: busy ? 0.4 : 1,
+        backgroundColor: hovered ? "rgba(161, 161, 170, 0.14)" : "transparent",
+      },
+      children: origJsx(Icon, {
+        name: "Split",
+        size: 14,
+        color: iconColor,
+      }),
+    });
+  }
+
   function hasForklyContextButton(node: unknown, depth = 0): boolean {
     if (!node || depth > 4) return false;
     if (Array.isArray(node)) {
@@ -1183,7 +1253,12 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     }
     if (typeof node === "object") {
       const el = node as { type?: unknown; key?: unknown; props?: { children?: unknown } };
-      if (el.type === ForklyContextToggleButton || el.key === "forkly-ctx-user") {
+      if (
+        el.type === ForklyContextToggleButton ||
+        el.key === "forkly-ctx-user" ||
+        el.type === ForklyUserForkButton ||
+        el.key === "forkly-fork-user"
+      ) {
         return true;
       }
       if (el.props?.children !== undefined) {
@@ -1213,13 +1288,14 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     }
 
     const childArr = Array.isArray(children) ? [...children] : children ? [children] : [];
+    const userForkBtn = origJsx(ForklyUserForkButton, {}, "forkly-fork-user");
     const contextBtn = origJsx(
       ForklyContextToggleButton,
       { kind: "user" },
       "forkly-ctx-user",
     );
 
-    // Order user trailing row so Copy is the first button to the left: [timestamp, Copy, Rewind, Context Start].
+    // Order user trailing row: [timestamp, Copy, Rewind, Fork, Context Start].
     let timestampEl: unknown = null;
     let copyEl: unknown = null;
     const otherEls: unknown[] = [];
@@ -1242,13 +1318,15 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       otherEls.push(child);
     }
 
-    const willRenderContextBtn = Boolean(
-      agent && agent.hasSupportedSegment && anchor && pickHandler(state.handlers, agent.serverId),
-    );
-    const hasTrailingButtonsAfterCopy = otherEls.length > 0 || willRenderContextBtn;
+    const activeHandler =
+      agent && agent.hasSupportedSegment ? pickHandler(state.handlers, agent.serverId) : null;
+    const willRenderForkBtn = Boolean(activeHandler?.onForkUserMessage && userMsg);
+    const willRenderContextBtn = Boolean(activeHandler && anchor);
+    const hasTrailingButtonsAfterCopy =
+      otherEls.length > 0 || willRenderForkBtn || willRenderContextBtn;
     if (hasTrailingButtonsAfterCopy && isValidElement(copyEl)) {
       const copyProps = copyEl.props as { containerStyle?: unknown };
-      // Clear Paseo's negative right-edge margin when Copy sits left of Rewind and Context Start.
+      // Clear Paseo's negative right-edge margin when Copy sits left of Rewind, Fork, and Context Start.
       copyEl = cloneElement(copyEl as ReactElement<Record<string, unknown>>, {
         containerStyle: [copyProps.containerStyle, { marginRight: 0 }],
       });
@@ -1258,6 +1336,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     if (timestampEl) reordered.push(timestampEl);
     if (copyEl) reordered.push(copyEl);
     for (const other of otherEls) reordered.push(other);
+    reordered.push(userForkBtn);
     reordered.push(contextBtn);
 
     return origJsx(OrigType, {
@@ -1762,6 +1841,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
             serverId: agent.serverId,
             workspaceId: agent.workspaceId,
             provider: agent.provider,
+            seq: userMsg.seq,
             messageId: userMsg.messageId,
             timestamp: userMsg.timestamp,
             rewoundText,

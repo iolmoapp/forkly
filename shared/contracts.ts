@@ -73,26 +73,38 @@ export const forkAtTurnRpc = defineRpc({
   }),
 });
 
+const userMessageBranchInputSchema = z.object({
+  agentId: z.string().min(1),
+  seq: z.number().int().nonnegative().optional(),
+  messageId: z.string().optional(),
+  timestamp: z.number().optional(),
+  rewoundText: z.string(),
+  selectedConfig: selectedAgentConfigSchema.optional(),
+});
+
+const userMessageBranchOutputSchema = z.object({
+  agentId: z.string(),
+  workspaceId: z.string().nullable(),
+  keptTurns: z.number().int().nonnegative(),
+  totalTurns: z.number().int().positive(),
+  rewoundTurn: z.number().int().positive(),
+  rewoundText: z.string(),
+  rewoundImages: z.array(z.record(z.string(), z.unknown())).optional(),
+  rewoundAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
+  stagedProviderSwitch: stagedProviderSwitchSchema.nullable().optional(),
+  title: z.string().optional(),
+});
+
 export const rewindToMessageRpc = defineRpc({
   name: "fork.rewind",
-  input: z.object({
-    agentId: z.string().min(1),
-    messageId: z.string().optional(),
-    timestamp: z.number().optional(),
-    rewoundText: z.string(),
-    selectedConfig: selectedAgentConfigSchema.optional(),
-  }),
-  output: z.object({
-    agentId: z.string(),
-    workspaceId: z.string().nullable(),
-    keptTurns: z.number().int().nonnegative(),
-    totalTurns: z.number().int().positive(),
-    rewoundTurn: z.number().int().positive(),
-    rewoundText: z.string(),
-    rewoundImages: z.array(z.record(z.string(), z.unknown())).optional(),
-    rewoundAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
-    stagedProviderSwitch: stagedProviderSwitchSchema.nullable().optional(),
-  }),
+  input: userMessageBranchInputSchema,
+  output: userMessageBranchOutputSchema,
+});
+
+export const forkFromUserMessageRpc = defineRpc({
+  name: "fork.create_from_user",
+  input: userMessageBranchInputSchema,
+  output: userMessageBranchOutputSchema,
 });
 
 export const finalizeRewindRpc = defineRpc({

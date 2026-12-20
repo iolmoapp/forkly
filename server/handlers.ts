@@ -5,6 +5,7 @@ import {
   type applyContextWindowRpc,
   type finalizeRewindRpc,
   type forkAtTurnRpc,
+  type forkFromUserMessageRpc,
   type getContextStateRpc,
   type getContextWindowDataRpc,
   type getDraftContextWindowDataRpc,
@@ -642,21 +643,34 @@ function resolveBoundaryCutoffTurn(
   return undefined;
 }
 
-/** Locates the exact 1-based logical user turn matching a user message's id, timestamp, and text. */
+/** Locates the exact 1-based logical user turn matching a user message's id, seq, timestamp, and text. */
 function findUserTurnEntry(
   entries: readonly TimelineEntryLike[],
-  query: { messageId?: string; timestamp?: number; rewoundText: string },
+  query: { seq?: number; messageId?: string; timestamp?: number; rewoundText: string },
+  precomputedTurns?: readonly LogicalUserTurn[],
 ): { turnIndex: number; totalTurns: number; turn: LogicalUserTurn } {
-  const userTurns = extractLogicalUserTurns(entries);
+  const userTurns = precomputedTurns ?? extractLogicalUserTurns(entries);
   const totalTurns = userTurns.length;
   if (totalTurns === 0) {
-    throw new Error("This chat has no user messages to rewind.");
+    throw new Error("This chat has no user messages.");
   }
 
   if (query.messageId) {
     const byId = userTurns.findIndex((t) => t.messageIds.includes(query.messageId!));
     if (byId !== -1) {
       return { turnIndex: byId + 1, totalTurns, turn: userTurns[byId]! };
+    }
+  }
+
+  if (typeof query.seq === "number" && Number.isFinite(query.seq)) {
+    const bySeq = userTurns.findIndex(
+      (t) =>
+        t.seqStart !== undefined &&
+        query.seq! >= t.seqStart &&
+        query.seq! <= (t.seqEnd ?? t.seqStart),
+    );
+    if (bySeq !== -1) {
+      return { turnIndex: bySeq + 1, totalTurns, turn: userTurns[bySeq]! };
     }
   }
 
@@ -943,17 +957,31 @@ async function importAndMirrorAgent(params: {
   });
 }
 
-async function createCleanRewoundAgent(params: {
+function formatForkTitle(
+  parentTitle: string | null | undefined,
+  turnNumber: number,
+  customTitle?: string,
+): string {
+  const trimmed = customTitle?.trim();
+  if (trimmed) return trimmed;
+  const baseName = (parentTitle?.trim() || "Chat")
+    .replace(/\s*\(fork(?:\s+#\d+)?\)$/i, "")
+    .replace(/\s+#\d+$/, "");
+  return `${baseName} #${turnNumber}`;
+}
+
+async function createCleanBranchAgent(params: {
   selection: ResolvedLiveSelection;
   cwd: string;
   workspaceId: string | null | undefined;
   title: string | null | undefined;
   parentId: string;
+  labelKey: string;
   inheritedTimestamps?: InheritedTimestamps;
 }): Promise<string> {
   return withLocalDaemon(async (daemon) => {
     const baseLabels: Record<string, string> = {
-      "forkly.rewound-from-agent-id": params.parentId,
+      [params.labelKey]: params.parentId,
       ...(params.inheritedTimestamps?.sourceCreatedAt
         ? { "forkly.sourceCreatedAt": params.inheritedTimestamps.sourceCreatedAt }
         : {}),
@@ -1117,10 +1145,7 @@ export async function forkAtTurn(
     cutoffHint,
   );
 
-  const baseName = (parent.title?.trim() || "Chat")
-    .replace(/\s*\(fork(?:\s+#\d+)?\)$/i, "")
-    .replace(/\s+#\d+$/, "");
-  const forkTitle = title?.trim() || `${baseName} #${resolvedCutoff}`;
+  const forkTitle = formatForkTitle(parent.title, resolvedCutoff, title);
 
   if (segment.provider === "opencode") {
     await renameOpenCodeSessionBestEffort(forkResult.importSessionId, forkTitle);
@@ -1176,35 +1201,61 @@ export async function forkAtTurn(
   };
 }
 
-export async function rewindToMessage(
-  { agentId, messageId, timestamp, rewoundText, selectedConfig }: RpcInput<typeof rewindToMessageRpc>,
-  { paseo }: PluginHandlerContext,
-) {
-  const parent = await fetchAuthoritativeAgent(agentId);
-  const liveSelection = resolveLiveSelection(parent, selectedConfig);
-
-  // Stop any active turn so the provider session file is quiescent before cloning.
-  if (parent.status === "running") {
-    await withLocalDaemon((daemon) => daemon.cancelAgent(parent.id)).catch(() => undefined);
-  }
-
-  const [entries, previousSessions] = await Promise.all([
-    fetchCanonicalTimeline(paseo, agentId),
-    loadStoredAgentPreviousSessions(agentId),
-  ]);
-  const logicalTurns = extractLogicalUserTurns(entries);
-  const { turnIndex: rewoundTurn, totalTurns, turn: matchedTurn } = findUserTurnEntry(entries, {
+async function branchBeforeUserMessage(
+  {
+    agentId,
+    seq,
     messageId,
     timestamp,
     rewoundText,
-  });
+    selectedConfig,
+  }: RpcInput<typeof rewindToMessageRpc>,
+  { paseo }: PluginHandlerContext,
+  mode: "rewind" | "fork",
+) {
+  const isFork = mode === "fork";
+  let parent: AuthoritativeAgentLike;
+  let entries: TimelineEntryLike[];
+  let previousSessions: AgentPersistenceLike[];
 
-  const promptMetaBySeq = readSourceTurnPromptMetadata(agentId);
-  const matchedPromptMeta =
-    matchedTurn.seqStart !== undefined ? promptMetaBySeq.get(matchedTurn.seqStart) : undefined;
+  if (isFork) {
+    // Forking leaves the source chat untouched, so fetch agent state, timeline, and session history in parallel.
+    [parent, entries, previousSessions] = await Promise.all([
+      fetchAuthoritativeAgent(agentId),
+      fetchCanonicalTimeline(paseo, agentId),
+      loadStoredAgentPreviousSessions(agentId),
+    ]);
+  } else {
+    parent = await fetchAuthoritativeAgent(agentId);
+    // Stop any active turn so the provider session file is quiescent before replacing the source chat.
+    if (parent.status === "running") {
+      await withLocalDaemon((daemon) => daemon.cancelAgent(parent.id)).catch(() => undefined);
+    }
+    [entries, previousSessions] = await Promise.all([
+      fetchCanonicalTimeline(paseo, agentId),
+      loadStoredAgentPreviousSessions(agentId),
+    ]);
+  }
+
+  const liveSelection = resolveLiveSelection(parent, selectedConfig);
+  const logicalTurns = extractLogicalUserTurns(entries);
+  const { turnIndex: rewoundTurn, totalTurns, turn: matchedTurn } = findUserTurnEntry(
+    entries,
+    { seq, messageId, timestamp, rewoundText },
+    logicalTurns,
+  );
+
+  const keepTurns = rewoundTurn - 1;
   const rewoundImages = matchedTurn.images;
   const rewoundAttachments = [...matchedTurn.attachments];
   let effectiveRewoundText = rewoundText || matchedTurn.text || "";
+
+  const promptMetaBySeq =
+    keepTurns > 0 || rewoundAttachments.length === 0
+      ? readSourceTurnPromptMetadata(agentId)
+      : new Map<number, SourceTurnPromptMeta>();
+  const matchedPromptMeta =
+    matchedTurn.seqStart !== undefined ? promptMetaBySeq.get(matchedTurn.seqStart) : undefined;
 
   if (rewoundAttachments.length === 0) {
     const recoveredFromProvider = extractAppendedTextAttachments(
@@ -1223,18 +1274,20 @@ export async function rewindToMessage(
   }
 
   const inheritedTimestamps = extractInheritedTimestamps(parent);
-  const keepTurns = rewoundTurn - 1;
+  const targetTitle = isFork ? formatForkTitle(parent.title, rewoundTurn) : parent.title;
+  const labelKey = isFork ? "forkly.source-agent-id" : "forkly.rewound-from-agent-id";
   let newAgentId: string;
   let stagedProviderSwitch: StagedProviderSwitch | null = null;
 
   if (keepTurns === 0) {
-    // Rewinding before message #1 starts a clean idle chat directly on the currently selected harness & settings.
-    newAgentId = await createCleanRewoundAgent({
+    // Branching before message #1 starts a clean idle chat directly on the currently selected harness & settings.
+    newAgentId = await createCleanBranchAgent({
       selection: liveSelection,
       cwd: parent.cwd,
       workspaceId: parent.workspaceId,
-      title: parent.title,
+      title: targetTitle,
       parentId: parent.id,
+      labelKey,
       inheritedTimestamps,
     });
   } else {
@@ -1242,7 +1295,7 @@ export async function rewindToMessage(
     const { segment, segmentIndex, localTurn } = resolveSegmentForGlobalTurn(segments, keepTurns);
     if (!isSupportedProvider(segment.provider)) {
       throw new Error(
-        `Cannot rewind before message #${rewoundTurn}: prior turn #${keepTurns} belongs to unsupported provider "${segment.provider}".`,
+        `Cannot ${isFork ? "fork" : "rewind"} before message #${rewoundTurn}: prior turn #${keepTurns} belongs to unsupported provider "${segment.provider}".`,
       );
     }
     if (!segment.rawSessionId) {
@@ -1258,8 +1311,8 @@ export async function rewindToMessage(
       localTurn,
       cutoffHint,
     );
-    if (segment.provider === "opencode" && parent.title) {
-      await renameOpenCodeSessionBestEffort(forkResult.importSessionId, parent.title);
+    if (segment.provider === "opencode" && targetTitle) {
+      await renameOpenCodeSessionBestEffort(forkResult.importSessionId, targetTitle);
     }
 
     const priorPreviousSessions = selectPriorPreviousSessions(
@@ -1275,8 +1328,8 @@ export async function rewindToMessage(
       workspaceId: parent.workspaceId,
       parentId: parent.id,
       mirrorSettings: sameAsLiveHarness ? liveSelection : null,
-      title: parent.title,
-      labelKey: "forkly.rewound-from-agent-id",
+      title: targetTitle,
+      labelKey,
       inheritedTimestamps,
       ...(segment.switchSeq !== null
         ? { preserveHistoryFrom: { sourceAgentId: parent.id, switchSeq: segment.switchSeq } }
@@ -1298,7 +1351,9 @@ export async function rewindToMessage(
     }
   }
 
-  registerRewindDeletion(parent.id);
+  if (!isFork) {
+    registerRewindDeletion(parent.id);
+  }
 
   return {
     agentId: newAgentId,
@@ -1310,7 +1365,22 @@ export async function rewindToMessage(
     ...(rewoundImages.length > 0 ? { rewoundImages } : {}),
     ...(rewoundAttachments.length > 0 ? { rewoundAttachments } : {}),
     stagedProviderSwitch,
+    ...(targetTitle ? { title: targetTitle } : {}),
   };
+}
+
+export async function rewindToMessage(
+  input: RpcInput<typeof rewindToMessageRpc>,
+  ctx: PluginHandlerContext,
+) {
+  return branchBeforeUserMessage(input, ctx, "rewind");
+}
+
+export async function forkFromUserMessage(
+  input: RpcInput<typeof forkFromUserMessageRpc>,
+  ctx: PluginHandlerContext,
+) {
+  return branchBeforeUserMessage(input, ctx, "fork");
 }
 
 export async function finalizeRewind(

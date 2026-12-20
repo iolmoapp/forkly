@@ -8,6 +8,7 @@ import {
   applyContextWindow,
   finalizeRewind,
   forkAtTurn,
+  forkFromUserMessage,
   getContextState,
   getContextWindowData,
   getDraftContextWindowData,
@@ -22,6 +23,7 @@ import {
   applyContextWindowRpc,
   finalizeRewindRpc,
   forkAtTurnRpc,
+  forkFromUserMessageRpc,
   getContextStateRpc,
   getContextWindowDataRpc,
   getDraftContextWindowDataRpc,
@@ -37,6 +39,7 @@ import {
 export default function contribute(server: PluginServerContext) {
   server.handle(listTurnsRpc, listTurns);
   server.handle(forkAtTurnRpc, forkAtTurn);
+  server.handle(forkFromUserMessageRpc, forkFromUserMessage);
   server.handle(rewindToMessageRpc, rewindToMessage);
   server.handle(finalizeRewindRpc, finalizeRewind);
   server.handle(syncSettingsRpc, syncSettings);

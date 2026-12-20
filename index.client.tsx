@@ -21,6 +21,7 @@ import {
   applyContextWindowRpc,
   finalizeRewindRpc,
   forkAtTurnRpc,
+  forkFromUserMessageRpc,
   getContextStateRpc,
   getContextWindowDataRpc,
   getDraftContextWindowDataRpc,
@@ -114,6 +115,66 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
+  const handleForkUserMessage = async (req: NativeRewindRequest) => {
+    const forkKey = `user:${req.agentId}:${req.seq ?? req.messageId ?? req.timestamp}`;
+    if (inFlightForkKeys.has(forkKey)) return;
+    inFlightForkKeys.add(forkKey);
+    try {
+      const selectedConfig = req.selectedConfig ?? getLiveSelectedConfig(req.agentId);
+      const res = await client.rpc(forkFromUserMessageRpc, {
+        agentId: req.agentId,
+        ...(req.seq !== undefined ? { seq: req.seq } : {}),
+        ...(req.messageId ? { messageId: req.messageId } : {}),
+        timestamp: req.timestamp,
+        rewoundText: req.rewoundText,
+        ...(selectedConfig ? { selectedConfig } : {}),
+      });
+
+      const resolvedWorkspaceId = res.workspaceId ?? req.workspaceId ?? null;
+      if (resolvedWorkspaceId) {
+        try {
+          client.workspaceLayout(resolvedWorkspaceId).open({
+            panelId: "paseo/agent",
+            params: { agentId: res.agentId },
+          });
+        } catch {
+          // New agent still appears in workspace list.
+        }
+      }
+
+      const serverAttachments = buildComposerAttachments(
+        res.rewoundImages,
+        res.rewoundAttachments,
+      );
+      const restoredAttachments =
+        req.composerAttachments.length > 0 ? req.composerAttachments : serverAttachments;
+
+      restoreAgentComposerState(
+        client,
+        res.agentId,
+        {
+          text: res.rewoundText,
+          attachments: restoredAttachments,
+          providerSwitch: res.stagedProviderSwitch ?? null,
+        },
+        pendingTimers,
+      );
+
+      req.toast?.show?.(
+        res.keptTurns === 0
+          ? "Forked from start of chat — edit and send"
+          : `Forked before message #${res.rewoundTurn} — ready to edit`,
+        { variant: "success" },
+      );
+    } catch (error) {
+      req.toast?.error?.(
+        error instanceof Error ? error.message : "Failed to fork chat",
+      );
+    } finally {
+      inFlightForkKeys.delete(forkKey);
+    }
+  };
+
   const handleRewind = async (req: NativeRewindRequest) => {
     try {
       const targetWorkspaceId = req.workspaceId ?? null;
@@ -138,6 +199,7 @@ export default function contribute(client: PluginClientContext) {
 
       const res = await client.rpc(rewindToMessageRpc, {
         agentId: req.agentId,
+        ...(req.seq !== undefined ? { seq: req.seq } : {}),
         ...(req.messageId ? { messageId: req.messageId } : {}),
         timestamp: req.timestamp,
         rewoundText: req.rewoundText,
@@ -334,6 +396,7 @@ export default function contribute(client: PluginClientContext) {
   const stopReactOverrides = installNativeReactOverrides({
     getOwnServerId: () => ownServerId,
     onFork: handleFork,
+    onForkUserMessage: handleForkUserMessage,
     onRewind: handleRewind,
     onAfterNativeRewind: handleAfterNativeRewind,
     onLoadContextState: handleLoadContextState,

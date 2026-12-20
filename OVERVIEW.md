@@ -4,7 +4,9 @@ Instead of creating an empty draft chat with a Chat history attachment card, For
 
 ## Native chat forking
 
-Click or tap Paseo's built-in "Fork chat from here" icon beneath any reply on Desktop, Web, iOS, or Android to open a new peer tab containing the real conversation timeline up to that point, named `<chat name> #n` where `n` is the number of user messages prior to the fork point.
+Click or tap Paseo's built-in "Fork chat from here" icon beneath any assistant reply on Desktop, Web, iOS, or Android to open a new peer tab containing the real conversation timeline up to that point, named `<chat name> #n` where `n` is the number of user messages prior to the fork point.
+
+Forkly also adds a Fork button directly on every user message, placed between Rewind and Context Start (`Copy`, `Rewind`, `Fork`, `Context Start`). Clicking or tapping it forks the conversation in a single step strictly before that user message (or opens a clean matching session when forking message 1), leaves the original chat untouched, and pre-fills that user message's text and attachments into the new chat's composer so you can edit and send it immediately.
 
 - Desktop and Web: click the fork icon to fork natively, or hold Option or Alt while clicking to open Paseo's original fork menu.
 - iOS and Android: tap the fork icon to fork natively, or long-press it to open Paseo's original fork sheet.
@@ -35,7 +37,7 @@ Forkly standardizes Turn stats popovers across Antigravity, Codex, Claude Code, 
 - Claude Code: enriches Paseo's live turn metrics with effort level, token generation speed, and tool execution time from `~/.claude/projects/*/<sessionId>.jsonl`, and reconstructs full Turn stats on replayed or forked sessions.
 - OpenCode: aligns model labels (omitting provider prefixes and redundant default tags) and combines speed into Pi's single `Speed` row, with direct SQLite fallback for `~/.local/share/opencode/opencode.db`.
 - Pi: preserves live Paseo Turn stats as-is and fills in native JSONL metrics if a forked or imported turn lacks persisted stats.
-- Timeline action bar refinements: places the Copy button first to the left beside the timestamp beneath user prompts (before Rewind and Context Start) and formats timestamps as `DD/MM/YYYY HH:MM` (for example `18/12/2026 00:08`) both beneath user messages and when hovering on "Worked for ..." under assistant replies.
+- Timeline action bar refinements: places the Copy button first to the left beside the timestamp beneath user prompts (followed by Rewind, Fork, and Context Start) and formats timestamps as `DD/MM/YYYY HH:MM` (for example `18/12/2026 00:08`) both beneath user messages and when hovering on "Worked for ..." under assistant replies.
 
 ## Unified Context Window display
 
