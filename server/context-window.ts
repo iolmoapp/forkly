@@ -190,24 +190,85 @@ export function setAgentContextAnchor(
   };
 }
 
-/** Copies active base context onto a forked agent if the fork point is after a context reset. */
-export function inheritContextStateOnFork(
-  sourceAgentId: string,
-  newAgentId: string,
-  cutoffMaxSeq: number | undefined,
-): void {
+function remapAnchorSeq(
+  anchor: ContextAnchor | null,
+  remappedSeq: number | null | undefined,
+): ContextAnchor | null {
+  if (!anchor) return null;
+  if (typeof remappedSeq !== "number" || !Number.isFinite(remappedSeq) || remappedSeq <= 0) {
+    return anchor;
+  }
+  return {
+    ...anchor,
+    seq: remappedSeq,
+    anchorKey: `${anchor.kind}:seq:${remappedSeq}`,
+  };
+}
+
+/**
+ * Copies active Context Start state onto a forked/rewound agent when the branch point is after a
+ * context reset, remapping anchor and reset sequence numbers to the new agent's timeline scope.
+ */
+export function inheritContextStateOnFork(params: {
+  sourceAgentId: string;
+  newAgentId: string;
+  cutoffMaxSeq: number | undefined;
+  remappedAppliedAtSeq?: number;
+  newRawSessionId?: string | null;
+  remappedAnchorSeq?: number | null;
+}): void {
+  const {
+    sourceAgentId,
+    newAgentId,
+    cutoffMaxSeq,
+    remappedAppliedAtSeq,
+    newRawSessionId,
+    remappedAnchorSeq,
+  } = params;
   const src = loadStateMap().get(sourceAgentId);
   if (!src?.baseContextPrompt || !src.appliedAnchorKey) return;
   if (cutoffMaxSeq !== undefined && src.appliedAtSeq > 0 && cutoffMaxSeq <= src.appliedAtSeq) {
     return;
   }
+  const nextAnchor = remapAnchorSeq(src.selectedAnchor, remappedAnchorSeq);
+  const nextAppliedKey = nextAnchor?.anchorKey ?? src.appliedAnchorKey;
   const map = loadStateMap();
   map.set(newAgentId, {
-    selectedAnchor: null,
-    appliedAnchorKey: null,
-    appliedAtSeq: 0,
-    appliedSessionId: null,
+    selectedAnchor: nextAnchor,
+    appliedAnchorKey: nextAppliedKey,
+    appliedAtSeq:
+      typeof remappedAppliedAtSeq === "number" && remappedAppliedAtSeq > 0
+        ? remappedAppliedAtSeq
+        : 0,
+    appliedSessionId: newRawSessionId ?? null,
     baseContextPrompt: src.baseContextPrompt,
+    suppressSwitchHandoff: false,
+    updatedAt: new Date().toISOString(),
+  });
+  persistStateMap();
+}
+
+/**
+ * Persists a synthetic context-window prompt onto a forked/rewound agent whose history prefix was
+ * copied from `paseo.db` because earlier turns were no longer present in the provider's native
+ * backup (e.g. turns between multiple Context Start resets).
+ */
+export function saveSyntheticContextStateForFork(params: {
+  newAgentId: string;
+  selectedAnchor: ContextAnchor | null;
+  appliedAtSeq: number;
+  baseContextPrompt: string;
+  remappedAnchorSeq?: number | null;
+}): void {
+  const { newAgentId, selectedAnchor, appliedAtSeq, baseContextPrompt, remappedAnchorSeq } = params;
+  const nextAnchor = remapAnchorSeq(selectedAnchor, remappedAnchorSeq);
+  const map = loadStateMap();
+  map.set(newAgentId, {
+    selectedAnchor: nextAnchor,
+    appliedAnchorKey: nextAnchor?.anchorKey ?? null,
+    appliedAtSeq: appliedAtSeq > 0 ? appliedAtSeq : 0,
+    appliedSessionId: null,
+    baseContextPrompt,
     suppressSwitchHandoff: false,
     updatedAt: new Date().toISOString(),
   });

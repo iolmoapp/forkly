@@ -21,13 +21,16 @@ import {
 } from "../shared/contracts";
 import {
   applyContextWindowForAgent,
+  buildContextPromptFromEntries,
   deleteAgentContextState,
   getAgentContextState,
   getStoredContextRecord,
   inheritContextStateOnFork,
+  saveSyntheticContextStateForFork,
   setAgentContextAnchor,
 } from "./context-window";
 import {
+  BackupTurnOutOfRangeError,
   extractAppendedTextAttachments,
   extractRawSessionId,
   findPreResetBackup,
@@ -36,9 +39,10 @@ import {
   forkCodexSession,
   forkOpenCodeSession,
   forkPiSession,
+  inheritPreResetBackup,
   loadStoredAgentPreviousSessions,
   patchStoredAgentTimestamps,
-  preserveMultiHarnessTimeline,
+  preserveTimelinePrefix,
   readSourceTurnPromptMetadata,
   renameOpenCodeSessionBestEffort,
   restoreTimelineUserAttachments,
@@ -643,7 +647,7 @@ function resolveBoundaryCutoffTurn(
   return undefined;
 }
 
-/** Locates the exact 1-based logical user turn matching a user message's id, seq, timestamp, and text. */
+/** Locates the exact 1-based logical user turn matching a user message's seq, unique id, timestamp, and text. */
 function findUserTurnEntry(
   entries: readonly TimelineEntryLike[],
   query: { seq?: number; messageId?: string; timestamp?: number; rewoundText: string },
@@ -655,13 +659,7 @@ function findUserTurnEntry(
     throw new Error("This chat has no user messages.");
   }
 
-  if (query.messageId) {
-    const byId = userTurns.findIndex((t) => t.messageIds.includes(query.messageId!));
-    if (byId !== -1) {
-      return { turnIndex: byId + 1, totalTurns, turn: userTurns[byId]! };
-    }
-  }
-
+  // Timeline sequence numbers are strictly unique across resets and multi-harness segments; check first.
   if (typeof query.seq === "number" && Number.isFinite(query.seq)) {
     const bySeq = userTurns.findIndex(
       (t) =>
@@ -671,6 +669,21 @@ function findUserTurnEntry(
     );
     if (bySeq !== -1) {
       return { turnIndex: bySeq + 1, totalTurns, turn: userTurns[bySeq]! };
+    }
+  }
+
+  // Provider messageIds (e.g. Antigravity "step-0") can repeat across Context Start resets or
+  // harness switches; only short-circuit when the ID uniquely identifies a single turn.
+  if (query.messageId) {
+    const idIndices: number[] = [];
+    for (let i = 0; i < userTurns.length; i += 1) {
+      if (userTurns[i]!.messageIds.includes(query.messageId)) {
+        idIndices.push(i);
+      }
+    }
+    if (idIndices.length === 1) {
+      const idx = idIndices[0]!;
+      return { turnIndex: idx + 1, totalTurns, turn: userTurns[idx]! };
     }
   }
 
@@ -797,50 +810,44 @@ function extractSegmentUserAttachments(
   segment: HarnessSegment,
   localTurnCount: number,
   promptMetaBySeq?: ReadonlyMap<number, SourceTurnPromptMeta>,
+  startOffset = 0,
 ): UserTurnAttachments[] {
   if (localTurnCount <= 0) return [];
-  return logicalTurns
-    .slice(segment.globalStartTurn - 1, segment.globalStartTurn - 1 + localTurnCount)
-    .map((turn) => {
-      const meta = turn.seqStart !== undefined ? promptMetaBySeq?.get(turn.seqStart) : undefined;
-      return {
-        seqStart: turn.seqStart,
-        text: turn.text,
-        providerPromptText: meta?.providerPromptText ?? null,
-        timestamp: turn.timestamp,
-        images: turn.images,
-        attachments: turn.attachments,
-      };
-    });
+  const startIdx = segment.globalStartTurn - 1 + Math.max(0, startOffset);
+  return logicalTurns.slice(startIdx, startIdx + localTurnCount).map((turn) => {
+    const meta = turn.seqStart !== undefined ? promptMetaBySeq?.get(turn.seqStart) : undefined;
+    return {
+      seqStart: turn.seqStart,
+      text: turn.text,
+      providerPromptText: meta?.providerPromptText ?? null,
+      timestamp: turn.timestamp,
+      images: turn.images,
+      attachments: turn.attachments,
+    };
+  });
 }
 
-function buildCutoffHint(
-  agentId: string,
-  segment: HarnessSegment,
+function computeTurnFullEndSeq(
+  entries: readonly TimelineEntryLike[],
   logicalTurns: readonly LogicalUserTurn[],
   targetGlobalTurn: number,
-): NativeCutoffHint {
-  const targetTurn = logicalTurns[targetGlobalTurn - 1];
-  const ctxRecord = getStoredContextRecord(agentId);
-  let overrideSourceFile: string | undefined;
-  if (
-    ctxRecord &&
-    ctxRecord.appliedSessionId === segment.rawSessionId &&
-    ctxRecord.appliedAtSeq > 0 &&
-    targetTurn?.seqStart !== undefined &&
-    targetTurn.seqStart <= ctxRecord.appliedAtSeq
-  ) {
-    overrideSourceFile = segment.rawSessionId
-      ? findPreResetBackup(agentId, segment.provider, segment.rawSessionId)
-      : undefined;
+): number {
+  const targetStart = logicalTurns[targetGlobalTurn - 1]?.seqStart ?? 0;
+  const nextStart = logicalTurns[targetGlobalTurn]?.seqStart;
+  let maxSeq = 0;
+  for (const e of entries) {
+    const start = e.seqStart ?? 0;
+    const end = e.seqEnd ?? start;
+    if (nextStart !== undefined && start >= nextStart) break;
+    // Stop before a trailing provider_switch that begins the next segment.
+    if (nextStart !== undefined && e.item.type === "provider_switch" && start > targetStart) {
+      break;
+    }
+    if (end > maxSeq) maxSeq = end;
   }
-
-  return {
-    targetText: targetTurn?.text,
-    targetMessageId: targetTurn?.messageIds[0],
-    expectedSegmentTurns: segment.localTurnCount,
-    ...(overrideSourceFile ? { overrideSourceFile } : {}),
-  };
+  if (maxSeq > 0) return maxSeq;
+  if (nextStart !== undefined && nextStart > 1) return nextStart - 1;
+  return logicalTurns[targetGlobalTurn - 1]?.seqEnd ?? 0;
 }
 
 async function importAndMirrorAgent(params: {
@@ -858,10 +865,20 @@ async function importAndMirrorAgent(params: {
   title: string | null | undefined;
   labelKey: string;
   inheritedTimestamps?: InheritedTimestamps;
-  preserveHistoryFrom?: { sourceAgentId: string; switchSeq: number };
+  preserveHistoryFrom?: {
+    sourceAgentId: string;
+    prefixEndSeq: number;
+    switchSeq?: number | null;
+    trackSeq?: number | null;
+  };
   priorPreviousSessions?: readonly AgentPersistenceLike[];
   sourceTurnAttachments?: readonly UserTurnAttachments[];
-}): Promise<string> {
+}): Promise<{
+  agentId: string;
+  newRawSessionId: string;
+  prependedEndSeq: number;
+  remappedTrackedSeq: number | null;
+}> {
   return withLocalDaemon(async (daemon) => {
     const baseLabels: Record<string, string> = {
       [params.labelKey]: params.parentId,
@@ -893,22 +910,35 @@ async function importAndMirrorAgent(params: {
       imported = await daemon.importAgent(baseImport);
     }
 
-    if (params.preserveHistoryFrom) {
+    const importedAgent = imported as unknown as {
+      persistence?: AgentPersistenceLike | null;
+      runtimeInfo?: { sessionId?: string | null } | null;
+    };
+    const newSegmentSessionId =
+      importedAgent.persistence?.sessionId ??
+      importedAgent.runtimeInfo?.sessionId ??
+      params.importSessionId;
+    const newRawSessionId =
+      extractRawSessionId(params.provider, importedAgent.persistence) ??
+      extractRawSessionId(params.provider, { sessionId: newSegmentSessionId }) ??
+      params.importSessionId;
+
+    let prependedEndSeq = 0;
+    let remappedTrackedSeq: number | null = null;
+    if (params.preserveHistoryFrom && params.preserveHistoryFrom.prefixEndSeq > 0) {
       try {
-        const importedAgent = imported as unknown as {
-          persistence?: { sessionId?: string | null } | null;
-          runtimeInfo?: { sessionId?: string | null } | null;
-        };
-        const newSegmentSessionId =
-          importedAgent.persistence?.sessionId ??
-          importedAgent.runtimeInfo?.sessionId ??
-          params.importSessionId;
-        preserveMultiHarnessTimeline({
+        const res = preserveTimelinePrefix({
           sourceAgentId: params.preserveHistoryFrom.sourceAgentId,
           targetAgentId: imported.id,
-          switchSeq: params.preserveHistoryFrom.switchSeq,
+          prefixEndSeq: params.preserveHistoryFrom.prefixEndSeq,
+          switchSeq: params.preserveHistoryFrom.switchSeq ?? null,
           newSegmentSessionId,
+          trackSeq: params.preserveHistoryFrom.trackSeq ?? null,
         });
+        if (res) {
+          prependedEndSeq = res.prependedEndSeq;
+          remappedTrackedSeq = res.remappedTrackedSeq;
+        }
       } catch {
         // Non-fatal if the daemon uses an in-memory or custom timeline store.
       }
@@ -916,7 +946,7 @@ async function importAndMirrorAgent(params: {
 
     if (params.sourceTurnAttachments && params.sourceTurnAttachments.length > 0) {
       try {
-        restoreTimelineUserAttachments(imported.id, params.sourceTurnAttachments);
+        restoreTimelineUserAttachments(imported.id, params.sourceTurnAttachments, prependedEndSeq);
       } catch {
         // Non-fatal if the daemon runs with an in-memory or custom timeline store.
       }
@@ -953,7 +983,12 @@ async function importAndMirrorAgent(params: {
       }).catch(() => undefined);
     }
 
-    return imported.id;
+    return {
+      agentId: imported.id,
+      newRawSessionId,
+      prependedEndSeq,
+      remappedTrackedSeq,
+    };
   });
 }
 
@@ -978,6 +1013,7 @@ async function createCleanBranchAgent(params: {
   parentId: string;
   labelKey: string;
   inheritedTimestamps?: InheritedTimestamps;
+  priorPreviousSessions?: readonly AgentPersistenceLike[];
 }): Promise<string> {
   return withLocalDaemon(async (daemon) => {
     const baseLabels: Record<string, string> = {
@@ -1032,18 +1068,258 @@ async function createCleanBranchAgent(params: {
       })
       .catch(() => undefined);
 
-    if (params.inheritedTimestamps) {
+    if (params.inheritedTimestamps || params.priorPreviousSessions?.length) {
       await patchStoredAgentTimestamps(created.id, {
-        createdAt: params.inheritedTimestamps.sourceCreatedAt,
-        updatedAt:
-          params.inheritedTimestamps.sourceLastActivityAt ??
-          params.inheritedTimestamps.sourceCreatedAt,
-        lastUserMessageAt: params.inheritedTimestamps.sourceLastActivityAt,
+        ...(params.inheritedTimestamps
+          ? {
+              createdAt: params.inheritedTimestamps.sourceCreatedAt,
+              updatedAt:
+                params.inheritedTimestamps.sourceLastActivityAt ??
+                params.inheritedTimestamps.sourceCreatedAt,
+              lastUserMessageAt: params.inheritedTimestamps.sourceLastActivityAt,
+            }
+          : {}),
+        ...(params.priorPreviousSessions?.length
+          ? { previousSessions: params.priorPreviousSessions }
+          : {}),
       }).catch(() => undefined);
     }
 
     return created.id;
   });
+}
+
+/**
+ * Forks a single resolved segment up to `targetGlobalTurn` while preserving full `paseo.db`
+ * chat history and Context Start state across pre-reset, post-reset, and multi-reset sessions.
+ */
+async function forkSegmentAtTurn(params: {
+  parent: AuthoritativeAgentLike;
+  entries: readonly TimelineEntryLike[];
+  previousSessions: readonly AgentPersistenceLike[];
+  logicalTurns: readonly LogicalUserTurn[];
+  segments: readonly HarnessSegment[];
+  segment: HarnessSegment;
+  segmentIndex: number;
+  localTurn: number;
+  targetGlobalTurn: number;
+  liveSelection: ResolvedLiveSelection;
+  targetTitle: string | null | undefined;
+  labelKey: string;
+  inheritedTimestamps: InheritedTimestamps;
+  promptMetaBySeq: ReadonlyMap<number, SourceTurnPromptMeta>;
+}): Promise<{ agentId: string; stagedProviderSwitch: StagedProviderSwitch | null }> {
+  const {
+    parent,
+    entries,
+    previousSessions,
+    logicalTurns,
+    segments,
+    segment,
+    segmentIndex,
+    localTurn,
+    targetGlobalTurn,
+    liveSelection,
+    targetTitle,
+    labelKey,
+    inheritedTimestamps,
+    promptMetaBySeq,
+  } = params;
+
+  const ctxRecord = getStoredContextRecord(parent.id);
+  const targetTurn = logicalTurns[targetGlobalTurn - 1];
+  const resetOnSegment = Boolean(
+    ctxRecord &&
+      ctxRecord.appliedAtSeq > 0 &&
+      (ctxRecord.appliedSessionId === segment.rawSessionId ||
+        (ctxRecord.appliedSessionId === null && segmentIndex === segments.length - 1)),
+  );
+  const isPostReset = Boolean(
+    resetOnSegment &&
+      targetTurn?.seqStart !== undefined &&
+      targetTurn.seqStart > ctxRecord!.appliedAtSeq,
+  );
+  const isPreReset = Boolean(
+    resetOnSegment &&
+      targetTurn?.seqStart !== undefined &&
+      targetTurn.seqStart <= ctxRecord!.appliedAtSeq,
+  );
+
+  let preResetSegmentTurns = 0;
+  if (isPostReset) {
+    for (
+      let i = segment.globalStartTurn - 1;
+      i < Math.min(logicalTurns.length, segment.globalEndTurn);
+      i += 1
+    ) {
+      if ((logicalTurns[i]?.seqStart ?? 0) <= ctxRecord!.appliedAtSeq) {
+        preResetSegmentTurns += 1;
+      }
+    }
+  }
+
+  const nativeLocalTurn = isPostReset ? Math.max(1, localTurn - preResetSegmentTurns) : localTurn;
+  const nativeExpectedTurns = isPostReset
+    ? Math.max(1, segment.localTurnCount - preResetSegmentTurns)
+    : segment.localTurnCount;
+
+  const overrideSourceFile =
+    isPreReset && segment.rawSessionId
+      ? findPreResetBackup(parent.id, segment.provider, segment.rawSessionId)
+      : undefined;
+
+  let needsSyntheticFallback = isPreReset && !overrideSourceFile;
+  let forkResult: NativeForkResult | null = null;
+
+  if (!needsSyntheticFallback) {
+    if (!segment.rawSessionId) {
+      throw new Error("This chat has no persisted provider session yet. Send a message first.");
+    }
+    const cutoffHint: NativeCutoffHint = {
+      targetText: targetTurn?.text,
+      targetMessageId: targetTurn?.messageIds[0],
+      expectedSegmentTurns: nativeExpectedTurns,
+      ...(overrideSourceFile ? { overrideSourceFile, requireTargetInBackup: true } : {}),
+    };
+    try {
+      forkResult = await runNativeForker(
+        segment.provider,
+        segment.rawSessionId,
+        parent.cwd,
+        segment.nativeHandle,
+        nativeLocalTurn,
+        cutoffHint,
+      );
+    } catch (err) {
+      if (err instanceof BackupTurnOutOfRangeError) {
+        needsSyntheticFallback = true;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const priorPreviousSessions = selectPriorPreviousSessions(
+    segments,
+    segmentIndex,
+    previousSessions,
+  );
+
+  if (needsSyntheticFallback || !forkResult) {
+    // Target turn predates the latest Context Start reset and is not covered by the one-time
+    // native backup: copy the full Paseo timeline prefix `1..targetTurn` and seed active context.
+    const targetTurnFullEndSeq = computeTurnFullEndSeq(entries, logicalTurns, targetGlobalTurn);
+    const anchorInRange =
+      ctxRecord?.selectedAnchor &&
+      ctxRecord.selectedAnchor.seq !== undefined &&
+      ctxRecord.selectedAnchor.seq <= targetTurnFullEndSeq
+        ? ctxRecord.selectedAnchor
+        : null;
+    const entriesUpToTarget = entries.filter((e) => (e.seqStart ?? 0) <= targetTurnFullEndSeq);
+
+    const newAgentId = await createCleanBranchAgent({
+      selection: liveSelection,
+      cwd: parent.cwd,
+      workspaceId: parent.workspaceId,
+      title: targetTitle,
+      parentId: parent.id,
+      labelKey,
+      inheritedTimestamps,
+      ...(priorPreviousSessions.length > 0 ? { priorPreviousSessions } : {}),
+    });
+
+    const prefixRes = preserveTimelinePrefix({
+      sourceAgentId: parent.id,
+      targetAgentId: newAgentId,
+      prefixEndSeq: targetTurnFullEndSeq,
+      switchSeq: null,
+      trackSeq: anchorInRange?.seq ?? null,
+    });
+
+    const { prompt: baseContextPrompt } = buildContextPromptFromEntries({
+      entries: entriesUpToTarget,
+      anchor: anchorInRange,
+      agent: { title: targetTitle, cwd: parent.cwd },
+    });
+
+    saveSyntheticContextStateForFork({
+      newAgentId,
+      selectedAnchor: anchorInRange,
+      appliedAtSeq: prefixRes?.prependedEndSeq ?? 0,
+      baseContextPrompt,
+      remappedAnchorSeq: prefixRes?.remappedTrackedSeq ?? null,
+    });
+
+    return { agentId: newAgentId, stagedProviderSwitch: null };
+  }
+
+  if (segment.provider === "opencode" && targetTitle) {
+    await renameOpenCodeSessionBestEffort(forkResult.importSessionId, targetTitle);
+  }
+
+  const sameAsLiveHarness = segment.provider === liveSelection.provider;
+  const prefixEndSeq = isPostReset
+    ? Math.max(segment.switchSeq ?? 0, ctxRecord!.appliedAtSeq)
+    : (segment.switchSeq ?? 0);
+  const trackAnchorSeq = isPostReset ? (ctxRecord?.selectedAnchor?.seq ?? null) : null;
+
+  const imported = await importAndMirrorAgent({
+    provider: segment.provider,
+    importSessionId: forkResult.importSessionId,
+    cwd: parent.cwd,
+    workspaceId: parent.workspaceId,
+    parentId: parent.id,
+    mirrorSettings: sameAsLiveHarness ? liveSelection : null,
+    title: targetTitle,
+    labelKey,
+    inheritedTimestamps,
+    ...(prefixEndSeq > 0
+      ? {
+          preserveHistoryFrom: {
+            sourceAgentId: parent.id,
+            prefixEndSeq,
+            switchSeq: segment.switchSeq,
+            trackSeq: trackAnchorSeq,
+          },
+        }
+      : {}),
+    ...(priorPreviousSessions.length > 0 ? { priorPreviousSessions } : {}),
+    sourceTurnAttachments: extractSegmentUserAttachments(
+      logicalTurns,
+      segment,
+      nativeLocalTurn,
+      promptMetaBySeq,
+      preResetSegmentTurns,
+    ),
+  });
+
+  inheritContextStateOnFork({
+    sourceAgentId: parent.id,
+    newAgentId: imported.agentId,
+    cutoffMaxSeq: targetTurn?.seqEnd,
+    ...(isPostReset
+      ? {
+          remappedAppliedAtSeq: imported.prependedEndSeq,
+          newRawSessionId: imported.newRawSessionId,
+          remappedAnchorSeq: imported.remappedTrackedSeq,
+        }
+      : {}),
+  });
+
+  if (isPostReset) {
+    await inheritPreResetBackup({
+      sourceAgentId: parent.id,
+      targetAgentId: imported.agentId,
+      provider: segment.provider,
+      sourceRawSessionId: segment.rawSessionId,
+      targetRawSessionId: imported.newRawSessionId,
+    });
+  }
+
+  return {
+    agentId: imported.agentId,
+    stagedProviderSwitch: sameAsLiveHarness ? null : toStagedProviderSwitch(liveSelection),
+  };
 }
 
 export async function listTurns(
@@ -1131,60 +1407,27 @@ export async function forkAtTurn(
       `Message #${resolvedCutoff} belongs to provider "${segment.provider}", which Forkly does not support. Supported: antigravity, pi, codex, claude, opencode.`,
     );
   }
-  if (!segment.rawSessionId) {
-    throw new Error("This chat has no persisted provider session yet. Send a message first.");
-  }
-
-  const cutoffHint = buildCutoffHint(agentId, segment, logicalTurns, resolvedCutoff);
-  const forkResult = await runNativeForker(
-    segment.provider,
-    segment.rawSessionId,
-    parent.cwd,
-    segment.nativeHandle,
-    localTurn,
-    cutoffHint,
-  );
 
   const forkTitle = formatForkTitle(parent.title, resolvedCutoff, title);
-
-  if (segment.provider === "opencode") {
-    await renameOpenCodeSessionBestEffort(forkResult.importSessionId, forkTitle);
-  }
-
   const inheritedTimestamps = extractInheritedTimestamps(parent);
-  const priorPreviousSessions = selectPriorPreviousSessions(
-    segments,
-    segmentIndex,
-    previousSessions,
-  );
-  const sameAsLiveHarness = segment.provider === liveSelection.provider;
   const promptMetaBySeq = readSourceTurnPromptMetadata(agentId);
-  const importedId = await importAndMirrorAgent({
-    provider: segment.provider,
-    importSessionId: forkResult.importSessionId,
-    cwd: parent.cwd,
-    workspaceId: parent.workspaceId,
-    parentId: parent.id,
-    mirrorSettings: sameAsLiveHarness ? liveSelection : null,
-    title: forkTitle,
+
+  const { agentId: importedId, stagedProviderSwitch } = await forkSegmentAtTurn({
+    parent,
+    entries,
+    previousSessions,
+    logicalTurns,
+    segments,
+    segment,
+    segmentIndex,
+    localTurn,
+    targetGlobalTurn: resolvedCutoff,
+    liveSelection,
+    targetTitle: forkTitle,
     labelKey: "forkly.source-agent-id",
     inheritedTimestamps,
-    ...(segment.switchSeq !== null
-      ? { preserveHistoryFrom: { sourceAgentId: parent.id, switchSeq: segment.switchSeq } }
-      : {}),
-    ...(priorPreviousSessions.length > 0 ? { priorPreviousSessions } : {}),
-    sourceTurnAttachments: extractSegmentUserAttachments(
-      logicalTurns,
-      segment,
-      localTurn,
-      promptMetaBySeq,
-    ),
+    promptMetaBySeq,
   });
-
-  const cutoffMaxSeq = logicalTurns[resolvedCutoff - 1]?.seqEnd;
-  inheritContextStateOnFork(agentId, importedId, cutoffMaxSeq);
-
-  const stagedProviderSwitch = sameAsLiveHarness ? null : toStagedProviderSwitch(liveSelection);
 
   const trimmedPrompt = prompt?.trim();
   if (trimmedPrompt) {
@@ -1298,57 +1541,25 @@ async function branchBeforeUserMessage(
         `Cannot ${isFork ? "fork" : "rewind"} before message #${rewoundTurn}: prior turn #${keepTurns} belongs to unsupported provider "${segment.provider}".`,
       );
     }
-    if (!segment.rawSessionId) {
-      throw new Error("This chat has no persisted provider session yet.");
-    }
 
-    const cutoffHint = buildCutoffHint(agentId, segment, logicalTurns, keepTurns);
-    const forkResult = await runNativeForker(
-      segment.provider,
-      segment.rawSessionId,
-      parent.cwd,
-      segment.nativeHandle,
-      localTurn,
-      cutoffHint,
-    );
-    if (segment.provider === "opencode" && targetTitle) {
-      await renameOpenCodeSessionBestEffort(forkResult.importSessionId, targetTitle);
-    }
-
-    const priorPreviousSessions = selectPriorPreviousSessions(
-      segments,
-      segmentIndex,
+    const branched = await forkSegmentAtTurn({
+      parent,
+      entries,
       previousSessions,
-    );
-    const sameAsLiveHarness = segment.provider === liveSelection.provider;
-    newAgentId = await importAndMirrorAgent({
-      provider: segment.provider,
-      importSessionId: forkResult.importSessionId,
-      cwd: parent.cwd,
-      workspaceId: parent.workspaceId,
-      parentId: parent.id,
-      mirrorSettings: sameAsLiveHarness ? liveSelection : null,
-      title: targetTitle,
+      logicalTurns,
+      segments,
+      segment,
+      segmentIndex,
+      localTurn,
+      targetGlobalTurn: keepTurns,
+      liveSelection,
+      targetTitle,
       labelKey,
       inheritedTimestamps,
-      ...(segment.switchSeq !== null
-        ? { preserveHistoryFrom: { sourceAgentId: parent.id, switchSeq: segment.switchSeq } }
-        : {}),
-      ...(priorPreviousSessions.length > 0 ? { priorPreviousSessions } : {}),
-      sourceTurnAttachments: extractSegmentUserAttachments(
-        logicalTurns,
-        segment,
-        localTurn,
-        promptMetaBySeq,
-      ),
+      promptMetaBySeq,
     });
-
-    const keptMaxSeq = logicalTurns[keepTurns - 1]?.seqEnd;
-    inheritContextStateOnFork(agentId, newAgentId, keptMaxSeq);
-
-    if (!sameAsLiveHarness) {
-      stagedProviderSwitch = toStagedProviderSwitch(liveSelection);
-    }
+    newAgentId = branched.agentId;
+    stagedProviderSwitch = branched.stagedProviderSwitch;
   }
 
   if (!isFork) {

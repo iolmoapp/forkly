@@ -151,7 +151,7 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v10");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v11");
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -784,6 +784,8 @@ function inspectStreamMultiHarness(
   let lastSwitchIdx = -1;
   let userTurnCount = 0;
   let lastBoundaryKey = "";
+  const seenUserMessageIds = new Set<string>();
+  const duplicateUserMessageIds = new Set<string>();
   for (let i = 0; i < streamItems.length; i += 1) {
     const item = streamItems[i] as Record<string, unknown> | null | undefined;
     if (!item || typeof item !== "object") continue;
@@ -793,7 +795,15 @@ function inspectStreamMultiHarness(
       if (typeof cursor?.seq === "number" && Number.isFinite(cursor.seq)) {
         if (typeof item.id === "string" && item.id) userSeqByItemId.set(item.id, cursor.seq);
         if (typeof item.messageId === "string" && item.messageId) {
-          userSeqByItemId.set(item.messageId, cursor.seq);
+          if (seenUserMessageIds.has(item.messageId)) {
+            duplicateUserMessageIds.add(item.messageId);
+            userSeqByItemId.delete(item.messageId);
+          } else {
+            seenUserMessageIds.add(item.messageId);
+            if (!duplicateUserMessageIds.has(item.messageId)) {
+              userSeqByItemId.set(item.messageId, cursor.seq);
+            }
+          }
         }
       }
     } else if (item.kind === "assistant_message" || item.kind === "tool_call") {
@@ -1766,8 +1776,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     );
 
     const resolvedSeq =
-      (rawMessageId ? agent?.userSeqByItemId.get(rawMessageId) : undefined) ??
-      agent?.userSeqByItemId.get(itemId);
+      agent?.userSeqByItemId.get(itemId) ??
+      (rawMessageId ? agent?.userSeqByItemId.get(rawMessageId) : undefined);
 
     const userMsgValue = useMemo<UserMessageContextValue | null>(
       () =>

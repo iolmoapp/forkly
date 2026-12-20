@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, cp, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, link, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,6 +16,19 @@ export interface NativeCutoffHint {
   targetMessageId?: string;
   expectedSegmentTurns?: number;
   overrideSourceFile?: string;
+  requireTargetInBackup?: boolean;
+}
+
+export class BackupTurnOutOfRangeError extends Error {
+  constructor(
+    public readonly requestedTurn: number,
+    public readonly backupTurns: number,
+  ) {
+    super(
+      `Pre-reset backup only covers ${backupTurns} turn${backupTurns === 1 ? "" : "s"}, cannot fork at turn ${requestedTurn}.`,
+    );
+    this.name = "BackupTurnOutOfRangeError";
+  }
 }
 
 interface NativeTurnDescriptor {
@@ -79,6 +92,17 @@ function resolveCutoff(
   if (cutoffTurn === undefined) return totalTurns;
   if (cutoffTurn < 1) {
     throw new Error(`Turn ${cutoffTurn} is out of range (session has ${totalTurns} turn${totalTurns === 1 ? "" : "s"}).`);
+  }
+
+  // When reading from an older one-time pre-reset backup, never silently clamp or fuzzy-match an
+  // earlier turn if the requested turn occurred after that backup was captured.
+  if (hint?.requireTargetInBackup && cutoffTurn > totalTurns) {
+    const byId =
+      hint.targetMessageId && nativeTurns
+        ? nativeTurns.findIndex((t) => t.id === hint.targetMessageId)
+        : -1;
+    if (byId !== -1) return byId + 1;
+    throw new BackupTurnOutOfRangeError(cutoffTurn, totalTurns);
   }
 
   // When timeline turn count differs from the provider's native turn count (e.g. chunked replay,
@@ -1648,6 +1672,7 @@ function pairUserTurns(
 export function restoreTimelineUserAttachments(
   targetAgentId: string,
   sourceTurns: readonly UserTurnAttachments[],
+  minSeqExclusive = 0,
 ): number {
   if (sourceTurns.length === 0) return 0;
 
@@ -1669,8 +1694,10 @@ export function restoreTimelineUserAttachments(
         return 0;
       }
 
-      const segmentStartSeq =
-        typeof scope.active_segment_start_seq === "number" ? scope.active_segment_start_seq : 0;
+      const segmentStartSeq = Math.max(
+        typeof scope.active_segment_start_seq === "number" ? scope.active_segment_start_seq : 0,
+        minSeqExclusive > 0 ? minSeqExclusive : 0,
+      );
 
       const rawRows = db
         .prepare(
@@ -1808,24 +1835,35 @@ interface StoredTimelineTextRec {
 const LEADING_SWITCH_SUMMARY_RE = /^\s*<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/;
 
 /**
- * Preserves full pre-switch conversation history in `$PASEO_HOME/paseo.db` when forking or
- * rewinding into a post-switch segment of a multi-harness session:
- * 1. Prepends every active pre-switch row (`seq_start <= switchSeq`, including earlier harness
- *    messages, replies, tool calls, images, and `provider_switch` markers) with contiguous seqs
- *    `1..P` and `active_segment_start_seq = P`.
- * 2. Moves Paseo's raw `<chat-history-summary>...</chat-history-summary>` handoff prefix off the
- *    imported segment's first `user_message.item.text` into `row.providerPromptText` (deduplicating
- *    Antigravity's split summary-only `user_message_chunk:1` prefix row when present) so the UI
- *    shows the clean user message while Paseo's provider-history reconciliation stays aligned.
+ * Prepends active conversation history (`seq_start <= prefixEndSeq`) from `sourceAgentId` into
+ * `targetAgentId` in `$PASEO_HOME/paseo.db`, preserving both earlier multi-harness segments and
+ * pre-Context-Start-reset history that no longer lives in the active provider session file.
+ *
+ * When `switchSeq === prefixEndSeq`, also strips Paseo's `<chat-history-summary>` handoff prefix
+ * off the imported segment's first `user_message.item.text` into `row.providerPromptText`.
  */
-export function preserveMultiHarnessTimeline(params: {
+export function preserveTimelinePrefix(params: {
   sourceAgentId: string;
   targetAgentId: string;
-  switchSeq: number;
+  prefixEndSeq: number;
+  switchSeq?: number | null;
   newSegmentSessionId?: string | null;
-}): { prependedRows: number; activeSegmentStartSeq: number } | null {
-  const { sourceAgentId, targetAgentId, switchSeq, newSegmentSessionId } = params;
-  if (!Number.isFinite(switchSeq) || switchSeq <= 0) return null;
+  trackSeq?: number | null;
+}): {
+  prependedRows: number;
+  prependedEndSeq: number;
+  activeSegmentStartSeq: number;
+  remappedTrackedSeq: number | null;
+} | null {
+  const {
+    sourceAgentId,
+    targetAgentId,
+    prefixEndSeq,
+    switchSeq,
+    newSegmentSessionId,
+    trackSeq,
+  } = params;
+  if (!Number.isFinite(prefixEndSeq) || prefixEndSeq <= 0) return null;
 
   const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
   const dbPath = path.join(paseoHome, "paseo.db");
@@ -1838,28 +1876,39 @@ export function preserveMultiHarnessTimeline(params: {
       const sourceScope = db
         .prepare("SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
         .get(sourceAgentId) as { id?: number } | undefined;
-      const targetScope = db
-        .prepare("SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
-        .get(targetAgentId) as { id?: number } | undefined;
-      if (
-        !sourceScope ||
-        typeof sourceScope.id !== "number" ||
-        !targetScope ||
-        typeof targetScope.id !== "number"
-      ) {
+      if (!sourceScope || typeof sourceScope.id !== "number") {
         db.exec("ROLLBACK");
         return null;
       }
 
+      const existingTarget = db
+        .prepare("SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
+        .get(targetAgentId) as { id?: number } | undefined;
+      let targetScopeId: number;
+      if (existingTarget && typeof existingTarget.id === "number") {
+        targetScopeId = existingTarget.id;
+      } else {
+        const created = db
+          .prepare(
+            "INSERT INTO timeline_scopes (agent_id, subagent_id, epoch, next_seq, min_seq, active_count, active_max_seq_end, retirement_count, active_segment_start_seq) " +
+              "VALUES (?, NULL, ?, 1, 0, 0, 0, 0, 0) RETURNING id",
+          )
+          .get(targetAgentId, randomUUID()) as { id?: number } | undefined;
+        if (!created || typeof created.id !== "number") {
+          db.exec("ROLLBACK");
+          return null;
+        }
+        targetScopeId = created.id;
+      }
+
       const sourceScopeId = sourceScope.id;
-      const targetScopeId = targetScope.id;
 
       const preRows = db
         .prepare(
           "SELECT seq_start, seq_end, identity, identity_live, turn_id, turn_trigger, item_type, client_message_id, row " +
             "FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND seq_start <= ? ORDER BY seq_start ASC",
         )
-        .all(sourceScopeId, switchSeq) as unknown as StoredTimelineRowRec[];
+        .all(sourceScopeId, prefixEndSeq) as unknown as StoredTimelineRowRec[];
 
       if (preRows.length === 0) {
         db.exec("ROLLBACK");
@@ -1870,7 +1919,7 @@ export function preserveMultiHarnessTimeline(params: {
         .prepare(
           "SELECT seq_start, seq, text_json FROM timeline_text WHERE scope_id = ? AND seq_start <= ? ORDER BY seq_start ASC, seq ASC",
         )
-        .all(sourceScopeId, switchSeq) as unknown as StoredTimelineTextRec[];
+        .all(sourceScopeId, prefixEndSeq) as unknown as StoredTimelineTextRec[];
       const preTextBySeq = new Map<number, string[]>();
       for (const chunk of preTextsRaw) {
         const list = preTextBySeq.get(chunk.seq_start) ?? [];
@@ -1878,34 +1927,36 @@ export function preserveMultiHarnessTimeline(params: {
         preTextBySeq.set(chunk.seq_start, list);
       }
 
-      // Look up the source segment's clean first user_message (right after `switchSeq`).
-      const srcSegFirstUserRec = db
-        .prepare(
-          "SELECT row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND seq_start > ? AND item_type = 'user_message' ORDER BY seq_start ASC LIMIT 1",
-        )
-        .get(sourceScopeId, switchSeq) as { row?: string } | undefined;
+      const stripSwitchSummary = Boolean(switchSeq && switchSeq === prefixEndSeq);
       let srcFirstUser: {
         text?: string;
         timestamp?: string;
         images?: unknown[];
         attachments?: unknown[];
       } | null = null;
-      if (srcSegFirstUserRec?.row) {
-        try {
-          const parsed = JSON.parse(srcSegFirstUserRec.row) as {
-            timestamp?: string;
-            item?: { text?: string; images?: unknown[]; attachments?: unknown[] };
-          };
-          srcFirstUser = {
-            text: typeof parsed.item?.text === "string" ? parsed.item.text : undefined,
-            timestamp: typeof parsed.timestamp === "string" ? parsed.timestamp : undefined,
-            images: Array.isArray(parsed.item?.images) ? parsed.item.images : undefined,
-            attachments: Array.isArray(parsed.item?.attachments)
-              ? parsed.item.attachments
-              : undefined,
-          };
-        } catch {
-          srcFirstUser = null;
+      if (stripSwitchSummary && switchSeq) {
+        const srcSegFirstUserRec = db
+          .prepare(
+            "SELECT row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND seq_start > ? AND item_type = 'user_message' ORDER BY seq_start ASC LIMIT 1",
+          )
+          .get(sourceScopeId, switchSeq) as { row?: string } | undefined;
+        if (srcSegFirstUserRec?.row) {
+          try {
+            const parsed = JSON.parse(srcSegFirstUserRec.row) as {
+              timestamp?: string;
+              item?: { text?: string; images?: unknown[]; attachments?: unknown[] };
+            };
+            srcFirstUser = {
+              text: typeof parsed.item?.text === "string" ? parsed.item.text : undefined,
+              timestamp: typeof parsed.timestamp === "string" ? parsed.timestamp : undefined,
+              images: Array.isArray(parsed.item?.images) ? parsed.item.images : undefined,
+              attachments: Array.isArray(parsed.item?.attachments)
+                ? parsed.item.attachments
+                : undefined,
+            };
+          } catch {
+            srcFirstUser = null;
+          }
         }
       }
 
@@ -1914,13 +1965,13 @@ export function preserveMultiHarnessTimeline(params: {
           "SELECT seq_start, seq_end, identity, identity_live, turn_id, turn_trigger, item_type, client_message_id, row " +
             "FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL ORDER BY seq_start ASC",
         )
-        .all(targetScope.id) as unknown as StoredTimelineRowRec[];
+        .all(targetScopeId) as unknown as StoredTimelineRowRec[];
 
       const targetTextsRaw = db
         .prepare(
           "SELECT seq_start, seq, text_json FROM timeline_text WHERE scope_id = ? ORDER BY seq_start ASC, seq ASC",
         )
-        .all(targetScope.id) as unknown as StoredTimelineTextRec[];
+        .all(targetScopeId) as unknown as StoredTimelineTextRec[];
       const targetTextBySeq = new Map<number, string[]>();
       for (const chunk of targetTextsRaw) {
         const list = targetTextBySeq.get(chunk.seq_start) ?? [];
@@ -1928,8 +1979,6 @@ export function preserveMultiHarnessTimeline(params: {
         targetTextBySeq.set(chunk.seq_start, list);
       }
 
-      // Clean raw `<chat-history-summary>` handoff prefix off the imported segment's first user turn
-      // (and collapse Antigravity's split summary-only `user_message_chunk:1` prefix row if present).
       const targetRows: Array<{
         rec: StoredTimelineRowRec;
         parsed: Record<string, unknown>;
@@ -1947,72 +1996,72 @@ export function preserveMultiHarnessTimeline(params: {
         }
       }
 
-      const firstUserIdx = targetRows.findIndex((r) => r.rec.item_type === "user_message");
-      if (firstUserIdx !== -1) {
-        const firstEntry = targetRows[firstUserIdx]!;
-        const firstItem = firstEntry.parsed.item as Record<string, unknown> | undefined;
-        const firstText = typeof firstItem?.text === "string" ? firstItem.text : "";
-        const firstMsgId =
-          typeof firstItem?.messageId === "string" && firstItem.messageId
-            ? firstItem.messageId
-            : null;
+      if (stripSwitchSummary) {
+        const firstUserIdx = targetRows.findIndex((r) => r.rec.item_type === "user_message");
+        if (firstUserIdx !== -1) {
+          const firstEntry = targetRows[firstUserIdx]!;
+          const firstItem = firstEntry.parsed.item as Record<string, unknown> | undefined;
+          const firstText = typeof firstItem?.text === "string" ? firstItem.text : "";
+          const firstMsgId =
+            typeof firstItem?.messageId === "string" && firstItem.messageId
+              ? firstItem.messageId
+              : null;
 
-        if (LEADING_SWITCH_SUMMARY_RE.test(firstText)) {
-          // Check if Antigravity split turn 1 into consecutive `user_message` chunks sharing messageId.
-          let groupEnd = firstUserIdx;
-          if (firstMsgId) {
-            while (groupEnd + 1 < targetRows.length) {
-              const next = targetRows[groupEnd + 1]!;
-              if (next.rec.item_type !== "user_message") break;
-              const nextItem = next.parsed.item as Record<string, unknown> | undefined;
-              const nextMsgId =
-                typeof nextItem?.messageId === "string" ? nextItem.messageId : null;
-              const nextText = typeof nextItem?.text === "string" ? nextItem.text : "";
-              if (nextMsgId !== firstMsgId || !LEADING_SWITCH_SUMMARY_RE.test(nextText)) break;
-              groupEnd += 1;
+          if (LEADING_SWITCH_SUMMARY_RE.test(firstText)) {
+            let groupEnd = firstUserIdx;
+            if (firstMsgId) {
+              while (groupEnd + 1 < targetRows.length) {
+                const next = targetRows[groupEnd + 1]!;
+                if (next.rec.item_type !== "user_message") break;
+                const nextItem = next.parsed.item as Record<string, unknown> | undefined;
+                const nextMsgId =
+                  typeof nextItem?.messageId === "string" ? nextItem.messageId : null;
+                const nextText = typeof nextItem?.text === "string" ? nextItem.text : "";
+                if (nextMsgId !== firstMsgId || !LEADING_SWITCH_SUMMARY_RE.test(nextText)) break;
+                groupEnd += 1;
+              }
             }
-          }
 
-          // Drop earlier summary-only duplicate chunks, keeping the final chunk (which holds the full prompt).
-          if (groupEnd > firstUserIdx) {
-            targetRows.splice(firstUserIdx, groupEnd - firstUserIdx);
-          }
+            if (groupEnd > firstUserIdx) {
+              targetRows.splice(firstUserIdx, groupEnd - firstUserIdx);
+            }
 
-          const kept = targetRows[firstUserIdx]!;
-          const keptItem = kept.parsed.item as Record<string, unknown>;
-          const rawPrompt = typeof keptItem.text === "string" ? keptItem.text : "";
-          const stripped = rawPrompt.replace(LEADING_SWITCH_SUMMARY_RE, "").trim();
-          const cleanText =
-            srcFirstUser?.text && !LEADING_SWITCH_SUMMARY_RE.test(srcFirstUser.text)
-              ? srcFirstUser.text
-              : stripped || rawPrompt;
+            const kept = targetRows[firstUserIdx]!;
+            const keptItem = kept.parsed.item as Record<string, unknown>;
+            const rawPrompt = typeof keptItem.text === "string" ? keptItem.text : "";
+            const stripped = rawPrompt.replace(LEADING_SWITCH_SUMMARY_RE, "").trim();
+            const cleanText =
+              srcFirstUser?.text && !LEADING_SWITCH_SUMMARY_RE.test(srcFirstUser.text)
+                ? srcFirstUser.text
+                : stripped || rawPrompt;
 
-          kept.parsed.providerPromptText = rawPrompt;
-          keptItem.text = cleanText;
-          if (srcFirstUser?.timestamp) {
-            kept.parsed.timestamp = srcFirstUser.timestamp;
-          }
-          if (
-            srcFirstUser?.images?.length &&
-            (!Array.isArray(keptItem.images) || keptItem.images.length === 0)
-          ) {
-            keptItem.images = [...srcFirstUser.images];
-          }
-          if (
-            srcFirstUser?.attachments?.length &&
-            (!Array.isArray(keptItem.attachments) || keptItem.attachments.length === 0)
-          ) {
-            keptItem.attachments = [...srcFirstUser.attachments];
+            kept.parsed.providerPromptText = rawPrompt;
+            keptItem.text = cleanText;
+            if (srcFirstUser?.timestamp) {
+              kept.parsed.timestamp = srcFirstUser.timestamp;
+            }
+            if (
+              srcFirstUser?.images?.length &&
+              (!Array.isArray(keptItem.images) || keptItem.images.length === 0)
+            ) {
+              keptItem.images = [...srcFirstUser.images];
+            }
+            if (
+              srcFirstUser?.attachments?.length &&
+              (!Array.isArray(keptItem.attachments) || keptItem.attachments.length === 0)
+            ) {
+              keptItem.attachments = [...srcFirstUser.attachments];
+            }
           }
         }
       }
 
       // Replace target scope rows/text/ranges atomically with contiguous 1..N sequence numbers.
-      db.prepare("DELETE FROM timeline_text WHERE scope_id = ?").run(targetScope.id);
-      db.prepare("DELETE FROM timeline_source_ranges WHERE scope_id = ?").run(targetScope.id);
-      db.prepare("DELETE FROM timeline_retirements WHERE scope_id = ?").run(targetScope.id);
-      db.prepare("DELETE FROM timeline_retired_keys WHERE scope_id = ?").run(targetScope.id);
-      db.prepare("DELETE FROM timeline_rows WHERE scope_id = ?").run(targetScope.id);
+      db.prepare("DELETE FROM timeline_text WHERE scope_id = ?").run(targetScopeId);
+      db.prepare("DELETE FROM timeline_source_ranges WHERE scope_id = ?").run(targetScopeId);
+      db.prepare("DELETE FROM timeline_retirements WHERE scope_id = ?").run(targetScopeId);
+      db.prepare("DELETE FROM timeline_retired_keys WHERE scope_id = ?").run(targetScopeId);
+      db.prepare("DELETE FROM timeline_rows WHERE scope_id = ?").run(targetScopeId);
 
       const insertRowStmt = db.prepare(
         "INSERT INTO timeline_rows (scope_id, seq_start, seq_end, retired_by, span_start, identity, identity_live, turn_id, turn_trigger, item_type, client_message_id, row) " +
@@ -2027,6 +2076,9 @@ export function preserveMultiHarnessTimeline(params: {
 
       let cursor = 1;
       let activeSegmentStartSeq = 0;
+      let prependedEndSeq = 0;
+      let writtenPreRows = 0;
+      let remappedTrackedSeq: number | null = null;
 
       const writeContiguousRow = (
         rec: StoredTimelineRowRec,
@@ -2070,6 +2122,7 @@ export function preserveMultiHarnessTimeline(params: {
           continue;
         }
         if (
+          switchSeq &&
           rec.seq_start === switchSeq &&
           rec.item_type === "provider_switch" &&
           newSegmentSessionId &&
@@ -2080,6 +2133,17 @@ export function preserveMultiHarnessTimeline(params: {
         }
         const chunks = preTextBySeq.get(rec.seq_start) ?? [];
         const assignedSeq = writeContiguousRow(rec, parsed, chunks, 0);
+        writtenPreRows += 1;
+        prependedEndSeq = cursor - 1;
+        if (
+          trackSeq !== null &&
+          trackSeq !== undefined &&
+          remappedTrackedSeq === null &&
+          trackSeq >= rec.seq_start &&
+          trackSeq <= rec.seq_end
+        ) {
+          remappedTrackedSeq = assignedSeq;
+        }
         if (rec.item_type === "provider_switch") {
           activeSegmentStartSeq = assignedSeq;
         }
@@ -2089,7 +2153,7 @@ export function preserveMultiHarnessTimeline(params: {
         writeContiguousRow(entry.rec, entry.parsed, entry.chunks, entry.rec.identity_live);
       }
 
-      const activeCount = preRows.length + targetRows.length;
+      const activeCount = writtenPreRows + targetRows.length;
       const activeMaxSeqEnd = cursor > 1 ? cursor - 1 : 0;
 
       db.prepare(
@@ -2101,11 +2165,16 @@ export function preserveMultiHarnessTimeline(params: {
         activeCount,
         activeMaxSeqEnd,
         activeSegmentStartSeq,
-        targetScope.id,
+        targetScopeId,
       );
 
       db.exec("COMMIT");
-      return { prependedRows: preRows.length, activeSegmentStartSeq };
+      return {
+        prependedRows: writtenPreRows,
+        prependedEndSeq,
+        activeSegmentStartSeq,
+        remappedTrackedSeq,
+      };
     } catch (error) {
       try {
         db.exec("ROLLBACK");
@@ -2142,6 +2211,35 @@ export function findPreResetBackup(
 ): string | undefined {
   const candidate = getBackupFilePath(agentId, provider, rawSessionId);
   return existsSync(candidate) ? candidate : undefined;
+}
+
+/** Hardlinks (or copies) an immutable pre-reset backup onto a forked/rewound agent. */
+export async function inheritPreResetBackup(params: {
+  sourceAgentId: string;
+  targetAgentId: string;
+  provider: string;
+  sourceRawSessionId: string | null | undefined;
+  targetRawSessionId: string | null | undefined;
+}): Promise<boolean> {
+  const { sourceAgentId, targetAgentId, provider, sourceRawSessionId, targetRawSessionId } = params;
+  if (!sourceRawSessionId || !targetRawSessionId) return false;
+  const srcPath = findPreResetBackup(sourceAgentId, provider, sourceRawSessionId);
+  if (!srcPath) return false;
+  const dstPath = getBackupFilePath(targetAgentId, provider, targetRawSessionId);
+  if (dstPath === srcPath || existsSync(dstPath)) return true;
+  try {
+    await mkdir(path.dirname(dstPath), { recursive: true });
+    try {
+      await link(srcPath, dstPath);
+    } catch {
+      const tmp = `${dstPath}.${process.pid}.${Date.now()}.tmp`;
+      await copyFile(srcPath, tmp);
+      await rename(tmp, dstPath);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Reads `previousSessions` from `$PASEO_HOME/agents/<scope>/<agentId>.json` if present. */
