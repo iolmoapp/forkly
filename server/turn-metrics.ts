@@ -41,7 +41,7 @@ import {
 } from "./forkers";
 import { withLocalDaemon } from "./local-daemon";
 
-interface NativeTurnStats {
+export interface NativeTurnStats {
   turnIndex: number;
   userText?: string;
   userMessageId?: string;
@@ -49,6 +49,9 @@ interface NativeTurnStats {
   endedAtMs?: number | null;
   hasOutput: boolean;
   data: MeasuredTurnData;
+  configuredModel?: string | null;
+  sessionProvider?: string | null;
+  sessionApi?: string | null;
   lastStepContextTokens?: number | null;
   firstStepPromptTokens?: number | null;
   lastStepCacheHitPct?: number | null;
@@ -73,6 +76,8 @@ export interface MetricsSegmentInput {
   provider: string;
   rawSessionId: string | null;
   nativeHandle: string | null;
+  switchSeq?: number | null;
+  localTurnCount?: number;
 }
 
 interface CacheEntry {
@@ -708,6 +713,7 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
       let effort = inheritedEffort;
       let modelContextWindow = inheritedContextWindow;
       let endedAtMs: number | null = null;
+      let lastActivityTs: number | null = null;
       let elapsedMs: number | null = null;
       let ttftMs: number | null = null;
       let hasError = false;
@@ -789,6 +795,9 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
             }
           } else if (p.type === "message" && p.role === "assistant") {
             hasAgentText = true;
+            if (ts !== null && (lastActivityTs === null || ts > lastActivityTs)) {
+              lastActivityTs = ts;
+            }
           } else if (typeof p.type === "string" && CODEX_TOOL_CALL_TYPES.has(p.type)) {
             const callId = typeof p.call_id === "string" ? p.call_id : typeof p.id === "string" ? p.id : `idx:${i}`;
             if (ts !== null) openTools.set(callId, ts);
@@ -809,6 +818,9 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
           const u = p.usage as Record<string, unknown> | undefined;
           if (u && typeof u === "object") {
             usageRecords.push({ ts, usage: u });
+            if (ts !== null && (lastActivityTs === null || ts > lastActivityTs)) {
+              lastActivityTs = ts;
+            }
             if (ts !== null && stepWindowStart !== null && ts >= stepWindowStart) {
               steppedModelMs += ts - stepWindowStart;
               hasSteppedModelMs = true;
@@ -837,6 +849,9 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
             if (!seenTokenTotals.has(totalKey)) {
               seenTokenTotals.add(totalKey);
               tokenCountSteps.push({ ts, usage: lastU, includesReasoning: includesReasoningHint });
+              if (ts !== null && (lastActivityTs === null || ts > lastActivityTs)) {
+                lastActivityTs = ts;
+              }
             }
           }
           continue;
@@ -855,9 +870,10 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
         }
       }
 
+      const resolvedEndMs = endedAtMs ?? lastActivityTs;
       const toolMs = toolIntervals.length > 0 ? totalIntervalsMs(toolIntervals) : null;
-      if (elapsedMs === null && startedAtMs !== null && endedAtMs !== null && endedAtMs >= startedAtMs) {
-        elapsedMs = endedAtMs - startedAtMs;
+      if (elapsedMs === null && startedAtMs !== null && resolvedEndMs !== null && resolvedEndMs >= startedAtMs) {
+        elapsedMs = resolvedEndMs - startedAtMs;
       }
 
       const activeSteps = usageRecords.length > 0 ? usageRecords : tokenCountSteps;
@@ -914,8 +930,9 @@ async function readCodexFileTurns(filePath: string): Promise<NativeTurnStats[]> 
         turnIndex: t,
         userText,
         startedAtMs,
-        endedAtMs,
+        endedAtMs: resolvedEndMs,
         hasOutput: hasUsage || (hasAgentText && !hasError),
+        configuredModel: model,
         lastStepContextTokens,
         firstStepPromptTokens,
         lastStepCacheHitPct,
@@ -1180,6 +1197,7 @@ async function readClaudeFileTurns(filePath: string): Promise<NativeTurnStats[]>
         startedAtMs,
         endedAtMs: endedAtMs ?? lastEventMs,
         hasOutput: stepOrder.length > 0,
+        configuredModel: configuredModel ?? lastAsstModel,
         lastStepContextTokens,
         firstStepPromptTokens,
         lastStepCacheHitPct,
@@ -1290,6 +1308,7 @@ function parseOpenCodeV2Turns(
     let lastEndMs: number | null = null;
     let model: string | null = null;
     let effort: string | null = null;
+    let sessionProvider: string | null = null;
 
     for (const st of g.steps) {
       const time = st.data.time as { created?: unknown; firstToken?: unknown; completed?: unknown } | undefined;
@@ -1320,9 +1339,15 @@ function parseOpenCodeV2Turns(
         }
       }
 
-      const mObj = st.data.model as { id?: unknown; variant?: unknown } | undefined;
+      const mObj = st.data.model as { id?: unknown; variant?: unknown; providerID?: unknown; provider?: unknown } | undefined;
       if (typeof mObj?.id === "string" && mObj.id) model = mObj.id;
       if (typeof mObj?.variant === "string") effort = normalizeEffortTag(mObj.variant);
+      const provStr =
+        (typeof mObj?.providerID === "string" && mObj.providerID) ||
+        (typeof mObj?.provider === "string" && mObj.provider) ||
+        (typeof st.data.providerID === "string" && st.data.providerID) ||
+        null;
+      if (provStr) sessionProvider = provStr;
 
       const tok = st.data.tokens as {
         input?: unknown;
@@ -1376,6 +1401,8 @@ function parseOpenCodeV2Turns(
       startedAtMs: g.startedAtMs,
       endedAtMs: lastEndMs,
       hasOutput: g.steps.length > 0,
+      configuredModel: model,
+      sessionProvider,
       lastStepContextTokens,
       firstStepPromptTokens,
       lastStepCacheHitPct,
@@ -1468,6 +1495,7 @@ function parseOpenCodeV1Turns(
     let lastEndMs: number | null = null;
     let model: string | null = null;
     let effort: string | null = null;
+    let sessionProvider: string | null = null;
 
     for (const st of g.steps) {
       const time = st.data.time as { created?: unknown; completed?: unknown } | undefined;
@@ -1491,6 +1519,9 @@ function parseOpenCodeV1Turns(
         hasModelMs = true;
       }
       if (typeof st.data.modelID === "string" && st.data.modelID) model = st.data.modelID;
+      if (typeof st.data.providerID === "string" && st.data.providerID) {
+        sessionProvider = st.data.providerID;
+      }
       if (typeof st.data.variant === "string") effort = normalizeEffortTag(st.data.variant);
       const tok = st.data.tokens as {
         input?: unknown;
@@ -1543,6 +1574,8 @@ function parseOpenCodeV1Turns(
       startedAtMs: g.startedAtMs,
       endedAtMs: lastEndMs,
       hasOutput: g.steps.length > 0,
+      configuredModel: model,
+      sessionProvider,
       lastStepContextTokens,
       firstStepPromptTokens,
       lastStepCacheHitPct,
@@ -1724,6 +1757,22 @@ async function readPiFileTurns(filePath: string): Promise<NativeTurnStats[]> {
       if (e.type === "message" && msg?.role === "user") userIndices.push(i);
     }
 
+    let lastEndMs: number | null = null;
+    let model: string | null = null;
+    let configuredModel: string | null = null;
+    let effort: string | null = null;
+    let sessionProvider: string | null = null;
+    let sessionApi: string | null = null;
+
+    // Scan leading model_change entries before the first user turn to capture initial Pi provider.
+    let activePiProvider: string | null = null;
+    for (let i = 0; i < (userIndices[0] ?? activeBranch.length); i += 1) {
+      const e = activeBranch[i]!;
+      if (e.type === "model_change" && typeof e.provider === "string" && e.provider.trim()) {
+        activePiProvider = e.provider.trim();
+      }
+    }
+
     const turns: NativeTurnStats[] = [];
     for (let t = 0; t < userIndices.length; t += 1) {
       const startIdx = userIndices[t]!;
@@ -1748,34 +1797,50 @@ async function readPiFileTurns(filePath: string): Promise<NativeTurnStats[]> {
       let lastStepCacheHitPct: number | null = null;
       let costUsd = 0;
       let hasCost = false;
-      let lastEndMs: number | null = null;
-      let model: string | null = null;
-      let effort: string | null = null;
+      lastEndMs = null;
+      model = null;
+      configuredModel = null;
+      effort = null;
+      sessionProvider = activePiProvider;
+      sessionApi = null;
 
       for (let i = startIdx + 1; i < endIdx; i += 1) {
         const e = activeBranch[i]!;
+        if (e.type === "model_change" && typeof e.provider === "string" && e.provider.trim()) {
+          activePiProvider = e.provider.trim();
+          sessionProvider = activePiProvider;
+          continue;
+        }
         if (e.type !== "message") continue;
         const msg = e.message as Record<string, unknown> | undefined;
         if (!msg) continue;
 
         if (msg.role === "assistant") {
           stepCount += 1;
+          if (typeof msg.provider === "string" && msg.provider.trim()) {
+            activePiProvider = msg.provider.trim();
+            sessionProvider = activePiProvider;
+          }
+          if (typeof msg.api === "string" && msg.api.trim()) {
+            sessionApi = msg.api.trim();
+          }
           const mName =
             (typeof msg.responseModel === "string" && msg.responseModel) ||
             (typeof msg.model === "string" && msg.model) ||
             null;
           if (mName) model = mName;
+          if (typeof msg.model === "string" && msg.model) configuredModel = msg.model;
           if (typeof msg.thinkingLevel === "string") effort = normalizeEffortTag(msg.thinkingLevel);
 
-          const ts = numOrNull(msg.timestamp);
+          const ts = numOrNull(msg.timestamp) ?? parseIsoMs(e.timestamp);
           const dur = numOrNull(msg.durationMs);
           if (dur !== null) {
             modelMs += dur;
           } else {
             hasModelMs = false;
           }
-          if (ts !== null && dur !== null) {
-            const end = ts + dur;
+          if (ts !== null) {
+            const end = dur !== null ? ts + dur : ts;
             if (lastEndMs === null || end > lastEndMs) lastEndMs = end;
           }
 
@@ -1839,6 +1904,9 @@ async function readPiFileTurns(filePath: string): Promise<NativeTurnStats[]> {
         startedAtMs,
         endedAtMs: lastEndMs,
         hasOutput: stepCount > 0,
+        configuredModel: configuredModel ?? model,
+        sessionProvider,
+        sessionApi,
         lastStepContextTokens,
         firstStepPromptTokens,
         lastStepCacheHitPct,
@@ -1869,13 +1937,13 @@ async function readPiFileTurns(filePath: string): Promise<NativeTurnStats[]> {
 // Segment Reader & Multi-Harness Timeline Alignment
 // ============================================================================
 
-interface SplitNativeSegmentTurns {
+export interface SplitNativeSegmentTurns {
   merged: NativeTurnStats[];
   live: NativeTurnStats[];
   backup: NativeTurnStats[];
 }
 
-async function readNativeSegmentSplitTurns(params: {
+export async function readNativeSegmentSplitTurns(params: {
   agentId: string;
   provider: string;
   rawSessionId: string;
@@ -2218,6 +2286,8 @@ interface ArchivedTurnMetricRecord {
   boundarySeqStart?: number;
   boundaryTimestamp?: string;
   userTimestampMs?: number | null;
+  elapsedMs?: number | null;
+  completedAtMs?: number | null;
   metrics: TurnMetricRow[];
 }
 
@@ -2368,6 +2438,8 @@ export function inheritTurnMetricsArchiveOnFork(params: {
       ...(target.boundarySeqStart !== undefined ? { boundarySeqStart: target.boundarySeqStart } : {}),
       ...(target.boundaryTimestamp ? { boundaryTimestamp: target.boundaryTimestamp } : src.boundaryTimestamp ? { boundaryTimestamp: src.boundaryTimestamp } : {}),
       ...(target.userTimestampMs !== undefined ? { userTimestampMs: target.userTimestampMs } : {}),
+      ...(typeof src.elapsedMs === "number" ? { elapsedMs: src.elapsedMs } : {}),
+      ...(typeof src.completedAtMs === "number" ? { completedAtMs: src.completedAtMs } : {}),
       metrics: src.metrics,
     });
   }
@@ -2444,6 +2516,27 @@ export async function collectAgentTurnMetrics(params: {
         : normalizeTurnMetricsToPi(tl.existingMetrics);
     if (merged.length === 0) continue;
 
+    const resolvedElapsedMs =
+      typeof native?.data.elapsedMs === "number" &&
+      Number.isFinite(native.data.elapsedMs) &&
+      native.data.elapsedMs >= 0
+        ? Math.round(native.data.elapsedMs)
+        : typeof archivedHit?.elapsedMs === "number" &&
+            Number.isFinite(archivedHit.elapsedMs) &&
+            archivedHit.elapsedMs >= 0
+          ? Math.round(archivedHit.elapsedMs)
+          : undefined;
+    const resolvedCompletedAtMs =
+      typeof native?.endedAtMs === "number" &&
+      Number.isFinite(native.endedAtMs) &&
+      native.endedAtMs > 0
+        ? Math.round(native.endedAtMs)
+        : typeof archivedHit?.completedAtMs === "number" &&
+            Number.isFinite(archivedHit.completedAtMs) &&
+            archivedHit.completedAtMs > 0
+          ? Math.round(archivedHit.completedAtMs)
+          : undefined;
+
     if (merged.length > 1) {
       const recKey =
         tl.boundarySeq !== undefined
@@ -2458,12 +2551,16 @@ export async function collectAgentTurnMetrics(params: {
         ...(tl.boundarySeqStart !== undefined ? { boundarySeqStart: tl.boundarySeqStart } : {}),
         ...(tl.boundaryTimestamp ? { boundaryTimestamp: tl.boundaryTimestamp } : {}),
         ...(tl.userTimestampMs !== null ? { userTimestampMs: tl.userTimestampMs } : {}),
+        ...(resolvedElapsedMs !== undefined ? { elapsedMs: resolvedElapsedMs } : {}),
+        ...(resolvedCompletedAtMs !== undefined ? { completedAtMs: resolvedCompletedAtMs } : {}),
         metrics: merged,
       };
       const prevRec = nextArchiveByKey.get(recKey);
       if (
         !prevRec ||
         prevRec.turnNumber !== nextRec.turnNumber ||
+        prevRec.elapsedMs !== nextRec.elapsedMs ||
+        prevRec.completedAtMs !== nextRec.completedAtMs ||
         prevRec.metrics.length !== nextRec.metrics.length ||
         JSON.stringify(prevRec.metrics) !== JSON.stringify(nextRec.metrics)
       ) {
@@ -2479,6 +2576,8 @@ export async function collectAgentTurnMetrics(params: {
       ...(tl.boundarySeqStart !== undefined ? { boundarySeqStart: tl.boundarySeqStart } : {}),
       ...(tl.boundaryMessageId ? { boundaryMessageId: tl.boundaryMessageId } : {}),
       ...(tl.boundaryTimestamp ? { boundaryTimestamp: tl.boundaryTimestamp } : {}),
+      ...(resolvedElapsedMs !== undefined ? { elapsedMs: resolvedElapsedMs } : {}),
+      ...(resolvedCompletedAtMs !== undefined ? { completedAtMs: resolvedCompletedAtMs } : {}),
       metrics: merged,
     });
   }

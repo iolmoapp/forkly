@@ -4,6 +4,8 @@ import { copyFile, cp, link, mkdir, readdir, readFile, rename, rm, writeFile } f
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { alignToolCallBoundaries, type ToolBoundaryItem } from "../shared/cacheAwareness";
+import { computeRestoredTurnTimestamps } from "../shared/turn-metrics";
 
 export interface NativeForkResult {
   importSessionId: string;
@@ -432,26 +434,34 @@ export async function forkPiSession(
   });
   const keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
   const endIdx = keptTurns < totalTurns ? userIndices[keptTurns]! : activeBranch.length;
-  const keptBranch = activeBranch.slice(0, endIdx);
+  const rawKeptBranch = activeBranch.slice(0, endIdx);
 
-  // Drop dangling assistant toolCall messages that lack matching toolResult entries.
-  while (keptBranch.length > 0) {
-    const last = keptBranch[keptBranch.length - 1]!;
-    const msg = last.message as { role?: unknown; content?: unknown } | undefined;
-    if (last.type === "message" && msg?.role === "assistant" && Array.isArray(msg.content)) {
-      const hasToolCall = msg.content.some(
-        (block) =>
-          typeof block === "object" &&
-          block !== null &&
-          (block as { type?: unknown }).type === "toolCall",
-      );
-      if (hasToolCall) {
-        keptBranch.pop();
-        continue;
+  // Enforce clean tool-call boundaries so a fork never leaves orphaned assistant toolCall entries
+  // (including multi-call assistant messages with partial toolResult entries).
+  const piBoundaryItems: ToolBoundaryItem[] = rawKeptBranch.map((entry) => {
+    const msg = entry.message as { role?: unknown; content?: unknown; toolCallId?: unknown } | undefined;
+    if (entry.type !== "message" || !msg) return {};
+    if (msg.role === "user") return { isUserTurn: true };
+    if (msg.role === "assistant" && Array.isArray(msg.content)) {
+      const toolCallIds: string[] = [];
+      for (const block of msg.content) {
+        if (typeof block !== "object" || block === null) continue;
+        const b = block as { type?: unknown; id?: unknown; callId?: unknown };
+        if (b.type === "toolCall" || b.type === "tool_use") {
+          const id = typeof b.id === "string" ? b.id : typeof b.callId === "string" ? b.callId : "";
+          toolCallIds.push(id || "__anon_tool_call__");
+        }
       }
+      return toolCallIds.length > 0 ? { toolCallIds } : {};
     }
-    break;
-  }
+    if (msg.role === "toolResult") {
+      const id = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
+      return id ? { toolResultIds: [id] } : {};
+    }
+    return {};
+  });
+  const alignedPi = alignToolCallBoundaries(piBoundaryItems, 0, rawKeptBranch.length);
+  const keptBranch = rawKeptBranch.slice(alignedPi.startIndex, alignedPi.endIndex);
 
   const newSessionId = randomUUID();
   const nowIso = new Date().toISOString();
@@ -592,7 +602,49 @@ export async function forkCodexSession(
     return { text };
   });
   const keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
-  const endLine = keptTurns < totalTurns ? turnStarts[keptTurns]! : lines.length;
+  const rawEndLine = keptTurns < totalTurns ? turnStarts[keptTurns]! : lines.length;
+
+  // Enforce clean Codex tool-call boundaries so forks never end on an unanswered function_call.
+  const codexBoundaryItems: ToolBoundaryItem[] = parsed.slice(0, rawEndLine).map((entry) => {
+    const payload = (entry.payload ?? {}) as Record<string, unknown>;
+    if (entry.type === "event_msg" && payload.type === "task_started") {
+      return { isUserTurn: true };
+    }
+    if (entry.type === "response_item") {
+      if (payload.type === "message" && payload.role === "user") {
+        return { isUserTurn: true };
+      }
+      if (
+        payload.type === "function_call" ||
+        payload.type === "custom_tool_call" ||
+        payload.type === "local_shell_call"
+      ) {
+        const callId =
+          typeof payload.call_id === "string"
+            ? payload.call_id
+            : typeof payload.id === "string"
+              ? payload.id
+              : "";
+        return callId ? { toolCallIds: [callId] } : {};
+      }
+      if (
+        payload.type === "function_call_output" ||
+        payload.type === "custom_tool_call_output" ||
+        payload.type === "local_shell_call_output"
+      ) {
+        const callId =
+          typeof payload.call_id === "string"
+            ? payload.call_id
+            : typeof payload.id === "string"
+              ? payload.id
+              : "";
+        return callId ? { toolResultIds: [callId] } : {};
+      }
+    }
+    return {};
+  });
+  const alignedCodex = alignToolCallBoundaries(codexBoundaryItems, 0, rawEndLine);
+  const endLine = Math.max(1, alignedCodex.endIndex);
 
   const newSessionId = randomUUID();
   const keptLines = lines.slice(0, endLine).map((ln) => ln.replaceAll(sourceSessionId, newSessionId));
@@ -1412,6 +1464,8 @@ export interface UserTurnAttachments {
   text: string;
   providerPromptText?: string | null;
   timestamp?: string | null;
+  endTimestamp?: string | null;
+  assistantTimestamps?: readonly string[];
   images: readonly Record<string, unknown>[];
   attachments: readonly Record<string, unknown>[];
 }
@@ -1426,8 +1480,14 @@ export interface SourceTurnPromptMeta {
 const WORKSPACE_FILE_BLOCK_RE = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/;
 const QUOTED_MESSAGE_BLOCK_RE =
   /^Quoted from (assistant message|user message|conversation)(?: \(@(quote-\d+)\))?:\n([\s\S]+)$/;
+const LEADING_SWITCH_SUMMARY_RE =
+  /^(?:\s*<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*)+/;
 const PROMPT_ATTACHMENT_BOUNDARY_RE =
   /(?:^|\n\n)(?=Workspace file: |Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n)/g;
+
+function stripLeadingSwitchSummaries(text: string): string {
+  return text.replace(LEADING_SWITCH_SUMMARY_RE, "").trim();
+}
 
 function baseNameOfPath(rawPath: string): string {
   const trimmed = rawPath.replace(/[\\/]+$/, "");
@@ -1503,15 +1563,16 @@ function parseAppendedTextAttachmentSuffix(suffix: string): Record<string, unkno
 
 /**
  * Extracts workspace-file/folder and message-quote text attachments appended inside Paseo's
- * `providerPromptText` beyond the clean `displayText`.
+ * `providerPromptText` beyond the clean `displayText`, stripping any leading harness-switch
+ * `<chat-history-summary>` prefix first so post-switch turn #1 recovers its attachments too.
  */
 export function extractAppendedTextAttachments(
   displayText: string,
   providerPromptText: string | null | undefined,
 ): Record<string, unknown>[] {
   if (!providerPromptText) return [];
-  const clean = displayText.trim();
-  const full = providerPromptText.trim();
+  const clean = stripLeadingSwitchSummaries(displayText);
+  const full = stripLeadingSwitchSummaries(providerPromptText);
   if (!full || full === clean) return [];
   if (!clean) return parseAppendedTextAttachmentSuffix(full);
   const prefix = `${clean}\n\n`;
@@ -1523,7 +1584,7 @@ export function splitFlattenedTextAttachments(rawText: string): {
   cleanText: string;
   attachments: Record<string, unknown>[];
 } | null {
-  const full = rawText.trim();
+  const full = stripLeadingSwitchSummaries(rawText);
   if (!full) return null;
   PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -1612,6 +1673,7 @@ function pairUserTurns(
   const sourceNorms = sourceTurns.map((s) => ({
     text: normalizeTurnText(s.text),
     provider: normalizeTurnText(s.providerPromptText ?? ""),
+    providerNoSummary: normalizeTurnText(stripLeadingSwitchSummaries(s.providerPromptText ?? "")),
   }));
   const pairs: Array<{ source: UserTurnAttachments; target: ParsedTargetUserRow }> = [];
   let cursor = 0;
@@ -1624,7 +1686,11 @@ function pairUserTurns(
     if (tgtNorm.length > 0) {
       for (let i = cursor; i < sourceTurns.length; i += 1) {
         const src = sourceNorms[i]!;
-        if ((src.provider && src.provider === tgtNorm) || src.text === tgtNorm) {
+        if (
+          (src.provider && src.provider === tgtNorm) ||
+          (src.providerNoSummary && src.providerNoSummary === tgtNorm) ||
+          src.text === tgtNorm
+        ) {
           matchIdx = i;
           break;
         }
@@ -1632,7 +1698,7 @@ function pairUserTurns(
       if (matchIdx === -1) {
         for (let i = cursor; i < sourceTurns.length; i += 1) {
           const src = sourceNorms[i]!;
-          const candidates = src.provider ? [src.provider, src.text] : [src.text];
+          const candidates = [src.provider, src.providerNoSummary, src.text].filter(Boolean);
           if (
             candidates.some(
               (c) =>
@@ -1664,10 +1730,9 @@ function pairUserTurns(
 }
 
 /**
- * Restores Paseo-persisted `item.images`, `item.attachments`, original timestamps, and clean
- * `item.text` / `providerPromptText` separation onto imported `user_message` rows in
- * `$PASEO_HOME/paseo.db` so text/folder/quote attachments never flatten into visible message text
- * while provider history reconciliation (`row.providerPromptText ?? row.item.text`) stays exact.
+ * Restores Paseo-persisted `item.images`, `item.attachments`, original user AND assistant/turn
+ * timestamps (preventing `importAgent` batch timestamps from inflating `"Worked for ..."`), and
+ * clean `item.text` / `providerPromptText` separation onto imported rows in `$PASEO_HOME/paseo.db`.
  */
 export function restoreTimelineUserAttachments(
   targetAgentId: string,
@@ -1679,6 +1744,12 @@ export function restoreTimelineUserAttachments(
   const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
   const dbPath = path.join(paseoHome, "paseo.db");
   if (!existsSync(dbPath)) return 0;
+
+  const parseTsMs = (raw: unknown): number | null => {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  };
 
   const db = new DatabaseSync(dbPath, { timeout: 5000 });
   try {
@@ -1701,30 +1772,65 @@ export function restoreTimelineUserAttachments(
 
       const rawRows = db
         .prepare(
-          "SELECT seq_start, row FROM timeline_rows WHERE scope_id = ? AND seq_start > ? AND item_type = 'user_message' AND retired_by IS NULL ORDER BY seq_start ASC",
+          "SELECT seq_start, item_type, row FROM timeline_rows WHERE scope_id = ? AND seq_start > ? AND retired_by IS NULL ORDER BY seq_start ASC",
         )
-        .all(scope.id, segmentStartSeq) as Array<{ seq_start: number; row: string }>;
+        .all(scope.id, segmentStartSeq) as Array<{
+        seq_start: number;
+        item_type: string;
+        row: string;
+      }>;
 
-      const targetRows: ParsedTargetUserRow[] = [];
+      interface ParsedNonUserRow {
+        seqStart: number;
+        itemType: string;
+        parsed: Record<string, unknown>;
+      }
+      interface ParsedTargetTurn {
+        user: ParsedTargetUserRow;
+        nonUserRows: ParsedNonUserRow[];
+      }
+
+      const targetTurns: ParsedTargetTurn[] = [];
+      let currentTurn: ParsedTargetTurn | null = null;
+
       for (const raw of rawRows) {
         try {
           const parsed = JSON.parse(raw.row) as Record<string, unknown>;
           const item = parsed.item as Record<string, unknown> | undefined;
-          if (!item || typeof item !== "object" || item.type !== "user_message") continue;
-          targetRows.push({
-            seqStart: raw.seq_start,
-            parsed,
-            item,
-            normText: normalizeTurnText(typeof item.text === "string" ? item.text : ""),
-          });
+          if (!item || typeof item !== "object") continue;
+          if (raw.item_type === "provider_switch") {
+            currentTurn = null;
+            continue;
+          }
+          if (raw.item_type === "user_message" && item.type === "user_message") {
+            const userRow: ParsedTargetUserRow = {
+              seqStart: raw.seq_start,
+              parsed,
+              item,
+              normText: normalizeTurnText(typeof item.text === "string" ? item.text : ""),
+            };
+            currentTurn = { user: userRow, nonUserRows: [] };
+            targetTurns.push(currentTurn);
+          } else if (currentTurn) {
+            currentTurn.nonUserRows.push({
+              seqStart: raw.seq_start,
+              itemType: raw.item_type,
+              parsed,
+            });
+          }
         } catch {
           // Skip malformed timeline row JSON.
         }
       }
 
-      if (targetRows.length === 0) {
+      if (targetTurns.length === 0) {
         db.exec("ROLLBACK");
         return 0;
+      }
+
+      const turnByUserSeq = new Map<number, ParsedTargetTurn>();
+      for (const turn of targetTurns) {
+        turnByUserSeq.set(turn.user.seqStart, turn);
       }
 
       const updateStmt = db.prepare(
@@ -1732,7 +1838,10 @@ export function restoreTimelineUserAttachments(
       );
       let patched = 0;
 
-      for (const { source, target } of pairUserTurns(sourceTurns, targetRows)) {
+      for (const { source, target } of pairUserTurns(
+        sourceTurns,
+        targetTurns.map((t) => t.user),
+      )) {
         let changed = false;
         if (
           source.images.length > 0 &&
@@ -1759,12 +1868,21 @@ export function restoreTimelineUserAttachments(
           const srcProviderNorm = source.providerPromptText
             ? normalizeTurnText(source.providerPromptText)
             : "";
+          const srcProviderNoSummaryNorm = source.providerPromptText
+            ? normalizeTurnText(stripLeadingSwitchSummaries(source.providerPromptText))
+            : "";
+          const targetNoSummary = stripLeadingSwitchSummaries(rawTargetText);
+          const targetNoSummaryNorm = normalizeTurnText(targetNoSummary);
           const matchesProviderPrompt = Boolean(
-            srcProviderNorm && srcProviderNorm === target.normText,
+            (srcProviderNorm && srcProviderNorm === target.normText) ||
+              (srcProviderNoSummaryNorm &&
+                (srcProviderNoSummaryNorm === target.normText ||
+                  srcProviderNoSummaryNorm === targetNoSummaryNorm)),
           );
           const startsWithSourcePrefix = Boolean(
             source.text.trim().length > 0 &&
-              rawTargetText.trim().startsWith(`${source.text.trim()}\n\n`),
+              (rawTargetText.trim().startsWith(`${source.text.trim()}\n\n`) ||
+                targetNoSummary.startsWith(`${source.text.trim()}\n\n`)),
           );
           if (matchesProviderPrompt || startsWithSourcePrefix) {
             resolvedCleanText = source.text;
@@ -1796,6 +1914,35 @@ export function restoreTimelineUserAttachments(
         if (changed) {
           updateStmt.run(JSON.stringify(target.parsed), scope.id, target.seqStart);
           patched += 1;
+        }
+
+        // Restore non-user row timestamps (reasoning, tool_call, assistant_message, etc.) so
+        // Paseo's "Worked for ..." duration and hover completion time match the original turn.
+        const fullTurn = turnByUserSeq.get(target.seqStart);
+        const startMs = parseTsMs(source.timestamp) ?? parseTsMs(target.parsed.timestamp);
+        if (fullTurn && fullTurn.nonUserRows.length > 0 && startMs !== null) {
+          const endMs = parseTsMs(source.endTimestamp);
+          const sourceAssistantMs = (source.assistantTimestamps ?? [])
+            .map((ts) => parseTsMs(ts))
+            .filter((ms): ms is number => ms !== null);
+          const restoredMsList = computeRestoredTurnTimestamps({
+            startMs,
+            endMs,
+            nonUserItemTypes: fullTurn.nonUserRows.map((r) => r.itemType),
+            sourceAssistantMs,
+            existingNonUserMs: fullTurn.nonUserRows.map((r) => parseTsMs(r.parsed.timestamp)),
+          });
+          for (let i = 0; i < fullTurn.nonUserRows.length; i += 1) {
+            const nextMs = restoredMsList[i];
+            if (nextMs === null || nextMs === undefined) continue;
+            const row = fullTurn.nonUserRows[i]!;
+            const nextIso = new Date(nextMs).toISOString();
+            if (row.parsed.timestamp !== nextIso) {
+              row.parsed.timestamp = nextIso;
+              updateStmt.run(JSON.stringify(row.parsed), scope.id, row.seqStart);
+              patched += 1;
+            }
+          }
         }
       }
 
@@ -1831,8 +1978,6 @@ interface StoredTimelineTextRec {
   seq: number;
   text_json: string;
 }
-
-const LEADING_SWITCH_SUMMARY_RE = /^\s*<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*/;
 
 /**
  * Prepends active conversation history (`seq_start <= prefixEndSeq`) from `sourceAgentId` into
@@ -2029,11 +2174,21 @@ export function preserveTimelinePrefix(params: {
             const kept = targetRows[firstUserIdx]!;
             const keptItem = kept.parsed.item as Record<string, unknown>;
             const rawPrompt = typeof keptItem.text === "string" ? keptItem.text : "";
-            const stripped = rawPrompt.replace(LEADING_SWITCH_SUMMARY_RE, "").trim();
+            const stripped = stripLeadingSwitchSummaries(rawPrompt);
+            const strippedSplit = stripped ? splitFlattenedTextAttachments(stripped) : null;
+            const hasKeptImages =
+              (Array.isArray(keptItem.images) && keptItem.images.length > 0) ||
+              Boolean(srcFirstUser?.images?.length);
+            const fallbackClean =
+              strippedSplit &&
+              strippedSplit.attachments.length > 0 &&
+              (strippedSplit.cleanText.trim().length > 0 || hasKeptImages)
+                ? strippedSplit.cleanText
+                : stripped || rawPrompt;
             const cleanText =
               srcFirstUser?.text && !LEADING_SWITCH_SUMMARY_RE.test(srcFirstUser.text)
                 ? srcFirstUser.text
-                : stripped || rawPrompt;
+                : fallbackClean;
 
             kept.parsed.providerPromptText = rawPrompt;
             keptItem.text = cleanText;

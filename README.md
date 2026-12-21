@@ -1,6 +1,6 @@
 # Forkly
 
-Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Pi-style Turn stats for [Paseo](https://paseo.sh). Fork any conversation up to any message without summary attachments, rewind & edit past messages, pin where model context begins, and view consistent OpenCode-style Context Window metrics (plus subscription/credit limits) and Pi-style Turn stats across Antigravity, Codex, Claude Code, OpenCode, and Pi on Desktop, Web, iOS, and Android.
+Native chat forking, universal message rewind & edit, pinned Context Start, warm-cache awareness with a live composer countdown, unified Context Window & quota tracking, and Pi-style Turn stats for [Paseo](https://paseo.sh). Fork any conversation up to any message without summary attachments, rewind & edit past messages, pin where model context begins with warm-cache break-even guidance, and view consistent OpenCode-style Context Window metrics (plus subscription/credit limits) and Pi-style Turn stats across Antigravity, Codex, Claude Code, OpenCode, and Pi on Desktop, Web, iOS, and Android.
 
 ![Forkly Hero](assets/hero.png)
 
@@ -12,8 +12,9 @@ Native chat forking, universal message rewind & edit, pinned Context Start with 
 - **Preserves attachments across the whole conversation on Fork & Rewind:** Keeps uploaded images and attachments on every previous message in forked and rewound chats (both in Paseo's timeline and in Antigravity's `.user_uploaded` directories, including shadow plugin homes), and restores the rewound message's attachments right alongside its text in the composer across all providers (including native Pi & OpenCode rewinds).
 - **Preserves your current harness, model, thinking level, and permissions:** Keeps whatever harness, model, thinking option, permissions mode, and provider toggles you currently have selected before rewinding or forking instead of reverting to earlier turn settings.
 - **Bulletproof multi-harness session support:** Chats that switched harnesses multiple times deduplicate chunked/rejected timeline rows, recover prior session IDs from Paseo's stored `previousSessions`, and align cutoff turns by native ID/text before cloning or rewinding, staging your current harness & settings in the composer if you branch into an earlier segment.
+- **Warm-cache awareness & live composer countdown (strictly warm-only):** Renders a compact tabular countdown pill directly to the left of Paseo's Context Window ring only while a provider prompt cache is active (Anthropic, OpenAI, and Google, including Pi & OpenCode sessions using those vendors). Vanishes immediately when you send, stays hidden while the agent works, restarts right after the turn completes, auto-clears at `0:00`, and reacts live to harness/model changes, forks, and rewinds. When staging a Context Start cut while warm, displays non-blocking break-even ROI guidance and a warm-epoch thrashing note; cold, expired, and local/uncached endpoints (Ollama, LM Studio, FreeLLMAPI) incur zero warnings and zero UI clutter. Includes per-provider TTL and pricing overrides in Forkly Settings.
 - **Unified Context Window & subscription quota display (including brand-new chats):** Shows the Context Window circle immediately in brand-new draft and zero-turn chats as well as active sessions, standardizes Paseo's popover across all 5 harnesses into OpenCode's layout (`Context window`, `% used`, `<used> / <max> tokens`, `Tokens`, `Cache (last reply)`, and `Cost` when non-zero), appends the subscription/free-credits quota card below for Antigravity, Codex, Claude Code, and OpenCode (omitted on Pi), and updates the ring and token stats immediately whenever you switch models or set, move, or clear a Context Start anchor.
-- **Unified Pi-style Turn stats across every supported harness:** Displays Pi's full Turn stats card (`Model (effort)`, `Speed`, `Elapsed`, `Model time`, `Tool time`, `TTFT` / `Average TTFT`, `Steps`, `Tokens`, `Cache`, and `Cost` when non-zero) for Antigravity, Codex, Claude Code, OpenCode, and Pi — on live, historical, forked, and multi-harness chats.
+- **Unified Pi-style Turn stats & accurate `"Worked for"` durations across Fork and Rewind:** Displays Pi's full Turn stats card (`Model (effort)`, `Speed`, `Elapsed`, `Model time`, `Tool time`, `TTFT` / `Average TTFT`, `Steps`, `Tokens`, `Cache`, and `Cost` when non-zero) for Antigravity, Codex, Claude Code, OpenCode, and Pi — on live, historical, forked, and multi-harness chats — and restores exact assistant completion timestamps on Fork & Rewind so `"Worked for ..."` durations never drift to import time.
 - **Timeline action bar & timestamp polish:** Orders the user prompt action bar cleanly (`timestamp · Copy · Rewind · Fork · Context Start`) and formats timestamps as `DD/MM/YYYY HH:MM` (e.g. `18/12/2026 00:08`) both under user messages and when hovering on `"Worked for ..."` under assistant replies.
 - **Native escape hatch:** Hold **Option / Alt + click** (Desktop/Web) or **long-press** (iOS/Android) on the fork icon to open Paseo's original fork menu anytime.
 - **Slash command & Command Center:** Run `/forkly [message-number] [optional prompt]` or trigger **Forkly: native chat copy** via `Cmd+K` / `Ctrl+K`.
@@ -21,6 +22,10 @@ Native chat forking, universal message rewind & edit, pinned Context Start with 
 ![Universal Rewind & Edit](assets/rewind.png)
 
 ![Pin Context Start From Any Message](assets/context.png)
+
+![Warm-Cache Awareness & Live Countdown](assets/cache.png)
+
+![Unified Context Window, Quota & Turn Stats](assets/metrics.png)
 
 ![Before and After](assets/before-after.png)
 

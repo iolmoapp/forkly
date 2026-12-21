@@ -15,6 +15,7 @@ import {
   listTurnsRpc,
 } from "../shared/contracts";
 import { getLiveSelectedConfig, restoreAgentComposerState } from "./native";
+import { ForklyWarmCacheTailTag } from "./warm-cache-banner";
 
 export function openForkedAgent(
   client: PluginClientContext,
@@ -190,6 +191,8 @@ function createTurnPickerPopover(client: PluginClientContext) {
             Copy native chat history up to any message
           </Text>
         </View>
+
+        <ForklyWarmCacheTailTag agentId={agentId} theme={theme} />
 
         {turnsQuery.isLoading ? (
           <View style={{ paddingVertical: 18, alignItems: "center" }}>

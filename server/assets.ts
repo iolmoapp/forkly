@@ -79,23 +79,35 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.4.9",
+      version: "1.5.0",
       description:
-        "Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+        "Native chat forking, universal rewind & edit, pinned Context Start, warm-cache countdown & ROI guardrails, unified Context Window & quota, and Pi-style Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
     };
   }
 
-  const [iconUri, heroUri, rewindUri, contextUri, beforeAfterUri, overview, manifestRaw, pkgRaw] =
-    await Promise.all([
-      readPngDataUri(path.join(root, "assets", "icon.png")),
-      readPngDataUri(path.join(root, "assets", "hero.png")),
-      readPngDataUri(path.join(root, "assets", "rewind.png")),
-      readPngDataUri(path.join(root, "assets", "context.png")),
-      readPngDataUri(path.join(root, "assets", "before-after.png")),
-      readFile(path.join(root, "OVERVIEW.md"), "utf8").catch(() => ""),
-      readFile(path.join(root, "paseo-plugin.json"), "utf8").catch(() => "{}"),
-      readFile(path.join(root, "package.json"), "utf8").catch(() => "{}"),
-    ]);
+  const [
+    iconUri,
+    heroUri,
+    rewindUri,
+    contextUri,
+    cacheUri,
+    metricsUri,
+    beforeAfterUri,
+    overview,
+    manifestRaw,
+    pkgRaw,
+  ] = await Promise.all([
+    readPngDataUri(path.join(root, "assets", "icon.png")),
+    readPngDataUri(path.join(root, "assets", "hero.png")),
+    readPngDataUri(path.join(root, "assets", "rewind.png")),
+    readPngDataUri(path.join(root, "assets", "context.png")),
+    readPngDataUri(path.join(root, "assets", "cache.png")),
+    readPngDataUri(path.join(root, "assets", "metrics.png")),
+    readPngDataUri(path.join(root, "assets", "before-after.png")),
+    readFile(path.join(root, "OVERVIEW.md"), "utf8").catch(() => ""),
+    readFile(path.join(root, "paseo-plugin.json"), "utf8").catch(() => "{}"),
+    readFile(path.join(root, "package.json"), "utf8").catch(() => "{}"),
+  ]);
 
   const manifest = JSON.parse(manifestRaw) as { description?: string };
   const pkg = JSON.parse(pkgRaw) as { version?: string; description?: string };
@@ -125,6 +137,24 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       caption:
         "Toggle Context Start beside Rewind or Fork to keep model context only from that point onwards while keeping your full visible timeline intact, including across multi-harness sessions.",
       uri: contextUri,
+    });
+  }
+  if (cacheUri) {
+    media.push({
+      id: "cache",
+      title: "Warm Cache",
+      caption:
+        "Live composer cache countdown and warm-cache-only break-even ROI guidance that vanish on send, restart after turn completion, and stay silent when cold or local.",
+      uri: cacheUri,
+    });
+  }
+  if (metricsUri) {
+    media.push({
+      id: "metrics",
+      title: "Metrics & Quota",
+      caption:
+        "Unified Context Window meter (including brand-new chats), subscription quota bars, Pi-style Turn stats, single-shot Fork & Edit, and exact turn timing across Fork and Rewind.",
+      uri: metricsUri,
     });
   }
   if (beforeAfterUri) {

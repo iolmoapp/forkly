@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { getListingAssets } from "./server/assets";
+import { setServerCacheSettings } from "./server/cache-awareness";
 import {
   cleanupPostSwitchHandoffIfNeeded,
   getActiveContextPromptForOpen,
@@ -9,6 +10,7 @@ import {
   finalizeRewind,
   forkAtTurn,
   forkFromUserMessage,
+  getCacheAwareness,
   getContextState,
   getContextWindowData,
   getDraftContextWindowData,
@@ -19,11 +21,13 @@ import {
   setContextAnchor,
   syncSettings,
 } from "./server/handlers";
+import { DEFAULT_FORKLY_SETTINGS, forklySettings } from "./shared/cacheAwareness";
 import {
   applyContextWindowRpc,
   finalizeRewindRpc,
   forkAtTurnRpc,
   forkFromUserMessageRpc,
+  getCacheAwarenessRpc,
   getContextStateRpc,
   getContextWindowDataRpc,
   getDraftContextWindowDataRpc,
@@ -37,6 +41,17 @@ import {
 } from "./shared/contracts";
 
 export default function contribute(server: PluginServerContext) {
+  const settings = server.registerSettings(forklySettings);
+  const applySettingsState = (state: Awaited<ReturnType<typeof settings.read>>) => {
+    if (state.status === "ready") {
+      setServerCacheSettings(state.values);
+    } else {
+      setServerCacheSettings(DEFAULT_FORKLY_SETTINGS);
+    }
+  };
+  void settings.read().then(applySettingsState).catch(() => undefined);
+  const stopSettingsSub = settings.subscribe(applySettingsState);
+
   server.handle(listTurnsRpc, listTurns);
   server.handle(forkAtTurnRpc, forkAtTurn);
   server.handle(forkFromUserMessageRpc, forkFromUserMessage);
@@ -50,6 +65,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getContextWindowDataRpc, getContextWindowData);
   server.handle(getDraftContextWindowDataRpc, getDraftContextWindowData);
   server.handle(refreshUsageReportRpc, refreshUsageReport);
+  server.handle(getCacheAwarenessRpc, getCacheAwareness);
   server.handle(getListingAssetsRpc, getListingAssets);
 
   const stopOpenHook = server.addHook("agent.open.before", async ({ request }) => {
@@ -58,9 +74,12 @@ export default function contribute(server: PluginServerContext) {
     if (!contextPrompt) return;
     const caps = (request as { capabilities?: { appendSystemPrompt?: boolean } }).capabilities;
     if (caps?.appendSystemPrompt === false) return;
+    const existing = (request.appendSystemPrompt ?? []).filter(
+      (block) => !block.includes("<attachly-switch-attachments>"),
+    );
     return {
       ...request,
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), contextPrompt],
+      appendSystemPrompt: [...existing, contextPrompt],
     };
   });
 
@@ -69,6 +88,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    stopSettingsSub();
     stopOpenHook();
     stopTurnAfterHook();
   };

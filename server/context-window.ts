@@ -1,12 +1,16 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { alignToolCallBoundaries, type ToolBoundaryItem } from "../shared/cacheAwareness";
 import type { ContextAnchor, StagedProviderSwitch } from "../shared/contracts";
 import {
+  extractAppendedTextAttachments,
   extractRawSessionId,
+  readSourceTurnPromptMetadata,
   resetProviderSessionToEmpty,
   stripSwitchHandoffFromSession,
   type AgentPersistenceLike,
+  type SourceTurnPromptMeta,
 } from "./forkers";
 import { withLocalDaemon } from "./local-daemon";
 
@@ -442,10 +446,41 @@ export function buildContextPromptFromEntries(params: {
   anchor: ContextAnchor | null;
   agent: Pick<ContextAgentSnapshot, "title" | "cwd">;
   forProviderSwitch?: boolean;
+  promptMetaBySeq?: ReadonlyMap<number, SourceTurnPromptMeta>;
 }): { prompt: string; includedItems: number; maxSeq: number; startIndex: number } {
-  const { entries, anchor, agent, forProviderSwitch } = params;
-  const startIndex = resolveAnchorStartIndex(entries, anchor);
-  const sliced = entries.slice(startIndex);
+  const { entries, anchor, agent, forProviderSwitch, promptMetaBySeq } = params;
+  const rawStartIndex = resolveAnchorStartIndex(entries, anchor);
+
+  // Enforce clean tool-call/result turn boundaries so slicing never orphans a tool_call from its tool_result.
+  const boundaryItems: ToolBoundaryItem[] = entries.map((e) => {
+    const item = e.item as Record<string, unknown>;
+    if (item.type === "user_message") return { isUserTurn: true };
+    if (item.type === "tool_call") {
+      const id =
+        (typeof item.toolCallId === "string" && item.toolCallId) ||
+        (typeof item.callId === "string" && item.callId) ||
+        (typeof item.id === "string" && item.id) ||
+        null;
+      const status = typeof item.status === "string" ? item.status.toLowerCase() : "completed";
+      const isPending = status === "running" || status === "pending" || status === "in_progress";
+      if (isPending) {
+        return { toolCallIds: [id ?? "__pending_tool_call__"] };
+      }
+      return id ? { toolCallIds: [id], toolResultIds: [id] } : {};
+    }
+    if (item.type === "tool_result") {
+      const id =
+        (typeof item.toolCallId === "string" && item.toolCallId) ||
+        (typeof item.callId === "string" && item.callId) ||
+        (typeof item.toolUseId === "string" && item.toolUseId) ||
+        null;
+      return id ? { toolResultIds: [id] } : {};
+    }
+    return {};
+  });
+  const aligned = alignToolCallBoundaries(boundaryItems, rawStartIndex, entries.length);
+  const startIndex = aligned.startIndex;
+  const sliced = entries.slice(startIndex, aligned.endIndex);
   const maxSeq = entries.reduce(
     (max, e) => Math.max(max, typeof e.seqEnd === "number" ? e.seqEnd : (e.seqStart ?? 0)),
     0,
@@ -463,7 +498,17 @@ export function buildContextPromptFromEntries(params: {
     if (item.type === "user_message") {
       const cleaned = stripEmbeddedSwitchSummary(item.text ?? "");
       const imgNotes = formatImageNotes(item.images);
-      const body = [cleaned, imgNotes].filter(Boolean).join("\n").trim();
+      const promptMeta =
+        entry.seqStart !== undefined ? promptMetaBySeq?.get(entry.seqStart) : undefined;
+      const appendedAtts = extractAppendedTextAttachments(
+        item.text ?? "",
+        promptMeta?.providerPromptText,
+      );
+      const attNotes = appendedAtts
+        .map((a) => (typeof a.text === "string" ? a.text.trim() : ""))
+        .filter(Boolean)
+        .join("\n\n");
+      const body = [cleaned, imgNotes, attNotes].filter(Boolean).join("\n\n").trim();
       if (!body) continue;
 
       const msgId = typeof item.messageId === "string" && item.messageId ? item.messageId : null;
@@ -493,6 +538,10 @@ export function buildContextPromptFromEntries(params: {
 
     if (item.type === "tool_call" && typeof item.name === "string" && item.name) {
       const status = typeof item.status === "string" && item.status ? item.status : "completed";
+      const lowerStatus = status.toLowerCase();
+      if (lowerStatus === "running" || lowerStatus === "pending" || lowerStatus === "in_progress") {
+        continue;
+      }
       blocks.push(`[Tool ${item.name}: ${status}]`);
     }
   }
@@ -514,24 +563,26 @@ export function buildContextPromptFromEntries(params: {
     fittedBlocks = [anchorBlock, "[...middle turns truncated to fit context budget...]", ...keptTail];
   }
 
-  const headerLines = [
+  // Keep static session metadata at the very top of the block so immutable prefix bytes stay stable.
+  const headerLines: string[] = [];
+  if (agent.title?.trim()) {
+    headerLines.push(`Conversation: ${agent.title.trim()}`);
+  }
+  if (agent.cwd?.trim()) {
+    headerLines.push(`Directory: ${agent.cwd.trim()}`);
+  }
+  headerLines.push(
     anchor
       ? "The user explicitly pinned the active conversation context to start from the message below."
       : "The user restored full conversation context for this session.",
     anchor
       ? "All earlier messages before this point were intentionally excluded. Treat ONLY the conversation below (plus any subsequent messages in this session) as active context, and do not reference or rely on omitted earlier messages."
       : "Treat the conversation below (plus any subsequent messages in this session) as the active conversation context.",
-  ];
+  );
   if (forProviderSwitch) {
     headerLines.push(
       "IMPORTANT: If a <chat-history-summary> block is also attached to the next prompt by a harness switch, ignore any earlier turns in it that precede the messages listed inside this <forkly-active-context> block.",
     );
-  }
-  if (agent.title?.trim()) {
-    headerLines.push(`Conversation: ${agent.title.trim()}`);
-  }
-  if (agent.cwd?.trim()) {
-    headerLines.push(`Directory: ${agent.cwd.trim()}`);
   }
 
   const prompt = [
@@ -604,11 +655,13 @@ export async function applyContextWindowForAgent(params: {
       stagedProviderSwitch?.provider && stagedProviderSwitch.provider !== agent.provider,
     );
 
+    const promptMetaBySeq = readSourceTurnPromptMetadata(agentId);
     const { prompt, includedItems, maxSeq } = buildContextPromptFromEntries({
       entries,
       anchor: selectedAnchor,
       agent,
       forProviderSwitch: isSwitchingProvider,
+      promptMetaBySeq,
     });
 
     if (isSwitchingProvider) {

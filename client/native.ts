@@ -17,6 +17,11 @@ import {
 import { Platform, Pressable, View } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import {
+  DEFAULT_FORKLY_SETTINGS,
+  type CacheAwarenessSnapshot,
+  type ForklySettingsValues,
+} from "../shared/cacheAwareness";
+import {
   isSupportedProvider,
   type ContextAnchor,
   type ContextWindowData,
@@ -31,7 +36,10 @@ import {
   normalizeSessionMetricsToOpenCode,
   normalizeTurnMetricsToPi,
   padZeroHourInTimeString,
+  parseDurationLabelMs,
+  resolveEffectiveTurnTiming,
 } from "../shared/turn-metrics";
+import { ForklyComposerCacheCountdown } from "./cache-countdown";
 import {
   ForklyColdDraftContextMeter,
   ForklyFallbackUsageSection,
@@ -126,6 +134,7 @@ interface RegisteredForkHandler {
   ) => Promise<void>;
   onLoadTurnMetrics?: (agentId: string) => Promise<{ turns: TurnMetricsEntry[] }>;
   onLoadContextWindow?: (agentId: string) => Promise<ContextWindowData>;
+  onLoadCacheAwareness?: (agentId: string) => Promise<CacheAwarenessSnapshot>;
   onLoadDraftContextWindow?: (input: {
     provider: string;
     model?: string | null;
@@ -152,7 +161,7 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v11");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v13");
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -191,10 +200,284 @@ const { AgentCtx, BoundaryCtx, UserMsgCtx, UserTimestampCtx, FooterTimestampCtx 
 
 // Live per-agent registries populated from Paseo's AgentControls and Composer props.
 const liveControlsByAgent = new Map<string, SelectedAgentConfig>();
+const liveControlsListeners = new Set<() => void>();
+let liveControlsNotifyQueued = false;
+
+function scheduleLiveControlsNotify(): void {
+  if (liveControlsNotifyQueued) return;
+  liveControlsNotifyQueued = true;
+  queueMicrotask(() => {
+    liveControlsNotifyQueued = false;
+    for (const listener of liveControlsListeners) listener();
+  });
+}
+
+export function subscribeLiveControls(listener: () => void): () => void {
+  liveControlsListeners.add(listener);
+  return () => liveControlsListeners.delete(listener);
+}
+
+/** Referentially stable read for `useSyncExternalStore`. */
+export function getCachedLiveSelectedConfig(agentId: string): SelectedAgentConfig | undefined {
+  return liveControlsByAgent.get(agentId);
+}
+
+/** Pre-seeds staged provider/model controls immediately after Fork/Rewind so countdown never flashes. */
+export function preseedLiveSelectedConfig(agentId: string, config: SelectedAgentConfig): void {
+  if (!agentId) return;
+  setBoundedMap(liveControlsByAgent, agentId, { ...config });
+  scheduleLiveControlsNotify();
+}
+
 const liveProviderByAgent = new Map<string, string>();
 const liveToastByAgent = new Map<string, HostToastLike>();
 const composerRestoreByAgent = new Map<string, ComposerRestoreFn>();
 const composerAttachmentsSetterByAgent = new Map<string, AttachmentsSetterFn>();
+
+// Per-agent run / submit state: keeps countdown strictly hidden from Send until turn completion.
+interface AgentRunFlags {
+  streamRunning: boolean;
+  inputRunning: boolean;
+}
+const agentRunFlagsByAgent = new Map<string, AgentRunFlags>();
+const agentSubmittingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const agentTurnStartedAtByAgent = new Map<string, number>();
+const agentRunningListeners = new Set<() => void>();
+let agentRunningNotifyQueued = false;
+
+function scheduleAgentRunningNotify(): void {
+  if (agentRunningNotifyQueued) return;
+  agentRunningNotifyQueued = true;
+  queueMicrotask(() => {
+    agentRunningNotifyQueued = false;
+    for (const listener of agentRunningListeners) listener();
+  });
+}
+
+export function subscribeAgentRunning(listener: () => void): () => void {
+  agentRunningListeners.add(listener);
+  return () => agentRunningListeners.delete(listener);
+}
+
+export function isAgentBusy(agentId: string): boolean {
+  if (!agentId) return false;
+  const flags = agentRunFlagsByAgent.get(agentId);
+  return Boolean(flags?.streamRunning || flags?.inputRunning || agentSubmittingTimers.has(agentId));
+}
+
+function getAgentTurnStartedAt(agentId: string): number | null {
+  return agentTurnStartedAtByAgent.get(agentId) ?? null;
+}
+
+function clearAgentSubmitting(agentId: string): void {
+  const timer = agentSubmittingTimers.get(agentId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    agentSubmittingTimers.delete(agentId);
+    scheduleAgentRunningNotify();
+  }
+}
+
+function markAgentSubmitting(agentId: string): void {
+  if (!agentId) return;
+  const prevTimer = agentSubmittingTimers.get(agentId);
+  if (prevTimer !== undefined) clearTimeout(prevTimer);
+  setBoundedMap(agentTurnStartedAtByAgent, agentId, Date.now());
+  const timer = setTimeout(() => {
+    agentSubmittingTimers.delete(agentId);
+    scheduleAgentRunningNotify();
+  }, 2500);
+  agentSubmittingTimers.set(agentId, timer);
+  scheduleAgentRunningNotify();
+}
+
+function syncAgentRunSource(
+  agentId: string,
+  source: "stream" | "input",
+  running: boolean,
+): { transitionedToIdle: boolean; turnStartedAtMs: number | null } {
+  if (!agentId) return { transitionedToIdle: false, turnStartedAtMs: null };
+  const prevFlags = agentRunFlagsByAgent.get(agentId) ?? {
+    streamRunning: false,
+    inputRunning: false,
+  };
+  const wasRunning = prevFlags.streamRunning || prevFlags.inputRunning;
+  const nextFlags: AgentRunFlags = {
+    streamRunning: source === "stream" ? running : prevFlags.streamRunning,
+    inputRunning: source === "input" ? running : prevFlags.inputRunning,
+  };
+  const nowRunning = nextFlags.streamRunning || nextFlags.inputRunning;
+  const changed =
+    prevFlags.streamRunning !== nextFlags.streamRunning ||
+    prevFlags.inputRunning !== nextFlags.inputRunning;
+
+  if (changed) {
+    setBoundedMap(agentRunFlagsByAgent, agentId, nextFlags);
+  }
+
+  if (nowRunning) {
+    // Real daemon running state took over from optimistic submitting timer.
+    clearAgentSubmitting(agentId);
+    if (!wasRunning) {
+      const existingStart = agentTurnStartedAtByAgent.get(agentId);
+      const now = Date.now();
+      if (!existingStart || now - existingStart > 10_000) {
+        setBoundedMap(agentTurnStartedAtByAgent, agentId, now);
+      }
+      // Drop pre-turn snapshot so no stale timer can leak while running or right after finish.
+      clearCachedCacheAwareness(agentId);
+    }
+    if (changed) scheduleAgentRunningNotify();
+    return { transitionedToIdle: false, turnStartedAtMs: null };
+  }
+
+  if (wasRunning && !nowRunning) {
+    clearAgentSubmitting(agentId);
+    const startedAt = agentTurnStartedAtByAgent.get(agentId) ?? null;
+    if (changed) scheduleAgentRunningNotify();
+    return { transitionedToIdle: true, turnStartedAtMs: startedAt };
+  }
+
+  return { transitionedToIdle: false, turnStartedAtMs: null };
+}
+
+// Deduplicated refresh coordinator for warm-cache snapshots with post-turn flush retries.
+const cacheRefreshSeqByAgent = new Map<string, number>();
+const cacheRefreshTimerByAgent = new Map<string, ReturnType<typeof setTimeout>>();
+
+function requestCacheAwarenessRefresh(
+  agentId: string,
+  handler: RegisteredForkHandler | null,
+  options: { expectFreshAfterMs?: number | null } = {},
+): void {
+  if (!agentId || !handler?.onLoadCacheAwareness) return;
+  if (isAgentBusy(agentId)) return;
+
+  const prevTimer = cacheRefreshTimerByAgent.get(agentId);
+  if (prevTimer !== undefined) {
+    clearTimeout(prevTimer);
+    cacheRefreshTimerByAgent.delete(agentId);
+  }
+
+  const seq = (cacheRefreshSeqByAgent.get(agentId) ?? 0) + 1;
+  setBoundedMap(cacheRefreshSeqByAgent, agentId, seq);
+  const expectFreshAfterMs = options.expectFreshAfterMs ?? null;
+  const retryDelays = [250, 650, 1300, 2200];
+
+  const attempt = (retryIndex: number) => {
+    if (cacheRefreshSeqByAgent.get(agentId) !== seq) return;
+    if (isAgentBusy(agentId)) return;
+    void handler
+      .onLoadCacheAwareness!(agentId)
+      .then((snap) => {
+        if (cacheRefreshSeqByAgent.get(agentId) !== seq) return;
+        if (isAgentBusy(agentId) || !snap) return;
+
+        const stillRunningOnServer = snap.turnInProgress === true;
+        const stalePreTurnTs =
+          expectFreshAfterMs !== null &&
+          snap.enabled &&
+          snap.family !== null &&
+          (snap.lastActivityTimestampMs === null ||
+            snap.lastActivityTimestampMs < expectFreshAfterMs - 1500);
+
+        if ((stillRunningOnServer || stalePreTurnTs) && retryIndex < retryDelays.length) {
+          const timer = setTimeout(() => {
+            cacheRefreshTimerByAgent.delete(agentId);
+            attempt(retryIndex + 1);
+          }, retryDelays[retryIndex]!);
+          cacheRefreshTimerByAgent.set(agentId, timer);
+          return;
+        }
+
+        if (!stillRunningOnServer) {
+          setCachedCacheAwareness(agentId, snap);
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  attempt(0);
+}
+
+// Shared reactive warm-cache snapshot store (synced across composer countdown, footer banner, and fork popover).
+const cacheAwarenessByAgent = new Map<string, CacheAwarenessSnapshot>();
+const cacheAwarenessListeners = new Set<() => void>();
+
+function notifyCacheAwarenessListeners(): void {
+  for (const listener of cacheAwarenessListeners) listener();
+}
+
+export function subscribeCacheAwareness(listener: () => void): () => void {
+  cacheAwarenessListeners.add(listener);
+  return () => cacheAwarenessListeners.delete(listener);
+}
+
+export function getCachedCacheAwareness(agentId: string): CacheAwarenessSnapshot | null {
+  return cacheAwarenessByAgent.get(agentId) ?? null;
+}
+
+export function setCachedCacheAwareness(agentId: string, snapshot: CacheAwarenessSnapshot): void {
+  const prev = cacheAwarenessByAgent.get(agentId);
+  if (
+    prev &&
+    prev.enabled === snapshot.enabled &&
+    prev.family === snapshot.family &&
+    prev.providerLabel === snapshot.providerLabel &&
+    prev.activeProvider === snapshot.activeProvider &&
+    prev.activeModel === snapshot.activeModel &&
+    prev.activeConfiguredModel === snapshot.activeConfiguredModel &&
+    prev.activeSessionProvider === snapshot.activeSessionProvider &&
+    prev.configuredModel === snapshot.configuredModel &&
+    prev.turnInProgress === snapshot.turnInProgress &&
+    prev.ttlMs === snapshot.ttlMs &&
+    prev.writeMultiplier === snapshot.writeMultiplier &&
+    prev.readMultiplier === snapshot.readMultiplier &&
+    prev.lastActivityTimestampMs === snapshot.lastActivityTimestampMs &&
+    prev.lastCacheBustSliceTimestampMs === snapshot.lastCacheBustSliceTimestampMs &&
+    prev.sliceOperation === snapshot.sliceOperation &&
+    prev.keptTokens === snapshot.keptTokens &&
+    prev.droppedTokens === snapshot.droppedTokens
+  ) {
+    return;
+  }
+  setBoundedMap(cacheAwarenessByAgent, agentId, snapshot);
+  notifyCacheAwarenessListeners();
+}
+
+export function clearCachedCacheAwareness(agentId: string): void {
+  if (cacheAwarenessByAgent.delete(agentId)) {
+    notifyCacheAwarenessListeners();
+  }
+}
+
+// Live Forkly warm-cache settings bridged from plugin-context components (`useSettings`).
+let liveForklySettings: ForklySettingsValues = DEFAULT_FORKLY_SETTINGS;
+const liveSettingsListeners = new Set<() => void>();
+
+export function subscribeLiveForklySettings(listener: () => void): () => void {
+  liveSettingsListeners.add(listener);
+  return () => liveSettingsListeners.delete(listener);
+}
+
+export function getLiveForklySettings(): ForklySettingsValues {
+  return liveForklySettings;
+}
+
+export function setLiveForklySettings(next: ForklySettingsValues): void {
+  const prev = liveForklySettings;
+  if (
+    prev.warmCacheAwarenessEnabled === next.warmCacheAwarenessEnabled &&
+    prev.anthropicTtlMinutes === next.anthropicTtlMinutes &&
+    prev.openaiTtlMinutes === next.openaiTtlMinutes &&
+    prev.googleTtlMinutes === next.googleTtlMinutes &&
+    prev.googleWritePricingMode === next.googleWritePricingMode
+  ) {
+    return;
+  }
+  liveForklySettings = next;
+  for (const listener of liveSettingsListeners) listener();
+}
 
 // Reactive per-agent Context Start anchor state (shared across UserMessage, TurnFooter, and MessageInput).
 const EMPTY_CONTEXT_STATE: AgentContextAnchorState = {
@@ -210,7 +493,7 @@ function notifyContextListeners(): void {
   for (const listener of contextListeners) listener();
 }
 
-function subscribeContextState(listener: () => void): () => void {
+export function subscribeContextState(listener: () => void): () => void {
   contextListeners.add(listener);
   return () => contextListeners.delete(listener);
 }
@@ -256,7 +539,7 @@ function notifyContextWindowListeners(): void {
   for (const listener of contextWindowListeners) listener();
 }
 
-function subscribeContextWindow(listener: () => void): () => void {
+export function subscribeContextWindow(listener: () => void): () => void {
   contextWindowListeners.add(listener);
   return () => contextWindowListeners.delete(listener);
 }
@@ -273,7 +556,7 @@ function setCachedContextWindow(agentId: string, data: ContextWindowData): void 
   notifyContextWindowListeners();
 }
 
-function getContextWindowRevision(agentId: string): number {
+export function getContextWindowRevision(agentId: string): number {
   return contextWindowRevisionByAgent.get(agentId) ?? 0;
 }
 
@@ -678,6 +961,62 @@ export function buildComposerAttachments(
   return result;
 }
 
+function composerAttachmentDedupeKey(raw: unknown, fallbackIdx: number): string {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return `raw:${fallbackIdx}`;
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind === "workspace_file" && typeof rec.path === "string") {
+    const sel = rec.selection as { kind?: string; startLine?: number; endLine?: number } | undefined;
+    const range =
+      sel?.kind === "line_range" && sel.startLine && sel.endLine
+        ? `${sel.startLine}-${sel.endLine}`
+        : "whole";
+    return `workspace_file:${rec.path.trim()}:${range}`;
+  }
+  if (rec.kind === "image") {
+    const meta = rec.metadata as { id?: string } | undefined;
+    if (meta?.id) return `image:${meta.id}`;
+  }
+  if (rec.kind === "file") {
+    const att = rec.attachment as { id?: string } | undefined;
+    if (att?.id) return `uploaded_file:${att.id}`;
+  }
+  if (rec.kind === "agent_attachment") {
+    const att = rec.attachment as Record<string, unknown> | undefined;
+    if (att?.type === "uploaded_file" && typeof att.id === "string") {
+      return `uploaded_file:${att.id}`;
+    }
+    if (att?.type === "text" && typeof att.text === "string") {
+      const wsMatch = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/.exec(att.text.trim());
+      if (wsMatch?.[1]) {
+        const range = wsMatch[2] && wsMatch[3] ? `${wsMatch[2]}-${wsMatch[3]}` : "whole";
+        return `workspace_file:${wsMatch[1].trim()}:${range}`;
+      }
+      return `text:${att.text.trim()}`;
+    }
+  }
+  return `other:${fallbackIdx}:${JSON.stringify(rec)}`;
+}
+
+/** Merges client-captured and server-recovered composer attachments without dropping mixed items. */
+export function mergeComposerAttachments(
+  primary: readonly unknown[],
+  secondary: readonly unknown[],
+): unknown[] {
+  if (secondary.length === 0) return [...primary];
+  if (primary.length === 0) return [...secondary];
+  const merged: unknown[] = [];
+  const seen = new Set<string>();
+  const push = (item: unknown, idx: number) => {
+    const key = composerAttachmentDedupeKey(item, idx);
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(item);
+  };
+  primary.forEach((item, idx) => push(item, idx));
+  secondary.forEach((item, idx) => push(item, primary.length + idx));
+  return merged;
+}
+
 /**
  * Restores prompt text, attachments, and/or staged provider switch into an agent's composer
  * once it mounts, working across Desktop, Web, iOS, and Android.
@@ -974,13 +1313,28 @@ function captureAgentControlsSnapshot(props: Record<string, unknown>): void {
       ? { ...(optionControls.options as Record<string, unknown>) }
       : undefined;
 
-  setBoundedMap(liveControlsByAgent, ownerKey, {
+  const nextConfig: SelectedAgentConfig = {
     ...(provider !== undefined ? { provider } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(modeId !== undefined ? { modeId } : {}),
     ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
     ...(options !== undefined ? { options } : {}),
-  });
+  };
+
+  const prev = liveControlsByAgent.get(ownerKey);
+  const providerOrModelChanged =
+    !prev || prev.provider !== nextConfig.provider || prev.model !== nextConfig.model;
+  const unchanged =
+    !providerOrModelChanged &&
+    prev.modeId === nextConfig.modeId &&
+    prev.thinkingOptionId === nextConfig.thinkingOptionId &&
+    JSON.stringify(prev.options ?? null) === JSON.stringify(nextConfig.options ?? null);
+  if (unchanged) return;
+
+  setBoundedMap(liveControlsByAgent, ownerKey, nextConfig);
+  if (providerOrModelChanged) {
+    scheduleLiveControlsNotify();
+  }
 }
 
 function resolveMutableJsxRuntime(): MutableJsxRuntime | null {
@@ -1116,6 +1470,42 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         if (retryTimer) clearTimeout(retryTimer);
       };
     }, [agentId, serverId, hasSupportedSegment, metricsRefreshKey, isRunning]);
+
+    const revision = useSyncExternalStore(
+      subscribeContextWindow,
+      () => getContextWindowRevision(agentId),
+      () => 0,
+    );
+    const prevMetricsKeyRef = useRef(metricsRefreshKey);
+
+    useEffect(() => {
+      const { transitionedToIdle, turnStartedAtMs } = syncAgentRunSource(
+        agentId,
+        "stream",
+        isRunning,
+      );
+      const boundaryAdvanced = !isRunning && metricsRefreshKey !== prevMetricsKeyRef.current;
+      prevMetricsKeyRef.current = metricsRefreshKey;
+
+      // Never start or update the countdown while the agent is actively running.
+      if (isRunning || !hasSupportedSegment) return;
+      const handler = pickHandler(state.handlers, serverId);
+      requestCacheAwarenessRefresh(agentId, handler, {
+        expectFreshAfterMs:
+          transitionedToIdle
+            ? (turnStartedAtMs ?? getAgentTurnStartedAt(agentId))
+            : boundaryAdvanced
+              ? getAgentTurnStartedAt(agentId)
+              : null,
+      });
+    }, [agentId, serverId, provider, hasSupportedSegment, metricsRefreshKey, isRunning, revision]);
+
+    useEffect(
+      () => () => {
+        syncAgentRunSource(agentId, "stream", false);
+      },
+      [agentId],
+    );
 
     const value = useMemo<AgentContextValue>(
       () => ({
@@ -1456,31 +1846,81 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     const rawCompletedAt =
       completedAt instanceof Date && Number.isFinite(completedAt.getTime()) ? completedAt : null;
-    const completedAtMs = rawCompletedAt?.getTime() ?? null;
+    const rawCompletedAtMs = rawCompletedAt?.getTime() ?? null;
+    const rawDurationMs =
+      typeof durationMs === "number" && Number.isFinite(durationMs) ? durationMs : null;
 
-    // Format completedAt as "DD/MM/YYYY HH:MM" for AssistantTurnFooter's timing hover & fallback label.
-    const formattedCompletedAt = useMemo(
-      () => (completedAtMs !== null ? formatDateTimeDdMmYyyyHhMm(completedAtMs) : null),
-      [completedAtMs],
+    const matchedTurn = useMemo(
+      () =>
+        agent?.hasSupportedSegment
+          ? matchTurnMetricsEntry(cachedTurns, boundary, rawCompletedAt)
+          : null,
+      [agent?.hasSupportedSegment, cachedTurns, boundary, rawCompletedAt],
     );
 
     const resolvedMetrics = useMemo(() => {
       const liveArr = Array.isArray(metrics) ? metrics : undefined;
       if (!agent?.hasSupportedSegment) return metrics;
-      const matched = matchTurnMetricsEntry(cachedTurns, boundary, rawCompletedAt);
-      if (matched && matched.metrics.length > 0) {
-        return mergePiTurnMetrics(liveArr, matched.metrics);
+      if (matchedTurn && matchedTurn.metrics.length > 0) {
+        return mergePiTurnMetrics(liveArr, matchedTurn.metrics);
       }
       if (liveArr && liveArr.length > 0) {
         return normalizeTurnMetricsToPi(liveArr);
       }
       return metrics;
-    }, [agent?.hasSupportedSegment, metrics, cachedTurns, boundary, rawCompletedAt]);
+    }, [agent?.hasSupportedSegment, metrics, matchedTurn]);
+
+    const effectiveTiming = useMemo(() => {
+      let nativeElapsedMs: number | null =
+        typeof matchedTurn?.elapsedMs === "number" && Number.isFinite(matchedTurn.elapsedMs)
+          ? matchedTurn.elapsedMs
+          : null;
+      if (nativeElapsedMs === null && Array.isArray(resolvedMetrics)) {
+        const elapsedRow = resolvedMetrics.find(
+          (r) =>
+            r &&
+            typeof r === "object" &&
+            typeof (r as { label?: unknown }).label === "string" &&
+            (r as { label: string }).label.toLowerCase() === "elapsed",
+        ) as { value?: string } | undefined;
+        if (elapsedRow?.value) {
+          nativeElapsedMs = parseDurationLabelMs(elapsedRow.value);
+        }
+      }
+      const nativeCompletedAtMs =
+        typeof matchedTurn?.completedAtMs === "number" && Number.isFinite(matchedTurn.completedAtMs)
+          ? matchedTurn.completedAtMs
+          : null;
+      return resolveEffectiveTurnTiming({
+        durationMs: rawDurationMs,
+        completedAtMs: rawCompletedAtMs,
+        nativeElapsedMs,
+        nativeCompletedAtMs,
+      });
+    }, [matchedTurn, resolvedMetrics, rawDurationMs, rawCompletedAtMs]);
+
+    const effectiveCompletedAt = useMemo(
+      () =>
+        effectiveTiming.corrected && typeof effectiveTiming.completedAtMs === "number"
+          ? new Date(effectiveTiming.completedAtMs)
+          : completedAt,
+      [effectiveTiming.corrected, effectiveTiming.completedAtMs, completedAt],
+    );
+    const effectiveCompletedAtMs =
+      effectiveCompletedAt instanceof Date && Number.isFinite(effectiveCompletedAt.getTime())
+        ? effectiveCompletedAt.getTime()
+        : null;
+
+    // Format completedAt as "DD/MM/YYYY HH:MM" for AssistantTurnFooter's timing hover & fallback label.
+    const formattedCompletedAt = useMemo(
+      () => (effectiveCompletedAtMs !== null ? formatDateTimeDdMmYyyyHhMm(effectiveCompletedAtMs) : null),
+      [effectiveCompletedAtMs],
+    );
 
     const inner = origJsx(OrigType, {
       ...rest,
-      completedAt,
-      durationMs,
+      completedAt: effectiveCompletedAt,
+      durationMs: effectiveTiming.corrected ? effectiveTiming.durationMs : durationMs,
       metrics: resolvedMetrics,
     });
     return origJsx(FooterTimestampCtx.Provider, {
@@ -1664,6 +2104,77 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     });
   }
 
+  function ForklyComposerCacheSlot(props: {
+    agentId: string;
+    serverId?: string;
+    isAgentRunning: boolean;
+  }) {
+    const { agentId, serverId, isAgentRunning } = props;
+    const snapshot = useSyncExternalStore(
+      subscribeCacheAwareness,
+      () => (agentId ? getCachedCacheAwareness(agentId) : null),
+      () => null,
+    );
+    const liveControls = useSyncExternalStore(
+      subscribeLiveControls,
+      () => (agentId ? getCachedLiveSelectedConfig(agentId) : undefined),
+      () => undefined,
+    );
+    const settings = useSyncExternalStore(
+      subscribeLiveForklySettings,
+      getLiveForklySettings,
+      getLiveForklySettings,
+    );
+    const revision = useSyncExternalStore(
+      subscribeContextWindow,
+      () => (agentId ? getContextWindowRevision(agentId) : 0),
+      () => 0,
+    );
+    const storeBusy = useSyncExternalStore(
+      subscribeAgentRunning,
+      () => (agentId ? isAgentBusy(agentId) : false),
+      () => false,
+    );
+
+    const busy = isAgentRunning || storeBusy;
+
+    // Track MessageInput's live running state directly so Send hides countdown immediately
+    // and finishing starts it immediately (even on already-open tabs after a plugin reload).
+    useEffect(() => {
+      if (!agentId) return;
+      const { transitionedToIdle, turnStartedAtMs } = syncAgentRunSource(
+        agentId,
+        "input",
+        isAgentRunning,
+      );
+      if (isAgentRunning || !settings.warmCacheAwarenessEnabled) return;
+      const handler = pickHandler(state.handlers, serverId);
+      if (transitionedToIdle) {
+        requestCacheAwarenessRefresh(agentId, handler, {
+          expectFreshAfterMs: turnStartedAtMs ?? getAgentTurnStartedAt(agentId),
+        });
+      } else if (getCachedCacheAwareness(agentId) === null) {
+        requestCacheAwarenessRefresh(agentId, handler);
+      }
+    }, [agentId, serverId, isAgentRunning, revision, settings.warmCacheAwarenessEnabled]);
+
+    useEffect(
+      () => () => {
+        if (agentId) syncAgentRunSource(agentId, "input", false);
+      },
+      [agentId],
+    );
+
+    if (busy) return null;
+
+    return origJsx(ForklyComposerCacheCountdown, {
+      snapshot,
+      settings,
+      selectedProvider: liveControls?.provider,
+      selectedModel: liveControls?.model,
+    });
+  }
+
   function ForklyMessageInputWrapper(rawProps: Record<string, unknown>) {
     const {
       __forklyOrigType: OrigType,
@@ -1676,46 +2187,64 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const serverId = typeof props.voiceServerId === "string" ? props.voiceServerId : undefined;
     const inputMode = typeof props.inputMode === "string" ? props.inputMode : "chat";
     const isReadOnly = props.readOnly === true;
+    const isAgentRunning = props.isAgentRunning === true;
     const applyingRef = useRef(false);
 
     const wrapDispatch = useCallback(
-      (origFn: unknown) => {
+      (origFn: unknown, hideCountdownOnSend: boolean) => {
         if (typeof origFn !== "function") return origFn;
         return async (arg: unknown) => {
           const fn = origFn as (payload: unknown) => unknown;
           if (!agentId) return fn(arg);
           const ctxState = getCachedContextState(agentId);
-          if (!ctxState.needsSync) {
-            return fn(arg);
+          if (ctxState.needsSync) {
+            if (applyingRef.current) return;
+            const handler = pickHandler(state.handlers, serverId);
+            if (handler?.onApplyContextWindow) {
+              applyingRef.current = true;
+              try {
+                await handler.onApplyContextWindow(
+                  agentId,
+                  liveProviderByAgent.get(agentId),
+                  liveToastByAgent.get(agentId),
+                );
+              } catch (error) {
+                liveToastByAgent
+                  .get(agentId)
+                  ?.error?.(
+                    error instanceof Error ? error.message : "Failed to apply context window",
+                  );
+                return;
+              } finally {
+                applyingRef.current = false;
+              }
+            }
           }
-          if (applyingRef.current) return;
-          const handler = pickHandler(state.handlers, serverId);
-          if (!handler?.onApplyContextWindow) {
-            return fn(arg);
+          // The act of sending immediately hides the cache countdown until the agent finishes.
+          if (hideCountdownOnSend) {
+            markAgentSubmitting(agentId);
           }
-          applyingRef.current = true;
           try {
-            await handler.onApplyContextWindow(
-              agentId,
-              liveProviderByAgent.get(agentId),
-              liveToastByAgent.get(agentId),
-            );
+            return await fn(arg);
           } catch (error) {
-            liveToastByAgent
-              .get(agentId)
-              ?.error?.(error instanceof Error ? error.message : "Failed to apply context window");
-            return;
-          } finally {
-            applyingRef.current = false;
+            if (hideCountdownOnSend) {
+              clearAgentSubmitting(agentId);
+            }
+            throw error;
           }
-          return fn(arg);
         };
       },
       [agentId, serverId],
     );
 
-    const wrappedOnSubmit = useMemo(() => wrapDispatch(origOnSubmit), [wrapDispatch, origOnSubmit]);
-    const wrappedOnQueue = useMemo(() => wrapDispatch(origOnQueue), [wrapDispatch, origOnQueue]);
+    const wrappedOnSubmit = useMemo(
+      () => wrapDispatch(origOnSubmit, true),
+      [wrapDispatch, origOnSubmit],
+    );
+    const wrappedOnQueue = useMemo(
+      () => wrapDispatch(origOnQueue, true),
+      [wrapDispatch, origOnQueue],
+    );
 
     const shouldInjectDraftMeter =
       origBeforeVoiceContent == null &&
@@ -1723,6 +2252,13 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       !isReadOnly &&
       agentId.length > 0 &&
       Boolean(serverId);
+
+    const shouldInjectLiveCacheCountdown =
+      !shouldInjectDraftMeter &&
+      origBeforeVoiceContent != null &&
+      inputMode === "chat" &&
+      !isReadOnly &&
+      agentId.length > 0;
 
     const resolvedBeforeVoiceContent = useMemo(
       () =>
@@ -1732,8 +2268,26 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
               { draftId: agentId, serverId },
               "forkly-draft-context-meter",
             )
-          : origBeforeVoiceContent,
-      [shouldInjectDraftMeter, agentId, serverId, origBeforeVoiceContent],
+          : shouldInjectLiveCacheCountdown
+            ? state.origJsxs(Fragment, {
+                children: [
+                  origJsx(
+                    ForklyComposerCacheSlot,
+                    { agentId, serverId, isAgentRunning },
+                    "forkly-composer-cache-countdown",
+                  ),
+                  origBeforeVoiceContent,
+                ],
+              })
+            : origBeforeVoiceContent,
+      [
+        shouldInjectDraftMeter,
+        shouldInjectLiveCacheCountdown,
+        agentId,
+        serverId,
+        isAgentRunning,
+        origBeforeVoiceContent,
+      ],
     );
 
     return origJsx(OrigType, {

@@ -1,27 +1,32 @@
-import type { PluginChatFooterItemProps, PluginClientContext } from "@getpaseo/plugin/client";
-import { useEffect } from "react";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
-import { setLivePluginTheme } from "./client/context-usage-card";
 import { createMobileFallbackPill, openForkedAgent } from "./client/fork-ui";
 import {
   buildComposerAttachments,
   bumpContextWindowRevision,
+  clearCachedCacheAwareness,
   getCachedContextState,
   getLiveSelectedConfig,
   installNativeReactOverrides,
+  isAgentBusy,
+  mergeComposerAttachments,
+  preseedLiveSelectedConfig,
   restoreAgentComposerState,
+  setCachedCacheAwareness,
   setCachedContextState,
   setForklyIconUri,
   type AfterNativeRewindInfo,
   type NativeRewindRequest,
 } from "./client/native";
 import { ForklyShowcaseScreen } from "./client/settings-showcase";
+import { ForklyChatFooter } from "./client/warm-cache-banner";
 import { installNativeForkOverride, type NativeForkClickTarget } from "./client/web";
 import {
   applyContextWindowRpc,
   finalizeRewindRpc,
   forkAtTurnRpc,
   forkFromUserMessageRpc,
+  getCacheAwarenessRpc,
   getContextStateRpc,
   getContextWindowDataRpc,
   getDraftContextWindowDataRpc,
@@ -34,13 +39,6 @@ import {
   type ContextAnchor,
   type StagedProviderSwitch,
 } from "./shared/contracts";
-
-function ForklyThemeBridge({ theme }: PluginChatFooterItemProps) {
-  useEffect(() => {
-    setLivePluginTheme(theme);
-  }, [theme]);
-  return null;
-}
 
 function parseSlashArgs(raw: string): { cutoffTurn?: number; prompt?: string } {
   const trimmed = raw.trim();
@@ -78,14 +76,22 @@ export default function contribute(client: PluginClientContext) {
     })
     .catch(() => undefined);
 
-  // Immediately hydrate inherited Context Start state on newly forked/rewound tabs so the selected
-  // pin and trimmed Context Window meter render accurately on frame 0.
+  // Immediately hydrate inherited Context Start & warm-cache state on newly forked/rewound tabs so
+  // the selected pin, trimmed Context Window meter, and live cache countdown render on frame 0.
   const hydrateAgentContextState = (agentId: string) => {
     void client
       .rpc(getContextStateRpc, { agentId })
       .then((cs) => {
         setCachedContextState(agentId, cs);
         bumpContextWindowRevision(agentId);
+      })
+      .catch(() => undefined);
+    void client
+      .rpc(getCacheAwarenessRpc, { agentId })
+      .then((snap) => {
+        if (!isAgentBusy(agentId) && !snap.turnInProgress) {
+          setCachedCacheAwareness(agentId, snap);
+        }
       })
       .catch(() => undefined);
   };
@@ -103,6 +109,15 @@ export default function contribute(client: PluginClientContext) {
         ...(target.boundaryTimestamp ? { boundaryTimestamp: target.boundaryTimestamp } : {}),
         ...(selectedConfig ? { selectedConfig } : {}),
       });
+      if (res.stagedProviderSwitch) {
+        preseedLiveSelectedConfig(res.agentId, {
+          provider: res.stagedProviderSwitch.provider,
+          model: res.stagedProviderSwitch.model,
+          modeId: res.stagedProviderSwitch.modeId,
+          thinkingOptionId: res.stagedProviderSwitch.thinkingOptionId,
+          options: res.stagedProviderSwitch.providerOptions,
+        });
+      }
       hydrateAgentContextState(res.agentId);
       openForkedAgent(client, res.workspaceId ?? target.workspaceId, res.agentId);
       if (res.stagedProviderSwitch) {
@@ -142,6 +157,15 @@ export default function contribute(client: PluginClientContext) {
         rewoundText: req.rewoundText,
         ...(selectedConfig ? { selectedConfig } : {}),
       });
+      if (res.stagedProviderSwitch) {
+        preseedLiveSelectedConfig(res.agentId, {
+          provider: res.stagedProviderSwitch.provider,
+          model: res.stagedProviderSwitch.model,
+          modeId: res.stagedProviderSwitch.modeId,
+          thinkingOptionId: res.stagedProviderSwitch.thinkingOptionId,
+          options: res.stagedProviderSwitch.providerOptions,
+        });
+      }
       hydrateAgentContextState(res.agentId);
 
       const resolvedWorkspaceId = res.workspaceId ?? req.workspaceId ?? null;
@@ -160,8 +184,10 @@ export default function contribute(client: PluginClientContext) {
         res.rewoundImages,
         res.rewoundAttachments,
       );
-      const restoredAttachments =
-        req.composerAttachments.length > 0 ? req.composerAttachments : serverAttachments;
+      const restoredAttachments = mergeComposerAttachments(
+        req.composerAttachments,
+        serverAttachments,
+      );
 
       restoreAgentComposerState(
         client,
@@ -219,6 +245,15 @@ export default function contribute(client: PluginClientContext) {
         rewoundText: req.rewoundText,
         ...(selectedConfig ? { selectedConfig } : {}),
       });
+      if (res.stagedProviderSwitch) {
+        preseedLiveSelectedConfig(res.agentId, {
+          provider: res.stagedProviderSwitch.provider,
+          model: res.stagedProviderSwitch.model,
+          modeId: res.stagedProviderSwitch.modeId,
+          thinkingOptionId: res.stagedProviderSwitch.thinkingOptionId,
+          options: res.stagedProviderSwitch.providerOptions,
+        });
+      }
       hydrateAgentContextState(res.agentId);
 
       const resolvedWorkspaceId = res.workspaceId ?? targetWorkspaceId;
@@ -242,8 +277,10 @@ export default function contribute(client: PluginClientContext) {
         res.rewoundImages,
         res.rewoundAttachments,
       );
-      const restoredAttachments =
-        req.composerAttachments.length > 0 ? req.composerAttachments : serverAttachments;
+      const restoredAttachments = mergeComposerAttachments(
+        req.composerAttachments,
+        serverAttachments,
+      );
 
       restoreAgentComposerState(
         client,
@@ -297,6 +334,7 @@ export default function contribute(client: PluginClientContext) {
     }
 
     // Preserve Context Start pin if it precedes the native rewind point; clear it if it was rewound away.
+    // Always refresh Context Window & warm-cache countdown after native in-place rewind (Pi / OpenCode v2).
     const curCtx = getCachedContextState(info.agentId);
     if (
       curCtx.anchor &&
@@ -311,7 +349,11 @@ export default function contribute(client: PluginClientContext) {
           bumpContextWindowRevision(info.agentId);
         })
         .catch(() => undefined);
-    } else if (curCtx.anchor) {
+      void client
+        .rpc(getCacheAwarenessRpc, { agentId: info.agentId })
+        .then((snap) => setCachedCacheAwareness(info.agentId, snap))
+        .catch(() => undefined);
+    } else {
       hydrateAgentContextState(info.agentId);
     }
 
@@ -325,6 +367,16 @@ export default function contribute(client: PluginClientContext) {
             providerOptions: selected.options ? { ...selected.options } : {},
           }
         : null;
+
+    if (stagedProviderSwitch) {
+      preseedLiveSelectedConfig(info.agentId, {
+        provider: stagedProviderSwitch.provider,
+        model: stagedProviderSwitch.model,
+        modeId: stagedProviderSwitch.modeId,
+        thinkingOptionId: stagedProviderSwitch.thinkingOptionId,
+        options: stagedProviderSwitch.providerOptions,
+      });
+    }
 
     if (info.composerAttachments.length > 0 || stagedProviderSwitch) {
       // Run slightly after Paseo's native completeRewind(text) so attachments & staged switch stick cleanly.
@@ -352,6 +404,10 @@ export default function contribute(client: PluginClientContext) {
 
   const handleLoadContextWindow = async (agentId: string) => {
     return client.rpc(getContextWindowDataRpc, { agentId });
+  };
+
+  const handleLoadCacheAwareness = async (agentId: string) => {
+    return client.rpc(getCacheAwarenessRpc, { agentId });
   };
 
   const handleLoadDraftContextWindow = async (input: {
@@ -414,6 +470,10 @@ export default function contribute(client: PluginClientContext) {
       appliedAnchorKey: res.appliedAnchorKey,
       needsSync: (cur.anchor?.anchorKey ?? null) !== res.appliedAnchorKey,
     });
+    if (res.resetPerformed) {
+      // Immediately clear pre-reset warm countdown so the composer reflects the fresh cold session.
+      clearCachedCacheAwareness(agentId);
+    }
     bumpContextWindowRevision(agentId);
 
     if (res.resetPerformed) {
@@ -438,6 +498,7 @@ export default function contribute(client: PluginClientContext) {
     onApplyContextWindow: handleApplyContextWindow,
     onLoadTurnMetrics: handleLoadTurnMetrics,
     onLoadContextWindow: handleLoadContextWindow,
+    onLoadCacheAwareness: handleLoadCacheAwareness,
     onLoadDraftContextWindow: handleLoadDraftContextWindow,
     onRefreshUsageReport: handleRefreshUsageReport,
   });
@@ -445,11 +506,11 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(stopReactOverrides);
   }
 
-  // Zero-UI bridge that forwards Paseo's live theme tokens to Forkly's native Context Window usage cards.
+  // Syncs Paseo's live theme tokens AND renders warm-cache ROI guidance only when a Context Start slice is staged while warm.
   cleanups.push(
     client.addChatFooterItem({
       id: "forkly-theme-bridge",
-      Component: ForklyThemeBridge,
+      Component: ForklyChatFooter,
     }),
   );
 
@@ -496,6 +557,15 @@ export default function contribute(client: PluginClientContext) {
           ...(prompt ? { prompt } : {}),
           ...(selectedConfig ? { selectedConfig } : {}),
         });
+        if (res.stagedProviderSwitch) {
+          preseedLiveSelectedConfig(res.agentId, {
+            provider: res.stagedProviderSwitch.provider,
+            model: res.stagedProviderSwitch.model,
+            modeId: res.stagedProviderSwitch.modeId,
+            thinkingOptionId: res.stagedProviderSwitch.thinkingOptionId,
+            options: res.stagedProviderSwitch.providerOptions,
+          });
+        }
         hydrateAgentContextState(res.agentId);
         workspaceLayout.open({
           panelId: "paseo/agent",
@@ -531,6 +601,15 @@ export default function contribute(client: PluginClientContext) {
           agentId: agent.id,
           ...(selectedConfig ? { selectedConfig } : {}),
         });
+        if (res.stagedProviderSwitch) {
+          preseedLiveSelectedConfig(res.agentId, {
+            provider: res.stagedProviderSwitch.provider,
+            model: res.stagedProviderSwitch.model,
+            modeId: res.stagedProviderSwitch.modeId,
+            thinkingOptionId: res.stagedProviderSwitch.thinkingOptionId,
+            options: res.stagedProviderSwitch.providerOptions,
+          });
+        }
         hydrateAgentContextState(res.agentId);
         workspaceLayout.open({
           panelId: "paseo/agent",

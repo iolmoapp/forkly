@@ -1,8 +1,8 @@
 {
   "name": "forkly",
-  "version": "1.4.9",
+  "version": "1.5.0",
   "private": true,
-  "description": "Native chat forking, universal message rewind & edit, pinned Context Start with live Context Window tracking, and unified Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+  "description": "Native chat forking, universal rewind & edit, pinned Context Start, warm-cache countdown & ROI guardrails, unified Context Window & quota, and Pi-style Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -22,7 +22,8 @@
     "shared/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
     "@getpaseo/client": "0.20.3"

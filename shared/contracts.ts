@@ -202,6 +202,8 @@ export const turnMetricsEntrySchema = z.object({
   boundarySeqStart: z.number().int().nonnegative().optional(),
   boundaryMessageId: z.string().min(1).optional(),
   boundaryTimestamp: z.string().min(1).optional(),
+  elapsedMs: z.number().nonnegative().optional(),
+  completedAtMs: z.number().positive().optional(),
   metrics: z.array(turnMetricRowSchema),
 });
 
@@ -307,6 +309,40 @@ export const refreshUsageReportRpc = defineRpc({
   output: z.object({
     report: fallbackUsageReportSchema.nullable(),
   }),
+});
+
+export const cacheAwarenessSnapshotSchema = z.object({
+  enabled: z.boolean(),
+  family: z.enum(["anthropic", "openai", "google"]).nullable(),
+  providerLabel: z.string().nullable(),
+  activeProvider: z.string().nullable().optional(),
+  activeModel: z.string().nullable().optional(),
+  activeConfiguredModel: z.string().nullable().optional(),
+  activeSessionProvider: z.string().nullable().optional(),
+  configuredModel: z.string().nullable().optional(),
+  turnInProgress: z.boolean().optional(),
+  ttlMs: z.number().int().nonnegative(),
+  writeMultiplier: z.number().nonnegative(),
+  readMultiplier: z.number().nonnegative(),
+  lastActivityTimestampMs: z.number().nullable(),
+  lastCacheBustSliceTimestampMs: z.number().nullable(),
+  sliceOperation: z
+    .enum(["tail_fork", "head_cut", "middle_cut", "range_slice", "restore_full"])
+    .nullable(),
+  keptTokens: z.number().nonnegative(),
+  droppedTokens: z.number().nonnegative(),
+});
+
+export type CacheAwarenessSnapshotDto = z.infer<typeof cacheAwarenessSnapshotSchema>;
+
+export const getCacheAwarenessRpc = defineRpc({
+  name: "fork.cache_awareness",
+  input: z.object({
+    agentId: z.string().min(1),
+    selectedProvider: z.string().nullable().optional(),
+    selectedModel: z.string().nullable().optional(),
+  }),
+  output: cacheAwarenessSnapshotSchema,
 });
 
 export const getListingAssetsRpc = defineRpc({

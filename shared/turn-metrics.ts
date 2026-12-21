@@ -248,7 +248,7 @@ export function buildPiTurnMetrics(data: MeasuredTurnData): TurnMetricRow[] {
   return rows;
 }
 
-function parseDurationLabelMs(raw: string | undefined): number | null {
+export function parseDurationLabelMs(raw: string | undefined): number | null {
   if (!raw) return null;
   const s = raw.trim();
   if (s === "<0.1s") return 40;
@@ -524,4 +524,134 @@ export function formatDateTimeDdMmYyyyHhMm(
   const hh = String(date.getHours()).padStart(2, "0");
   const min = String(date.getMinutes()).padStart(2, "0");
   return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
+}
+
+/**
+ * Computes restored monotonic timestamps for all non-user rows (`reasoning`, `tool_call`,
+ * `assistant_message`, etc.) inside an imported turn so `importAgent` batch timestamps never
+ * corrupt Paseo's `"Worked for ..."` duration or hover completion times.
+ */
+export function computeRestoredTurnTimestamps(params: {
+  startMs: number;
+  endMs: number | null;
+  nonUserItemTypes: readonly string[];
+  sourceAssistantMs?: readonly number[];
+  existingNonUserMs?: readonly (number | null)[];
+}): Array<number | null> {
+  const { startMs, endMs, nonUserItemTypes, sourceAssistantMs, existingNonUserMs } = params;
+  const count = nonUserItemTypes.length;
+  if (count === 0) return [];
+  if (!Number.isFinite(startMs) || startMs <= 0) return new Array<number | null>(count).fill(null);
+
+  if (endMs !== null && Number.isFinite(endMs) && endMs >= startMs) {
+    if (count === 1) return [Math.round(endMs)];
+
+    const assistantIndices: number[] = [];
+    for (let i = 0; i < count; i += 1) {
+      if (nonUserItemTypes[i] === "assistant_message") assistantIndices.push(i);
+    }
+
+    const validAssistantAnchors =
+      Array.isArray(sourceAssistantMs) &&
+      sourceAssistantMs.length > 0 &&
+      sourceAssistantMs.length === assistantIndices.length &&
+      sourceAssistantMs.every((t, idx) => {
+        if (!Number.isFinite(t) || t < startMs || t > endMs) return false;
+        return idx === 0 || t >= sourceAssistantMs[idx - 1]!;
+      });
+
+    if (validAssistantAnchors && sourceAssistantMs) {
+      const anchors: Array<{ idx: number; ms: number }> = [{ idx: -1, ms: startMs }];
+      for (let k = 0; k < assistantIndices.length; k += 1) {
+        anchors.push({ idx: assistantIndices[k]!, ms: sourceAssistantMs[k]! });
+      }
+      if (anchors[anchors.length - 1]!.idx < count - 1) {
+        anchors.push({ idx: count - 1, ms: endMs });
+      }
+
+      const result = new Array<number | null>(count).fill(null);
+      for (let a = 0; a < anchors.length - 1; a += 1) {
+        const left = anchors[a]!;
+        const right = anchors[a + 1]!;
+        const span = Math.max(1, right.idx - left.idx);
+        for (let idx = left.idx + 1; idx <= right.idx; idx += 1) {
+          const frac = (idx - left.idx) / span;
+          result[idx] = Math.round(left.ms + (right.ms - left.ms) * frac);
+        }
+      }
+      return result;
+    }
+
+    const result: Array<number | null> = [];
+    for (let i = 0; i < count; i += 1) {
+      result.push(Math.round(startMs + ((endMs - startMs) * (i + 1)) / count));
+    }
+    return result;
+  }
+
+  // Without a known endMs, guard against obvious import-time batch-stamping (e.g. 91h drift).
+  const validExisting = (existingNonUserMs ?? []).filter(
+    (t): t is number => typeof t === "number" && Number.isFinite(t),
+  );
+  if (validExisting.length > 0) {
+    let minTs = validExisting[0]!;
+    let maxTs = validExisting[0]!;
+    for (const t of validExisting) {
+      if (t < minTs) minTs = t;
+      if (t > maxTs) maxTs = t;
+    }
+    const isBatchStamped = maxTs - minTs <= 2_000 && maxTs - startMs > 60_000;
+    const predatesUser = minTs < startMs;
+    if (isBatchStamped || predatesUser) {
+      return new Array<number | null>(count).fill(Math.round(startMs));
+    }
+  }
+
+  return new Array<number | null>(count).fill(null);
+}
+
+/**
+ * Repairs obviously corrupted `"Worked for ..."` durations (such as already-forked chats whose
+ * assistant rows were batch-stamped hours/days after the user prompt) using native measured turn
+ * elapsed time when available.
+ */
+export function resolveEffectiveTurnTiming(params: {
+  durationMs: number | null | undefined;
+  completedAtMs: number | null | undefined;
+  nativeElapsedMs: number | null | undefined;
+  nativeCompletedAtMs: number | null | undefined;
+}): { durationMs: number | null | undefined; completedAtMs: number | null | undefined; corrected: boolean } {
+  const { durationMs, completedAtMs, nativeElapsedMs, nativeCompletedAtMs } = params;
+  const hasNativeElapsed =
+    typeof nativeElapsedMs === "number" && Number.isFinite(nativeElapsedMs) && nativeElapsedMs >= 0;
+  if (!hasNativeElapsed) {
+    return { durationMs, completedAtMs, corrected: false };
+  }
+
+  const hasDuration = typeof durationMs === "number" && Number.isFinite(durationMs);
+  const tolerance = Math.max(60_000, nativeElapsedMs * 0.5);
+  const isCorrupted =
+    !hasDuration ||
+    durationMs! < 0 ||
+    Math.abs(durationMs! - nativeElapsedMs) > tolerance;
+
+  if (!isCorrupted) {
+    return { durationMs, completedAtMs, corrected: false };
+  }
+
+  const hasNativeCompleted =
+    typeof nativeCompletedAtMs === "number" &&
+    Number.isFinite(nativeCompletedAtMs) &&
+    nativeCompletedAtMs > 0;
+  const nextCompletedAtMs =
+    hasNativeCompleted &&
+    (typeof completedAtMs !== "number" || Math.abs(completedAtMs - nativeCompletedAtMs) > 60_000)
+      ? nativeCompletedAtMs
+      : completedAtMs;
+
+  return {
+    durationMs: Math.round(nativeElapsedMs),
+    completedAtMs: nextCompletedAtMs,
+    corrected: true,
+  };
 }

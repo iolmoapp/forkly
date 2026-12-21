@@ -1,10 +1,44 @@
-import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
-import { Icon, Markdown, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
+import { type PluginSurfaceProps, useRpc, useSettings } from "@getpaseo/plugin/client";
+import {
+  Icon,
+  Markdown,
+  SettingsCard,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+} from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
+import {
+  DEFAULT_FORKLY_SETTINGS,
+  forklySettings,
+  type ForklySettingsValues,
+} from "../shared/cacheAwareness";
 import { getListingAssetsRpc } from "../shared/contracts";
-import { setForklyIconUri } from "./native";
+import { setForklyIconUri, setLiveForklySettings } from "./native";
+
+const ANTHROPIC_TTL_OPTIONS = [
+  { label: "5 minutes (default)", value: "5" },
+  { label: "1 hour (extended TTL)", value: "60" },
+] as const;
+
+const OPENAI_TTL_OPTIONS = [
+  { label: "5 minutes", value: "5" },
+  { label: "30 minutes (default)", value: "30" },
+  { label: "12 hours (extended retention)", value: "720" },
+  { label: "24 hours (extended retention)", value: "1440" },
+] as const;
+
+const GOOGLE_TTL_OPTIONS = [
+  { label: "5 minutes (default implicit)", value: "5" },
+  { label: "1 hour (explicit cache)", value: "60" },
+] as const;
+
+const GOOGLE_WRITE_PRICING_OPTIONS = [
+  { label: "1.00x (implicit caching)", value: "implicit_1x" },
+  { label: "1.25x (Gemini 4 write pricing)", value: "write_1_25x" },
+] as const;
 
 const PROVIDER_BADGES = [
   { label: "Antigravity", detail: "Fork + Rewind + Context Start + Context & Quota + Turn stats" },
@@ -16,7 +50,25 @@ const PROVIDER_BADGES = [
 
 export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
   const fetchAssets = useRpc(getListingAssetsRpc);
+  const settings = useSettings(forklySettings);
   const [selectedIdx, setSelectedIdx] = useState(0);
+
+  const currentSettings: ForklySettingsValues =
+    settings.status === "ready" ? settings.values : DEFAULT_FORKLY_SETTINGS;
+
+  useEffect(() => {
+    if (settings.status === "ready") {
+      setLiveForklySettings(settings.values);
+    }
+  }, [settings]);
+
+  const updateSettings = useCallback(
+    (patch: Partial<ForklySettingsValues>) => {
+      if (settings.status !== "ready") return;
+      void settings.save({ ...settings.values, ...patch }, settings.revision);
+    },
+    [settings],
+  );
 
   const query = useQuery({
     queryKey: ["forkly", "listing-assets"],
@@ -168,6 +220,73 @@ export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
 
   return (
     <View style={styles.container}>
+      <SettingsSection title="Warm-cache optimization">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Enable warm-cache awareness"
+            hint="Shows live break-even ROI and countdown hints for Context Start cuts only while a provider prompt cache is still warm. Zero warnings when cold or local."
+            value={currentSettings.warmCacheAwarenessEnabled}
+            disabled={settings.status !== "ready" || settings.saving}
+            onValueChange={(value) => updateSettings({ warmCacheAwarenessEnabled: value })}
+          />
+          {currentSettings.warmCacheAwarenessEnabled ? (
+            <>
+              <SettingsSelect
+                label="Anthropic cache TTL"
+                hint="Applies to Claude Code and Pi/OpenCode sessions using Anthropic models."
+                value={String(currentSettings.anthropicTtlMinutes)}
+                options={ANTHROPIC_TTL_OPTIONS}
+                disabled={settings.status !== "ready" || settings.saving}
+                onValueChange={(val) => {
+                  const minutes = Number.parseInt(val, 10);
+                  if (Number.isFinite(minutes) && minutes > 0) {
+                    updateSettings({ anthropicTtlMinutes: minutes });
+                  }
+                }}
+              />
+              <SettingsSelect
+                label="OpenAI cache TTL"
+                hint="Applies to Codex and Pi/OpenCode sessions using OpenAI models."
+                value={String(currentSettings.openaiTtlMinutes)}
+                options={OPENAI_TTL_OPTIONS}
+                disabled={settings.status !== "ready" || settings.saving}
+                onValueChange={(val) => {
+                  const minutes = Number.parseInt(val, 10);
+                  if (Number.isFinite(minutes) && minutes > 0) {
+                    updateSettings({ openaiTtlMinutes: minutes });
+                  }
+                }}
+              />
+              <SettingsSelect
+                label="Google cache TTL"
+                hint="Applies to Antigravity and Pi/OpenCode sessions using Gemini models."
+                value={String(currentSettings.googleTtlMinutes)}
+                options={GOOGLE_TTL_OPTIONS}
+                disabled={settings.status !== "ready" || settings.saving}
+                onValueChange={(val) => {
+                  const minutes = Number.parseInt(val, 10);
+                  if (Number.isFinite(minutes) && minutes > 0) {
+                    updateSettings({ googleTtlMinutes: minutes });
+                  }
+                }}
+              />
+              <SettingsSelect
+                label="Google cache write multiplier"
+                hint="1.00x for implicit caching, or 1.25x for explicit / post-Jan-2027 Gemini 4 write pricing."
+                value={currentSettings.googleWritePricingMode}
+                options={GOOGLE_WRITE_PRICING_OPTIONS}
+                disabled={settings.status !== "ready" || settings.saving}
+                onValueChange={(val) => {
+                  if (val === "implicit_1x" || val === "write_1_25x") {
+                    updateSettings({ googleWritePricingMode: val });
+                  }
+                }}
+              />
+            </>
+          ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
       {activeSlide ? (
         <SettingsSection title="Preview">
           <View style={styles.mediaCard}>

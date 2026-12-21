@@ -1,5 +1,6 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { doesSessionIdChangeInvalidateCache } from "../shared/cacheAwareness";
 import {
   isSupportedProvider,
   type applyContextWindowRpc,
@@ -7,6 +8,7 @@ import {
   type finalizeRewindRpc,
   type forkAtTurnRpc,
   type forkFromUserMessageRpc,
+  type getCacheAwarenessRpc,
   type getContextStateRpc,
   type getContextWindowDataRpc,
   type getDraftContextWindowDataRpc,
@@ -18,8 +20,17 @@ import {
   type setContextAnchorRpc,
   type StagedProviderSwitch,
   type syncSettingsRpc,
+  type TurnMetricsEntry,
   type TurnSummary,
 } from "../shared/contracts";
+import {
+  clearAgentCacheAwarenessState,
+  clearInheritedWarmActivity,
+  collectAgentCacheAwarenessSnapshot,
+  computeInheritedWarmActivityForFork,
+  inheritCacheAwarenessOnFork,
+  recordCacheBustSlice,
+} from "./cache-awareness";
 import {
   applyContextWindowForAgent,
   buildContextPromptFromEntries,
@@ -813,21 +824,107 @@ async function mirrorAgentSettings(
 }
 
 function extractSegmentUserAttachments(
+  entries: readonly TimelineEntryLike[],
   logicalTurns: readonly LogicalUserTurn[],
   segment: HarnessSegment,
   localTurnCount: number,
   promptMetaBySeq?: ReadonlyMap<number, SourceTurnPromptMeta>,
   startOffset = 0,
+  sourceMetricsByTurn?: ReadonlyMap<number, TurnMetricsEntry>,
 ): UserTurnAttachments[] {
   if (localTurnCount <= 0) return [];
   const startIdx = segment.globalStartTurn - 1 + Math.max(0, startOffset);
-  return logicalTurns.slice(startIdx, startIdx + localTurnCount).map((turn) => {
+  const selectedTurns = logicalTurns.slice(startIdx, startIdx + localTurnCount);
+
+  // Collect raw per-turn endTimestamp and assistant timestamps from the source canonical timeline.
+  const rawTimings = selectedTurns.map((turn, idx) => {
+    const globalIdx = startIdx + idx;
+    const turnStartSeq = turn.seqStart ?? 0;
+    const nextStartSeq = logicalTurns[globalIdx + 1]?.seqStart;
+    const assistantTimestamps: string[] = [];
+    let lastNonUserTimestamp: string | null = null;
+
+    for (const entry of entries) {
+      if (entry.rejected) continue;
+      const eSeq = entry.seqStart ?? 0;
+      if (eSeq <= turnStartSeq) continue;
+      if (nextStartSeq !== undefined && eSeq >= nextStartSeq) break;
+      if (entry.item.type === "provider_switch") break;
+      if (entry.item.type === "user_message") continue;
+      const ts = typeof entry.timestamp === "string" && entry.timestamp.trim() ? entry.timestamp : null;
+      if (!ts) continue;
+      lastNonUserTimestamp = ts;
+      if (entry.item.type === "assistant_message") {
+        assistantTimestamps.push(ts);
+      }
+    }
+
+    const endTimestamp =
+      assistantTimestamps.length > 0
+        ? assistantTimestamps[assistantTimestamps.length - 1]!
+        : lastNonUserTimestamp;
+    return { turn, endTimestamp, assistantTimestamps };
+  });
+
+  // Detect whether the source timeline itself had batch-stamped non-user rows from an earlier fork.
+  const endSecCounts = new Map<number, number>();
+  for (const item of rawTimings) {
+    if (!item.endTimestamp) continue;
+    const ms = Date.parse(item.endTimestamp);
+    if (!Number.isFinite(ms)) continue;
+    const sec = Math.floor(ms / 1000);
+    endSecCounts.set(sec, (endSecCounts.get(sec) ?? 0) + 1);
+  }
+
+  return rawTimings.map(({ turn, endTimestamp, assistantTimestamps }) => {
     const meta = turn.seqStart !== undefined ? promptMetaBySeq?.get(turn.seqStart) : undefined;
+    const metrics = sourceMetricsByTurn?.get(turn.turnNumber);
+    const startMs = turn.timestamp ? Date.parse(turn.timestamp) : Number.NaN;
+    const rawEndMs = endTimestamp ? Date.parse(endTimestamp) : Number.NaN;
+    const isSourceBatchStamped =
+      Number.isFinite(rawEndMs) && (endSecCounts.get(Math.floor(rawEndMs / 1000)) ?? 0) >= 2;
+
+    let resolvedEndTimestamp = endTimestamp;
+    let resolvedAssistantTimestamps = assistantTimestamps;
+
+    if (metrics) {
+      const nativeCompletedMs =
+        typeof metrics.completedAtMs === "number" && Number.isFinite(metrics.completedAtMs)
+          ? metrics.completedAtMs
+          : Number.isFinite(startMs) &&
+              typeof metrics.elapsedMs === "number" &&
+              Number.isFinite(metrics.elapsedMs)
+            ? Math.round(startMs + metrics.elapsedMs)
+            : null;
+      const nativeElapsed =
+        typeof metrics.elapsedMs === "number" && Number.isFinite(metrics.elapsedMs)
+          ? metrics.elapsedMs
+          : null;
+      const sourceDuration =
+        Number.isFinite(startMs) && Number.isFinite(rawEndMs) ? rawEndMs - startMs : null;
+      const sourceLooksCorrupted =
+        !Number.isFinite(rawEndMs) ||
+        isSourceBatchStamped ||
+        (sourceDuration !== null && sourceDuration < 0) ||
+        (sourceDuration !== null &&
+          nativeElapsed !== null &&
+          Math.abs(sourceDuration - nativeElapsed) > Math.max(60_000, nativeElapsed * 0.5));
+
+      if (sourceLooksCorrupted && nativeCompletedMs !== null && (!Number.isFinite(startMs) || nativeCompletedMs >= startMs)) {
+        resolvedEndTimestamp = new Date(nativeCompletedMs).toISOString();
+        resolvedAssistantTimestamps = [];
+      }
+    }
+
     return {
       seqStart: turn.seqStart,
       text: turn.text,
       providerPromptText: meta?.providerPromptText ?? null,
       timestamp: turn.timestamp,
+      endTimestamp: resolvedEndTimestamp,
+      ...(resolvedAssistantTimestamps.length > 0
+        ? { assistantTimestamps: resolvedAssistantTimestamps }
+        : {}),
       images: turn.images,
       attachments: turn.attachments,
     };
@@ -1270,12 +1367,16 @@ async function forkSegmentAtTurn(params: {
 
   // Snapshot source rich Turn stats into archive before branching so synthetic/pre-reset branches inherit them.
   const sourceTargets = buildTimelineTurnTargets(entries, logicalTurns, segments);
-  await collectAgentTurnMetrics({
+  const collectedSourceMetrics = await collectAgentTurnMetrics({
     agentId: parent.id,
     cwd: parent.cwd,
     segments,
     timelineTurns: sourceTargets,
-  }).catch(() => undefined);
+  }).catch(() => [] as TurnMetricsEntry[]);
+  const sourceMetricsByTurn = new Map<number, TurnMetricsEntry>();
+  for (const entry of collectedSourceMetrics) {
+    sourceMetricsByTurn.set(entry.turnNumber, entry);
+  }
 
   let preResetSegmentTurns = 0;
   if (isPostReset) {
@@ -1377,6 +1478,7 @@ async function forkSegmentAtTurn(params: {
       entries: entriesUpToTarget,
       anchor: anchorInRange,
       agent: { title: targetTitle, cwd: parent.cwd },
+      promptMetaBySeq,
     });
 
     saveSyntheticContextStateForFork({
@@ -1425,11 +1527,13 @@ async function forkSegmentAtTurn(params: {
       : {}),
     ...(priorPreviousSessions.length > 0 ? { priorPreviousSessions } : {}),
     sourceTurnAttachments: extractSegmentUserAttachments(
+      entries,
       logicalTurns,
       segment,
       nativeLocalTurn,
       promptMetaBySeq,
       preResetSegmentTurns,
+      sourceMetricsByTurn,
     ),
   });
 
@@ -1468,6 +1572,36 @@ async function forkSegmentAtTurn(params: {
       provider: segment.provider,
       sourceRawSessionId: segment.rawSessionId,
       targetRawSessionId: imported.newRawSessionId,
+    });
+  }
+
+  // Carry forward warm prefix refresh timestamps and warm-epoch slice history ONLY on providers
+  // whose prefix cache survives a new local session ID (Claude Code, Pi, OpenCode) when staying
+  // within the active harness segment without crossing a Context Start reset.
+  const isActiveSegment = segmentIndex === segments.length - 1;
+  if (isActiveSegment && !isPreReset && !doesSessionIdChangeInvalidateCache(segment.provider)) {
+    const providerSwitchCount = entries.reduce(
+      (count, e) => count + (e.item.type === "provider_switch" ? 1 : 0),
+      0,
+    );
+    const warmActivity = await computeInheritedWarmActivityForFork({
+      sourceAgentId: parent.id,
+      provider: segment.provider,
+      rawSessionId: segment.rawSessionId,
+      nativeHandle: segment.nativeHandle,
+      cwd: parent.cwd,
+      targetLocalTurn: nativeLocalTurn,
+      sourceAppliedAtSeq: isPostReset ? (ctxRecord?.appliedAtSeq ?? 0) : 0,
+      targetAppliedAtSeq: isPostReset ? imported.prependedEndSeq : 0,
+      providerSwitchCount,
+      isActiveSegment,
+      isPreReset,
+    }).catch(() => null);
+    inheritCacheAwarenessOnFork({
+      sourceAgentId: parent.id,
+      targetAgentId: imported.agentId,
+      inheritSliceEpoch: true,
+      warmActivity,
     });
   }
 
@@ -1648,26 +1782,35 @@ async function branchBeforeUserMessage(
   const rewoundAttachments = [...matchedTurn.attachments];
   let effectiveRewoundText = rewoundText || matchedTurn.text || "";
 
-  const promptMetaBySeq =
-    keepTurns > 0 || rewoundAttachments.length === 0
-      ? readSourceTurnPromptMetadata(agentId)
-      : new Map<number, SourceTurnPromptMeta>();
+  const promptMetaBySeq = readSourceTurnPromptMetadata(agentId);
   const matchedPromptMeta =
     matchedTurn.seqStart !== undefined ? promptMetaBySeq.get(matchedTurn.seqStart) : undefined;
 
-  if (rewoundAttachments.length === 0) {
-    const recoveredFromProvider = extractAppendedTextAttachments(
-      matchedTurn.text,
-      matchedPromptMeta?.providerPromptText,
-    );
-    if (recoveredFromProvider.length > 0) {
-      rewoundAttachments.push(...recoveredFromProvider);
-    } else if (effectiveRewoundText) {
-      const split = splitFlattenedTextAttachments(effectiveRewoundText);
-      if (split && split.attachments.length > 0) {
-        effectiveRewoundText = split.cleanText;
-        rewoundAttachments.push(...split.attachments);
-      }
+  const existingTextSet = new Set(
+    rewoundAttachments
+      .filter((a) => a.type === "text" && typeof a.text === "string")
+      .map((a) => (a.text as string).trim()),
+  );
+  const appendUniqueTextAttachments = (incoming: readonly Record<string, unknown>[]) => {
+    for (const att of incoming) {
+      const text = att.type === "text" && typeof att.text === "string" ? att.text.trim() : "";
+      if (text && existingTextSet.has(text)) continue;
+      if (text) existingTextSet.add(text);
+      rewoundAttachments.push(att);
+    }
+  };
+
+  const recoveredFromProvider = extractAppendedTextAttachments(
+    matchedTurn.text,
+    matchedPromptMeta?.providerPromptText,
+  );
+  if (recoveredFromProvider.length > 0) {
+    appendUniqueTextAttachments(recoveredFromProvider);
+  } else if (effectiveRewoundText) {
+    const split = splitFlattenedTextAttachments(effectiveRewoundText);
+    if (split && split.attachments.length > 0) {
+      effectiveRewoundText = split.cleanText;
+      appendUniqueTextAttachments(split.attachments);
     }
   }
 
@@ -1761,6 +1904,7 @@ export async function finalizeRewind(
   await withLocalDaemon((daemon) => daemon.deleteAgent(sourceAgentId));
   deleteAgentContextState(sourceAgentId);
   deleteAgentTurnMetricsArchive(sourceAgentId);
+  clearAgentCacheAwarenessState(sourceAgentId);
   return { deleted: true };
 }
 
@@ -1813,12 +1957,32 @@ export async function applyContextWindow(
       }).catch(() => undefined);
     }
   }
-  return applyContextWindowForAgent({
+  const priorState = getStoredContextRecord(agentId);
+  const hadSelectedAnchor = Boolean(priorState?.selectedAnchor);
+  const hadAppliedAnchor = Boolean(priorState?.appliedAnchorKey);
+  const res = await applyContextWindowForAgent({
     agentId,
     agent,
     entries,
     stagedProviderSwitch,
   });
+  const isProviderSwitchSlice = Boolean(
+    stagedProviderSwitch?.provider && stagedProviderSwitch.provider !== agent.provider,
+  );
+  if (res.resetPerformed) {
+    clearInheritedWarmActivity(agentId);
+  }
+  if (!isProviderSwitchSlice && (hadSelectedAnchor || hadAppliedAnchor) && res.resetPerformed) {
+    const providerSwitchCount = entries.reduce(
+      (count, e) => count + (e.item.type === "provider_switch" ? 1 : 0),
+      0,
+    );
+    recordCacheBustSlice(agentId, {
+      provider: agent.provider,
+      providerSwitchCount,
+    });
+  }
+  return res;
 }
 
 function buildTimelineTurnTargets(
@@ -2027,4 +2191,38 @@ export async function refreshUsageReport({
 }: RpcInput<typeof refreshUsageReportRpc>) {
   const report = await refreshFallbackUsageReport({ reportId, provider });
   return { report };
+}
+
+export async function getCacheAwareness(
+  { agentId }: RpcInput<typeof getCacheAwarenessRpc>,
+  { paseo }: PluginHandlerContext,
+) {
+  const [agent, entries, previousSessions] = await Promise.all([
+    fetchAuthoritativeAgent(agentId),
+    fetchCanonicalTimeline(paseo, agentId),
+    loadStoredAgentPreviousSessions(agentId),
+  ]);
+  const segments = buildHarnessSegments(entries, agent, previousSessions);
+  const labels = agent.labels ?? {};
+  const isForkOrRewind = Boolean(
+    labels["forkly.source-agent-id"] || labels["forkly.rewound-from-agent-id"],
+  );
+  const setupCompletedIso = isForkOrRewind ? labels["forkly.setupCompletedAt"] : undefined;
+  const setupCompletedMs =
+    typeof setupCompletedIso === "string" && setupCompletedIso.trim()
+      ? Date.parse(setupCompletedIso)
+      : Number.NaN;
+
+  return collectAgentCacheAwarenessSnapshot({
+    agentId,
+    provider: agent.provider,
+    explicitAgentModel: agent.model ?? null,
+    runtimeModel: agent.runtimeInfo?.model ?? null,
+    isRunning: agent.status === "running",
+    forkSetupCompletedAtMs: Number.isFinite(setupCompletedMs) ? Math.round(setupCompletedMs) : null,
+    cwd: agent.cwd,
+    lastUsage: agent.lastUsage,
+    segments,
+    entries,
+  });
 }
