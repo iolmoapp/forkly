@@ -1,6 +1,6 @@
 # Forkly
 
-Native chat forking, universal message rewind & edit, pinned Context Start, warm-cache awareness with a live composer countdown, unified Context Window & quota tracking, and Pi-style Turn stats for [Paseo](https://paseo.sh). Fork any conversation up to any message without summary attachments, rewind & edit past messages, pin where model context begins with warm-cache break-even guidance, and view consistent OpenCode-style Context Window metrics (plus subscription/credit limits) and Pi-style Turn stats across Antigravity, Codex, Claude Code, OpenCode, and Pi on Desktop, Web, iOS, and Android.
+Native chat forking, universal message rewind & edit, pinned Context Start, warm-cache awareness with a live composer countdown, unified Context Window & quota tracking, and Pi-style Turn stats for [Paseo](https://paseo.sh). Fork any conversation up to any message without summary attachments, rewind & edit past messages, pin where model context begins with warm-cache break-even guidance, and view consistent OpenCode-style Context Window metrics (plus subscription/credit limits) and Pi-style Turn stats across Antigravity, Gemini, Codex, Claude Code, OpenCode, and Pi on Desktop, Web, iOS, and Android.
 
 ![Forkly Hero](assets/hero.png)
 
@@ -34,6 +34,7 @@ Native chat forking, universal message rewind & edit, pinned Context Start, warm
 | Provider | Native Fork | Rewind & Edit | Context Start | Pi-Style Turn Stats | Session Storage |
 | --- | --- | --- | --- | --- | --- |
 | **Antigravity** | Yes | Yes (via Forkly, no archived copy) | Yes | Yes | `~/.gemini/antigravity-cli/conversations/*.db` |
+| **Gemini** (`antigravitly`) | Yes | Yes (via Forkly, no archived copy) | Yes | Yes | `$PASEO_HOME/plugin-data/antigravitly/sessions/*.json` |
 | **Codex** | Yes | Yes (via Forkly, no archived copy) | Yes | Yes | `~/.codex/sessions`, `archived_sessions`, account-switcher homes |
 | **Claude Code** | Yes | Yes (via Forkly, no archived copy) | Yes | Yes | `~/.claude/projects/*/*.jsonl` |
 | **OpenCode** | Yes | Built-in native (v2) / Forkly fallback | Yes | Yes | Local OpenCode v2 HTTP API / `~/.local/share/opencode/opencode.db` |

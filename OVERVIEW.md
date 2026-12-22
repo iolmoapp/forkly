@@ -1,4 +1,4 @@
-Forkly brings true native chat forking, universal Pi-style message rewind and editing, pinned Context Start with warm-cache awareness and live composer countdown, unified Context Window and quota tracking, and Pi-style Turn stats to Antigravity, Codex, Claude Code, OpenCode, and Pi in Paseo.
+Forkly brings true native chat forking, universal Pi-style message rewind and editing, pinned Context Start with warm-cache awareness and live composer countdown, unified Context Window and quota tracking, and Pi-style Turn stats to Antigravity, Gemini (`antigravitly`), Codex, Claude Code, OpenCode, and Pi in Paseo.
 
 Instead of creating an empty draft chat with a Chat history attachment card, Forkly clones and truncates the underlying provider session up to any message, imports it into the same workspace, preserves attachments on all previous messages in the conversation, and keeps your currently selected harness, model, permissions mode, thinking level, and provider options.
 
@@ -16,7 +16,7 @@ Forkly also adds a Fork button directly on every user message, placed between Re
 
 ## Universal rewind and edit
 
-Forkly enables Paseo's native Rewind menu beneath every user message on Antigravity, Codex, and Claude Code across Desktop, Web, iOS, and Android. On Pi and OpenCode v2, active chats continue using Paseo's built-in in-place rewind first and automatically fall back to Forkly if the chat is hibernated, a message lacks a native ID, the target turn precedes a harness switch, or native rewind fails.
+Forkly enables Paseo's native Rewind menu beneath every user message on Antigravity, Gemini, Codex, and Claude Code across Desktop, Web, iOS, and Android. On Pi and OpenCode v2, active chats continue using Paseo's built-in in-place rewind first and automatically fall back to Forkly if the chat is hibernated, a message lacks a native ID, the target turn precedes a harness switch, or native rewind fails.
 
 Click or tap the rewind icon under any user message and choose "Rewind conversation". Forkly truncates the matching provider session segment before that message (or starts a clean matching session on your currently selected harness when rewinding message 1), swaps the chat in place, deletes the pre-rewind Paseo agent so no archived copy is left behind, restores both the rewound message text and its attachments (uploaded images, files, issues, pull requests, reviews, and text attachments) into the composer, and preserves your currently selected harness, model, thinking level, and permissions instead of reverting to earlier turn settings.
 
@@ -42,6 +42,7 @@ Forkly tracks provider prompt-cache windows locally (Anthropic, OpenAI, and Goog
 Forkly standardizes Turn stats popovers across Antigravity, Codex, Claude Code, OpenCode, and Pi into Pi's compact layout (`Model` with active thinking or effort level, `Speed`, `Elapsed`, `Model time`, `Tool time`, `TTFT` or `Average TTFT`, `Steps`, `Tokens`, `Cache` with green highlight at 50% or higher, and `Cost` when non-zero), working across live, historical, forked, and multi-harness sessions.
 
 - Antigravity: reads per-step generation metadata, token counts, TTFT, streaming duration, and tool call execution intervals directly from `~/.gemini/antigravity-cli/conversations/<sessionId>.db` instead of showing only the model name.
+- Gemini (`antigravitly`): reads per-turn timestamps, token counts, elapsed duration, step count, model label, and thinking effort directly from `$PASEO_HOME/plugin-data/antigravitly/sessions/<sessionId>.json` and displays single-account Gemini Web quota windows synchronized with Antigravitly's composer account switcher.
 - Codex: extracts per-step token usage, cache hits, thinking effort, turn duration, TTFT, and tool execution intervals from rollout JSONL logs and surfaces the Turn stats button under every completed turn.
 - Claude Code: enriches Paseo's live turn metrics with effort level, token generation speed, and tool execution time from `~/.claude/projects/*/<sessionId>.jsonl`, and reconstructs full Turn stats on replayed or forked sessions.
 - OpenCode: aligns model labels (omitting provider prefixes and redundant default tags) and combines speed into Pi's single `Speed` row, with direct SQLite fallback for `~/.local/share/opencode/opencode.db`.
@@ -63,6 +64,7 @@ No accounts, tokens, or external tools are required. Requires Paseo 0.20.3 or la
 Supported providers:
 
 - Antigravity (clones, truncates, or resets `~/.gemini/antigravity-cli/conversations/<sessionId>.db` and copies `.user_uploaded` attachments from both default and shadow Antigravity brain directories)
+- Gemini (`antigravitly`, clones, truncates, or resets `$PASEO_HOME/plugin-data/antigravitly/sessions/<sessionId>.json` while preserving account binding, model, mode, and thinking level)
 - OpenCode (forks via the local OpenCode v2 HTTP service discovered from `service.json` or `PASEO_OPENCODE_SERVER_URL`, with direct SQLite fallback for `~/.local/share/opencode/opencode.db` v2 and v1 schemas; uses native Paseo rewind on active v2 chats with automatic Forkly fallback)
 - Pi (walks the active `parentId` branch of `~/.pi/agent/sessions/*/*.jsonl` and drops unfinished trailing tool calls; uses native Paseo rewind on active chats with automatic Forkly fallback)
 - Codex (clones, truncates, or resets rollout JSONL files from `~/.codex/sessions`, `archived_sessions`, and Paseo account-switcher Codex homes)

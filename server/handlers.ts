@@ -48,6 +48,7 @@ import {
   extractAppendedTextAttachments,
   extractRawSessionId,
   findPreResetBackup,
+  forkAntigravitlySession,
   forkAntigravitySession,
   forkClaudeSession,
   forkCodexSession,
@@ -784,6 +785,8 @@ async function runNativeForker(
   switch (provider) {
     case "antigravity":
       return forkAntigravitySession(rawSid, cutoffTurn, hint);
+    case "antigravitly":
+      return forkAntigravitlySession(rawSid, cutoffTurn, hint);
     case "pi":
       return forkPiSession(rawSid, nativeHandle, cutoffTurn, hint);
     case "codex":
@@ -1694,7 +1697,7 @@ export async function forkAtTurn(
   );
   if (!isSupportedProvider(segment.provider)) {
     throw new Error(
-      `Message #${resolvedCutoff} belongs to provider "${segment.provider}", which Forkly does not support. Supported: antigravity, pi, codex, claude, opencode.`,
+      `Message #${resolvedCutoff} belongs to provider "${segment.provider}", which Forkly does not support. Supported: antigravity, antigravitly, pi, codex, claude, opencode.`,
     );
   }
 
@@ -2159,7 +2162,10 @@ function resolveAgentAccountMeta(agent: AuthoritativeAgentLike): {
   const configuredAccountId =
     agent.provider === "antigravity"
       ? readStr(meta["antigravitly.agyAccountId"])
-      : agent.provider === "antigravitly"
+      : agent.provider === "antigravitly" ||
+          agent.provider === "pi" ||
+          agent.provider === "opencode" ||
+          agent.provider === "codex"
         ? readStr(meta["antigravitly.webAccountId"]) ?? readStr(agent.options?.accountId)
         : null;
   const lastTurnAccountId = readStr(meta["antigravitly.lastTurnAccountId"]);
@@ -2170,7 +2176,7 @@ function resolveAgentAccountMeta(agent: AuthoritativeAgentLike): {
 }
 
 export async function getContextWindowData(
-  { agentId }: RpcInput<typeof getContextWindowDataRpc>,
+  { agentId, selectedAccountId, selectedModel }: RpcInput<typeof getContextWindowDataRpc>,
   { paseo }: PluginHandlerContext,
 ) {
   const [agent, entries, previousSessions] = await Promise.all([
@@ -2182,13 +2188,22 @@ export async function getContextWindowData(
   const logicalTurns = extractLogicalUserTurns(entries);
   const timelineTurns = buildTimelineTurnTargets(entries, logicalTurns, segments);
   const { configuredAccountId } = resolveAgentAccountMeta(agent);
+  const effectiveModel =
+    (typeof selectedModel === "string" && selectedModel.trim() ? selectedModel.trim() : null) ??
+    agent.model ??
+    agent.runtimeInfo?.model ??
+    null;
+  const effectiveAccountId =
+    (typeof selectedAccountId === "string" && selectedAccountId.trim()
+      ? selectedAccountId.trim()
+      : null) ?? configuredAccountId;
   return collectAgentContextWindowData({
     agentId,
     provider: agent.provider,
-    model: agent.model ?? agent.runtimeInfo?.model ?? null,
+    model: effectiveModel,
     title: agent.title,
     cwd: agent.cwd,
-    selectedAccountId: configuredAccountId,
+    selectedAccountId: effectiveAccountId,
     lastUsage: agent.lastUsage,
     liveSessionMetrics: agent.sessionMetrics,
     segments,
@@ -2201,11 +2216,13 @@ export async function getDraftContextWindowData({
   provider,
   model,
   contextWindowMaxTokens,
+  selectedAccountId,
 }: RpcInput<typeof getDraftContextWindowDataRpc>) {
   return collectDraftContextWindowData({
     provider,
     model,
     contextWindowMaxTokens,
+    selectedAccountId,
   });
 }
 

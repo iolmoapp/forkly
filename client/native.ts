@@ -133,12 +133,16 @@ interface RegisteredForkHandler {
     toast?: HostToastLike,
   ) => Promise<void>;
   onLoadTurnMetrics?: (agentId: string) => Promise<{ turns: TurnMetricsEntry[] }>;
-  onLoadContextWindow?: (agentId: string) => Promise<ContextWindowData>;
+  onLoadContextWindow?: (
+    agentId: string,
+    options?: { selectedAccountId?: string | null; selectedModel?: string | null },
+  ) => Promise<ContextWindowData>;
   onLoadCacheAwareness?: (agentId: string) => Promise<CacheAwarenessSnapshot>;
   onLoadDraftContextWindow?: (input: {
     provider: string;
     model?: string | null;
     contextWindowMaxTokens?: number | null;
+    selectedAccountId?: string | null;
   }) => Promise<ContextWindowData>;
   onRefreshUsageReport?: (
     reportId: string,
@@ -268,6 +272,59 @@ export function setLiveAgentAccounts(
   }
   setBoundedMap(liveAccountByAgent, agentId, { selectedAccountId, lastTurnAccountId });
   for (const listener of liveAccountListeners) listener();
+}
+
+// Tracks live composer account selection broadcasts from Antigravitly (works for both drafts and active chats).
+interface ExternalAccountWindowLike {
+  __antigravitlySelectedAccount?: Record<string, string>;
+  addEventListener?: (type: string, listener: () => void) => void;
+}
+let externalAccountSelectionVersion = 0;
+const externalAccountSelectionListeners = new Set<() => void>();
+let externalAccountSelectionAttached = false;
+
+function getExternalAccountWindow(): ExternalAccountWindowLike | null {
+  const g = globalThis as unknown as { window?: ExternalAccountWindowLike };
+  return g.window ?? null;
+}
+
+function ensureExternalAccountSelectionListener(): void {
+  const win = getExternalAccountWindow();
+  if (externalAccountSelectionAttached || !win?.addEventListener) return;
+  externalAccountSelectionAttached = true;
+  try {
+    win.addEventListener("antigravitly:account-selected", () => {
+      externalAccountSelectionVersion += 1;
+      for (const listener of externalAccountSelectionListeners) listener();
+    });
+  } catch {
+    // Ignore non-DOM environments.
+  }
+}
+
+function subscribeExternalAccountSelection(listener: () => void): () => void {
+  ensureExternalAccountSelectionListener();
+  externalAccountSelectionListeners.add(listener);
+  return () => externalAccountSelectionListeners.delete(listener);
+}
+
+function getExternalAccountSelectionVersion(): number {
+  ensureExternalAccountSelectionListener();
+  return externalAccountSelectionVersion;
+}
+
+function readExternalSelectedAccountId(provider: string): string | null {
+  const win = getExternalAccountWindow();
+  if (!win) return null;
+  try {
+    const map = win.__antigravitlySelectedAccount;
+    if (!map) return null;
+    const key = provider === "antigravity" ? "antigravity" : "gemini-web";
+    const val = map[key];
+    return typeof val === "string" && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 // Per-agent run / submit state: keeps countdown strictly hidden from Send until turn completion.
@@ -2044,12 +2101,25 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       getNativeMeterSnapshot,
       getNativeMeterSnapshot,
     );
+    const extAccountVersion = useSyncExternalStore(
+      subscribeExternalAccountSelection,
+      getExternalAccountSelectionVersion,
+      () => 0,
+    );
 
     const provider = draft?.provider ?? "";
     const model = draft?.model ?? null;
     const hintMaxTokens = draft?.contextWindowMaxTokens ?? null;
     const isCompact = draft?.isCompactLayout ?? false;
-    const cacheKey = `${provider}::${model ?? ""}::${hintMaxTokens ?? ""}`;
+    const draftSelectedAccountId =
+      provider === "antigravity" ||
+      provider === "antigravitly" ||
+      provider === "pi" ||
+      provider === "opencode" ||
+      provider === "codex"
+        ? readExternalSelectedAccountId(provider)
+        : null;
+    const cacheKey = `${provider}::${model ?? ""}::${hintMaxTokens ?? ""}::${draftSelectedAccountId ?? ""}`;
 
     useEffect(() => {
       if (!draft || !provider) return;
@@ -2065,6 +2135,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
           provider,
           model,
           ...(hintMaxTokens !== null ? { contextWindowMaxTokens: hintMaxTokens } : {}),
+          ...(draftSelectedAccountId ? { selectedAccountId: draftSelectedAccountId } : {}),
         })
         .then((res) => {
           if (cancelled || !res) return;
@@ -2075,7 +2146,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       return () => {
         cancelled = true;
       };
-    }, [draft, draftId, serverId, provider, model, hintMaxTokens, cacheKey]);
+    }, [draft, draftId, serverId, provider, model, hintMaxTokens, draftSelectedAccountId, extAccountVersion, cacheKey]);
 
     const handleRefresh = useCallback(
       async (reportId: string, reportProvider: string) => {
@@ -2606,6 +2677,24 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () => (id ? getCachedContextState(id) : EMPTY_CONTEXT_STATE),
       () => EMPTY_CONTEXT_STATE,
     );
+    const liveAccount = useSyncExternalStore(
+      subscribeLiveAccount,
+      () => (id ? getCachedLiveAgentAccounts(id) : undefined),
+      () => undefined,
+    );
+    const liveControls = useSyncExternalStore(
+      subscribeLiveControls,
+      () => (id ? getCachedLiveSelectedConfig(id) : undefined),
+      () => undefined,
+    );
+    const extAccountVersion = useSyncExternalStore(
+      subscribeExternalAccountSelection,
+      getExternalAccountSelectionVersion,
+      () => 0,
+    );
+
+    const selectedAccountId = liveAccount?.selectedAccountId ?? null;
+    const selectedModel = liveControls?.model ?? null;
 
     const liveMetricsCount = Array.isArray(sessionMetrics) ? sessionMetrics.length : 0;
     const liveMetricsSig = Array.isArray(sessionMetrics)
@@ -2627,7 +2716,10 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
       const load = (allowRetry: boolean) => {
         void handler
-          .onLoadContextWindow!(id)
+          .onLoadContextWindow!(id, {
+            selectedAccountId,
+            selectedModel,
+          })
           .then((res) => {
             if (cancelled || !res) return;
             setCachedContextWindow(id, res);
@@ -2646,7 +2738,19 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         cancelled = true;
         if (retryTimer) clearTimeout(retryTimer);
       };
-    }, [id, sid, revision, maxTokens, usedTokens, totalCostUsd, liveMetricsCount, liveMetricsSig]);
+    }, [
+      id,
+      sid,
+      revision,
+      maxTokens,
+      usedTokens,
+      totalCostUsd,
+      liveMetricsCount,
+      liveMetricsSig,
+      selectedAccountId,
+      selectedModel,
+      extAccountVersion,
+    ]);
 
     const normalizedLiveMetrics = useMemo(
       () =>
@@ -2736,8 +2840,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       [sid, id, draftSelection],
     );
 
-    // Pi has no subscription or free-credits quota; suppress any cross-provider usage cards.
-    if (provider === "pi") {
+    // Pi has no native subscription quota; only render when a Gemini Web model quota report is present.
+    if (provider === "pi" && (!cached || cached.fallbackUsageReports.length === 0)) {
       return null;
     }
 

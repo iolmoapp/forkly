@@ -70,7 +70,10 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
         ? typeof meta["antigravitly.agyAccountId"] === "string"
           ? meta["antigravitly.agyAccountId"].trim()
           : ""
-        : agent.provider === "antigravitly"
+        : agent.provider === "antigravitly" ||
+            agent.provider === "pi" ||
+            agent.provider === "opencode" ||
+            agent.provider === "codex"
           ? typeof meta["antigravitly.webAccountId"] === "string"
             ? meta["antigravitly.webAccountId"].trim()
             : ""
@@ -322,7 +325,10 @@ export function ForklyWarmCacheTailTag(props: {
         ? typeof meta["antigravitly.agyAccountId"] === "string"
           ? meta["antigravitly.agyAccountId"].trim()
           : ""
-        : agent.provider === "antigravitly"
+        : agent.provider === "antigravitly" ||
+            agent.provider === "pi" ||
+            agent.provider === "opencode" ||
+            agent.provider === "codex"
           ? typeof meta["antigravitly.webAccountId"] === "string"
             ? meta["antigravitly.webAccountId"].trim()
             : ""

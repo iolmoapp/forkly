@@ -38,6 +38,7 @@ import {
   findCodexRollout,
   findPiSessionFile,
   findPreResetBackup,
+  getAntigravitlySessionPath,
   type OpenCodePreResetBackup,
 } from "./forkers";
 import { withLocalDaemon } from "./local-daemon";
@@ -1966,6 +1967,134 @@ export async function readNativeSegmentSplitTurns(params: {
     return [...preReset, ...live].map((item, idx) => ({ ...item, turnIndex: idx }));
   };
 
+  const readAntigravitlySessionTurns = (filePath: string): NativeTurnStats[] => {
+    if (!existsSync(filePath)) return [];
+    const sig = getFileSignature(filePath);
+    const cacheKey = `antigravitly:${filePath}`;
+    const cached = getCached(cacheKey, sig);
+    if (cached) return cached;
+
+    try {
+      const raw = readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        modelId?: string;
+        effort?: string;
+        messages?: Array<{
+          id?: string;
+          role?: string;
+          text?: string;
+          timestamp?: string;
+          stats?: {
+            inputTokens?: number;
+            outputTokens?: number;
+            elapsedMs?: number;
+            steps?: number;
+            modelDisplay?: string;
+          };
+        }>;
+      };
+      const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+      const turns: NativeTurnStats[] = [];
+      let runningContextChars = 0;
+
+      let idx = 0;
+      while (idx < messages.length) {
+        const msg = messages[idx];
+        if (msg?.role !== "user") {
+          idx += 1;
+          continue;
+        }
+
+        const userText = typeof msg.text === "string" ? msg.text : "";
+        const startedAtMs = typeof msg.timestamp === "string" ? Date.parse(msg.timestamp) : Number.NaN;
+        runningContextChars += userText.length;
+
+        let endedAtMs = Number.NaN;
+        let hasOutput = false;
+        let inputTokens = 0;
+        let outputTokens = 0;
+        let elapsedMs: number | null = null;
+        let steps = 1;
+        let modelLabel = parsed.modelId ?? "gemini-auto";
+        let turnOutChars = 0;
+
+        idx += 1;
+        while (idx < messages.length && messages[idx]?.role !== "user") {
+          const reply = messages[idx]!;
+          const replyText = typeof reply.text === "string" ? reply.text : "";
+          if (reply.role === "assistant") {
+            hasOutput = true;
+            runningContextChars += replyText.length;
+          }
+          turnOutChars += replyText.length;
+          if (typeof reply.timestamp === "string") {
+            const ts = Date.parse(reply.timestamp);
+            if (Number.isFinite(ts)) endedAtMs = ts;
+          }
+          if (reply.stats) {
+            if (typeof reply.stats.inputTokens === "number" && reply.stats.inputTokens > 0) {
+              inputTokens = reply.stats.inputTokens;
+            }
+            if (typeof reply.stats.outputTokens === "number" && reply.stats.outputTokens > 0) {
+              outputTokens = reply.stats.outputTokens;
+            }
+            if (typeof reply.stats.elapsedMs === "number" && reply.stats.elapsedMs > 0) {
+              elapsedMs = reply.stats.elapsedMs;
+            }
+            if (typeof reply.stats.steps === "number" && reply.stats.steps > 0) {
+              steps = reply.stats.steps;
+            }
+            if (typeof reply.stats.modelDisplay === "string" && reply.stats.modelDisplay.trim()) {
+              modelLabel = reply.stats.modelDisplay.trim();
+            }
+          }
+          idx += 1;
+        }
+
+        if (elapsedMs === null && Number.isFinite(startedAtMs) && Number.isFinite(endedAtMs) && endedAtMs >= startedAtMs) {
+          elapsedMs = endedAtMs - startedAtMs;
+        }
+        const approxContextTokens = Math.max(1, Math.ceil(runningContextChars / 4));
+        if (inputTokens <= 0) inputTokens = approxContextTokens;
+        if (outputTokens <= 0 && turnOutChars > 0) outputTokens = Math.max(1, Math.ceil(turnOutChars / 4));
+
+        turns.push({
+          turnIndex: turns.length,
+          userText,
+          ...(typeof msg.id === "string" && msg.id ? { userMessageId: msg.id } : {}),
+          startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : null,
+          endedAtMs: Number.isFinite(endedAtMs) ? endedAtMs : null,
+          hasOutput,
+          configuredModel: parsed.modelId ?? null,
+          sessionProvider: "antigravitly",
+          lastStepContextTokens: approxContextTokens,
+          firstStepPromptTokens: inputTokens,
+          modelContextWindow: 1_000_000,
+          data: {
+            model: modelLabel,
+            effort: parsed.effort ?? null,
+            elapsedMs,
+            steps,
+            inputTokens,
+            outputTokens,
+          },
+        });
+      }
+
+      setCached(cacheKey, sig, turns);
+      return turns;
+    } catch {
+      return [];
+    }
+  };
+
+  if (provider === "antigravitly") {
+    const filePath = getAntigravitlySessionPath(rawSessionId);
+    const live = readAntigravitlySessionTurns(filePath);
+    const backup = backupFile ? readAntigravitlySessionTurns(backupFile) : [];
+    return { merged: mergeWithBackup(live, backup), live, backup };
+  }
+
   if (provider === "antigravity") {
     const dbPath = path.join(homedir(), ".gemini", "antigravity-cli", "conversations", `${rawSessionId}.db`);
     const live = readAntigravityDbTurns(dbPath);
@@ -2730,6 +2859,9 @@ export function resolveModelContextWindow(params: {
   }
 
   const lower = m.toLowerCase();
+  if (provider === "antigravitly") {
+    return 1_000_000;
+  }
   if (provider === "antigravity") {
     if (lower.includes("claude") || lower.includes("gpt") || lower.includes("o3") || lower.includes("o4")) {
       return lower.includes("1m") ? 1_000_000 : 200_000;
@@ -2975,6 +3107,20 @@ function usageSourceMatchesProvider(sourceId: string, provider: string): boolean
   return src === prov;
 }
 
+const GEMINI_WEB_HARNESS_MODEL_RE =
+  /^(?:gemini|antigravitly)[/:](.+)$|^gemini-(?:neon|helium|carbon|hydrogen|auto|pro|flash|thinking|ultra)(?:$|[-_:@])/i;
+
+function isGeminiWebModelForHarness(
+  provider: string,
+  model?: string | null,
+): boolean {
+  const prov = provider.trim().toLowerCase();
+  if (prov === "antigravitly") return true;
+  if (prov !== "pi" && prov !== "opencode" && prov !== "codex") return false;
+  const raw = (model ?? "").trim();
+  return raw.length > 0 && GEMINI_WEB_HARNESS_MODEL_RE.test(raw);
+}
+
 function hashAccountKeySha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -3010,6 +3156,7 @@ async function selectSingleProviderHostReports(
   hostReports: readonly RawUsageReportEntryLike[],
   provider: string,
   selectedAccountId?: string | null,
+  model?: string | null,
 ): Promise<RawUsageReportEntryLike[]> {
   const prov = provider.toLowerCase();
   if (prov === "antigravity") {
@@ -3024,7 +3171,7 @@ async function selectSingleProviderHostReports(
     return hostAgy ? [hostAgy] : [];
   }
 
-  if (prov === "antigravitly") {
+  if (isGeminiWebModelForHarness(prov, model)) {
     const geminiReports = hostReports.filter(
       (r) => r.sourceId.toLowerCase() === "antigravitly-gemini-web",
     );
@@ -3138,10 +3285,13 @@ let hostUsageCache: { fetchedAt: number; reports: RawUsageReportEntryLike[] } | 
 async function fetchHostFallbackUsageState(
   provider: string,
   selectedAccountId?: string | null,
+  model?: string | null,
 ): Promise<{ hasNativeAgentUsage: boolean; fallbackUsageReports: FallbackUsageReport[] }> {
-  if (!SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
+  const isGeminiWeb = isGeminiWebModelForHarness(provider, model);
+  if (!isGeminiWeb && !SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
     return { hasNativeAgentUsage: false, fallbackUsageReports: [] };
   }
+  const effectiveUsageProvider = isGeminiWeb ? "antigravitly" : provider;
 
   return withLocalDaemon(async (daemon) => {
     const now = Date.now();
@@ -3158,21 +3308,26 @@ async function fetchHostFallbackUsageState(
       }
     }
 
-    const matched = await selectSingleProviderHostReports(hostReports, provider, selectedAccountId);
+    const matched = await selectSingleProviderHostReports(
+      hostReports,
+      provider,
+      selectedAccountId,
+      model,
+    );
     if (matched.length > 0) {
       return {
         hasNativeAgentUsage: false,
-        fallbackUsageReports: matched.map((r) => normalizeUsageReportEntry(r, provider)),
+        fallbackUsageReports: matched.map((r) => normalizeUsageReportEntry(r, effectiveUsageProvider)),
       };
     }
 
     return {
       hasNativeAgentUsage: false,
-      fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(provider)],
+      fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(effectiveUsageProvider)],
     };
   }).catch(() => ({
     hasNativeAgentUsage: false,
-    fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(provider)],
+    fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(effectiveUsageProvider)],
   }));
 }
 
@@ -3180,9 +3335,18 @@ async function fetchProviderUsageState(
   agentId: string,
   provider: string,
   selectedAccountId?: string | null,
+  model?: string | null,
 ): Promise<{ hasNativeAgentUsage: boolean; fallbackUsageReports: FallbackUsageReport[] }> {
-  if (!SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
+  const isGeminiWeb = isGeminiWebModelForHarness(provider, model);
+  if (!isGeminiWeb && !SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
     return { hasNativeAgentUsage: false, fallbackUsageReports: [] };
+  }
+
+  // Always resolve the single selected account report directly for Antigravity, Gemini, and
+  // Pi/OpenCode/Codex sessions on Gemini Web models so switching accounts updates the Context
+  // window immediately rather than sticking to the launched process's native usage report.
+  if (provider === "antigravity" || isGeminiWeb) {
+    return fetchHostFallbackUsageState(provider, selectedAccountId, model);
   }
 
   return withLocalDaemon(async (daemon) => {
@@ -3207,7 +3371,7 @@ async function fetchProviderUsageState(
       };
     }
 
-    return fetchHostFallbackUsageState(provider, selectedAccountId);
+    return fetchHostFallbackUsageState(provider, selectedAccountId, model);
   }).catch(() => ({
     hasNativeAgentUsage: false,
     fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(provider)],
@@ -3218,17 +3382,19 @@ export async function collectDraftContextWindowData(params: {
   provider: string;
   model?: string | null;
   contextWindowMaxTokens?: number | null;
+  selectedAccountId?: string | null;
 }): Promise<ContextWindowData> {
   const provider = params.provider.trim();
+  const model = params.model ?? null;
   const supported = isSupportedProvider(provider);
   const maxTokens = resolveModelContextWindow({
     provider,
-    model: params.model ?? null,
+    model,
     liveMaxTokens: params.contextWindowMaxTokens ?? null,
   });
   const usageState =
-    supported || SUBSCRIPTION_USAGE_PROVIDERS.has(provider)
-      ? await fetchHostFallbackUsageState(provider)
+    supported || SUBSCRIPTION_USAGE_PROVIDERS.has(provider) || isGeminiWebModelForHarness(provider, model)
+      ? await fetchHostFallbackUsageState(provider, params.selectedAccountId ?? null, model)
       : { hasNativeAgentUsage: false, fallbackUsageReports: [] };
 
   const sessionMetrics: TurnMetricRow[] = supported
@@ -3255,7 +3421,8 @@ export async function refreshFallbackUsageReport(params: {
   provider: string;
 }): Promise<FallbackUsageReport | null> {
   const { reportId, provider } = params;
-  if (!SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) return null;
+  const isGeminiReport = reportId.startsWith("antigravitly-gemini-web:");
+  if (!isGeminiReport && !SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) return null;
   hostUsageCache = null;
 
   return withLocalDaemon(async (daemon) => {
@@ -3264,13 +3431,14 @@ export async function refreshFallbackUsageReport(params: {
       isPlaceholder ? { forceRefresh: true } : { reportIds: [reportId], forceRefresh: true },
     );
     const reports = (res?.reports ?? []) as unknown as RawUsageReportEntryLike[];
+    const effectiveProvider = isGeminiReport ? "antigravitly" : provider;
     if (!isPlaceholder) {
       const exact = reports.find((r) => r.id === reportId);
-      if (exact) return normalizeUsageReportEntry(exact, provider);
+      if (exact) return normalizeUsageReportEntry(exact, effectiveProvider);
     }
-    const matched = reports.find((r) => usageSourceMatchesProvider(r.sourceId, provider));
-    if (matched) return normalizeUsageReportEntry(matched, provider);
-    return createUnavailableProviderUsagePlaceholder(provider);
+    const matched = reports.find((r) => usageSourceMatchesProvider(r.sourceId, effectiveProvider));
+    if (matched) return normalizeUsageReportEntry(matched, effectiveProvider);
+    return createUnavailableProviderUsagePlaceholder(effectiveProvider);
   });
 }
 
@@ -3428,8 +3596,8 @@ export async function collectAgentContextWindowData(params: {
 
   const supported = isSupportedProvider(provider);
   const usagePromise =
-    supported || SUBSCRIPTION_USAGE_PROVIDERS.has(provider)
-      ? fetchProviderUsageState(agentId, provider, selectedAccountId)
+    supported || SUBSCRIPTION_USAGE_PROVIDERS.has(provider) || isGeminiWebModelForHarness(provider, model)
+      ? fetchProviderUsageState(agentId, provider, selectedAccountId, model)
       : Promise.resolve({ hasNativeAgentUsage: false, fallbackUsageReports: [] });
 
   if (!supported) {

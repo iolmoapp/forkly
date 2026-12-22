@@ -4,8 +4,8 @@ import { copyFile, cp, link, mkdir, readdir, readFile, rename, rm, writeFile } f
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { alignToolCallBoundaries, type ToolBoundaryItem } from "../shared/cacheAwareness";
-import { computeRestoredTurnTimestamps } from "../shared/turn-metrics";
+import { alignToolCallBoundaries, type ToolBoundaryItem } from "../shared/cacheAwareness.ts";
+import { computeRestoredTurnTimestamps } from "../shared/turn-metrics.ts";
 
 export interface NativeForkResult {
   importSessionId: string;
@@ -22,14 +22,16 @@ export interface NativeCutoffHint {
 }
 
 export class BackupTurnOutOfRangeError extends Error {
-  constructor(
-    public readonly requestedTurn: number,
-    public readonly backupTurns: number,
-  ) {
+  readonly requestedTurn: number;
+  readonly backupTurns: number;
+
+  constructor(requestedTurn: number, backupTurns: number) {
     super(
       `Pre-reset backup only covers ${backupTurns} turn${backupTurns === 1 ? "" : "s"}, cannot fork at turn ${requestedTurn}.`,
     );
     this.name = "BackupTurnOutOfRangeError";
+    this.requestedTurn = requestedTurn;
+    this.backupTurns = backupTurns;
   }
 }
 
@@ -51,6 +53,24 @@ export function extractRawSessionId(
   persistence: AgentPersistenceLike | null | undefined,
 ): string | null {
   if (!persistence) return null;
+  if (provider === "antigravitly") {
+    const meta = persistence.metadata as
+      | { pluginProviderPersistence?: { data?: unknown } }
+      | null
+      | undefined;
+    const fromMeta = meta?.pluginProviderPersistence?.data;
+    if (typeof fromMeta === "string" && fromMeta.trim()) return fromMeta.trim();
+    const raw = persistence.sessionId;
+    if (typeof raw === "string" && raw.startsWith("plugin:")) {
+      try {
+        const parsed = JSON.parse(raw.slice("plugin:".length)) as { data?: unknown };
+        if (typeof parsed.data === "string" && parsed.data.trim()) return parsed.data.trim();
+      } catch {
+        // Fall through to raw string check.
+      }
+    }
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  }
   if (provider === "antigravity") {
     const meta = persistence.metadata as
       | { pluginProviderPersistence?: { data?: { sessionId?: unknown; conversationId?: unknown } } }
@@ -321,6 +341,90 @@ export async function forkAntigravitySession(
     }
     throw error;
   }
+}
+
+// ============================================================================
+// Antigravitly / Gemini ($PASEO_HOME/plugin-data/antigravitly/sessions/<id>.json)
+// ============================================================================
+
+interface AntigravitlyStoredMessage {
+  id: string;
+  role: "user" | "assistant" | "reasoning";
+  text: string;
+  clientMessageId?: string;
+  timestamp?: string;
+  stats?: {
+    inputTokens: number;
+    outputTokens: number;
+    elapsedMs: number;
+    steps?: number;
+    modelDisplay?: string;
+  };
+}
+
+interface AntigravitlyStoredConversation {
+  accountId: string;
+  modelId: string;
+  mode?: string;
+  effort?: string;
+  cursor?: unknown;
+  messages: AntigravitlyStoredMessage[];
+}
+
+export function getAntigravitlySessionPath(sessionId: string): string {
+  return path.join(getPaseoHome(), "plugin-data", "antigravitly", "sessions", `${sessionId}.json`);
+}
+
+export async function forkAntigravitlySession(
+  sourceSessionId: string,
+  cutoffTurn?: number,
+  hint?: NativeCutoffHint,
+): Promise<NativeForkResult> {
+  const srcPath =
+    hint?.overrideSourceFile && existsSync(hint.overrideSourceFile)
+      ? hint.overrideSourceFile
+      : getAntigravitlySessionPath(sourceSessionId);
+  if (!existsSync(srcPath)) {
+    throw new Error(`Gemini (Antigravitly) session file not found: ${srcPath}`);
+  }
+
+  const raw = await readFile(srcPath, "utf8");
+  const parsed = JSON.parse(raw) as AntigravitlyStoredConversation;
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+
+  const userIndices: number[] = [];
+  const nativeTurns: NativeTurnDescriptor[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (msg?.role === "user") {
+      userIndices.push(i);
+      nativeTurns.push({ id: msg.id, text: msg.text });
+    }
+  }
+
+  const totalTurns = userIndices.length;
+  const keptTurns = resolveCutoff(totalTurns, cutoffTurn, nativeTurns, hint);
+  const keptMessages =
+    keptTurns < totalTurns ? messages.slice(0, userIndices[keptTurns]!) : [...messages];
+
+  const newSessionId = randomUUID();
+  const dstPath = getAntigravitlySessionPath(newSessionId);
+  const nextConversation: AntigravitlyStoredConversation = {
+    ...parsed,
+    cursor: undefined,
+    messages: keptMessages,
+  };
+
+  await mkdir(path.dirname(dstPath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${dstPath}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tmpPath, `${JSON.stringify(nextConversation, null, 2)}\n`, { mode: 0o600 });
+  await rename(tmpPath, dstPath);
+
+  const importSessionId = `plugin:${JSON.stringify({
+    version: 1,
+    data: newSessionId,
+  })}`;
+  return { importSessionId, keptTurns, totalTurns };
 }
 
 // ============================================================================
@@ -2524,7 +2628,11 @@ function getBackupFilePath(agentId: string, provider: string, rawSessionId: stri
   const safeAgent = agentId.replace(/[^a-zA-Z0-9._-]/g, "_");
   const safeSid = rawSessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
   const ext =
-    provider === "antigravity" ? ".db" : provider === "opencode" ? ".json" : ".jsonl";
+    provider === "antigravity"
+      ? ".db"
+      : provider === "opencode" || provider === "antigravitly"
+        ? ".json"
+        : ".jsonl";
   return path.join(getPaseoHome(), "plugin-data", "forkly", "backups", safeAgent, `${provider}_${safeSid}${ext}`);
 }
 
@@ -2659,6 +2767,25 @@ export async function resetProviderSessionToEmpty(params: {
   cwd: string;
 }): Promise<boolean> {
   const { agentId, provider, rawSessionId, nativeHandle, cwd } = params;
+
+  if (provider === "antigravitly") {
+    const filePath = getAntigravitlySessionPath(rawSessionId);
+    if (!existsSync(filePath)) return false;
+    const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
+    await backupFileOnce(filePath, bakPath);
+
+    const raw = await readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw) as AntigravitlyStoredConversation;
+    const cleared: AntigravitlyStoredConversation = {
+      ...parsed,
+      cursor: undefined,
+      messages: [],
+    };
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(tmp, `${JSON.stringify(cleared, null, 2)}\n`, { mode: 0o600 });
+    await rename(tmp, filePath);
+    return true;
+  }
 
   if (provider === "antigravity") {
     const dbPath = path.join(
@@ -2827,6 +2954,30 @@ export async function stripSwitchHandoffFromSession(params: {
   cwd: string;
 }): Promise<boolean> {
   const { provider, rawSessionId, nativeHandle, cwd } = params;
+
+  if (provider === "antigravitly") {
+    const filePath = getAntigravitlySessionPath(rawSessionId);
+    if (!existsSync(filePath)) return false;
+    const raw = await readFile(filePath, "utf8");
+    if (!raw.includes("<chat-history-summary>")) return false;
+    const parsed = JSON.parse(raw) as AntigravitlyStoredConversation;
+    let modified = false;
+    if (Array.isArray(parsed.messages)) {
+      parsed.messages = parsed.messages.map((msg) => {
+        if (typeof msg.text !== "string" || !msg.text.includes("<chat-history-summary>")) {
+          return msg;
+        }
+        const cleaned = msg.text.replace(SWITCH_SUMMARY_BLOCK_RE, "");
+        if (cleaned !== msg.text) modified = true;
+        return { ...msg, text: cleaned };
+      });
+    }
+    if (!modified) return false;
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(tmp, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 });
+    await rename(tmp, filePath);
+    return true;
+  }
 
   if (provider === "antigravity") {
     const dbPath = path.join(

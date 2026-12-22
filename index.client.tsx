@@ -402,8 +402,19 @@ export default function contribute(client: PluginClientContext) {
     return client.rpc(getTurnMetricsRpc, { agentId });
   };
 
-  const handleLoadContextWindow = async (agentId: string) => {
-    return client.rpc(getContextWindowDataRpc, { agentId });
+  const handleLoadContextWindow = async (
+    agentId: string,
+    options?: { selectedAccountId?: string | null; selectedModel?: string | null },
+  ) => {
+    return client.rpc(getContextWindowDataRpc, {
+      agentId,
+      ...(options?.selectedAccountId !== undefined
+        ? { selectedAccountId: options.selectedAccountId }
+        : {}),
+      ...(options?.selectedModel !== undefined
+        ? { selectedModel: options.selectedModel }
+        : {}),
+    });
   };
 
   const handleLoadCacheAwareness = async (agentId: string) => {
@@ -414,6 +425,7 @@ export default function contribute(client: PluginClientContext) {
     provider: string;
     model?: string | null;
     contextWindowMaxTokens?: number | null;
+    selectedAccountId?: string | null;
   }) => {
     return client.rpc(getDraftContextWindowDataRpc, input);
   };

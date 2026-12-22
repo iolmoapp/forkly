@@ -500,7 +500,7 @@ export function ForklyColdDraftContextMeter(props: {
       ? Math.round((usedTokens / maxTokens) * 100)
       : null;
   const metrics = data?.sessionMetrics ?? [];
-  const reports = data?.provider === "pi" ? [] : (data?.fallbackUsageReports ?? []);
+  const reports = data?.fallbackUsageReports ?? [];
 
   const lightMode = isLightHex(colors.surface0);
   const ringTrackColor = lightMode ? "#e4e4e7" : "#3f3f46";

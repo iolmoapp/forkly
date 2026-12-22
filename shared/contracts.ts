@@ -1,7 +1,14 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const SUPPORTED_PROVIDERS = ["antigravity", "pi", "codex", "claude", "opencode"] as const;
+export const SUPPORTED_PROVIDERS = [
+  "antigravity",
+  "antigravitly",
+  "pi",
+  "codex",
+  "claude",
+  "opencode",
+] as const;
 export type SupportedProvider = (typeof SUPPORTED_PROVIDERS)[number];
 
 export function isSupportedProvider(provider: string | null | undefined): boolean {
@@ -286,6 +293,8 @@ export const getContextWindowDataRpc = defineRpc({
   name: "fork.context_window",
   input: z.object({
     agentId: z.string().min(1),
+    selectedAccountId: z.string().nullable().optional(),
+    selectedModel: z.string().nullable().optional(),
   }),
   output: contextWindowDataSchema,
 });
@@ -296,6 +305,7 @@ export const getDraftContextWindowDataRpc = defineRpc({
     provider: z.string(),
     model: z.string().nullable().optional(),
     contextWindowMaxTokens: z.number().positive().nullable().optional(),
+    selectedAccountId: z.string().nullable().optional(),
   }),
   output: contextWindowDataSchema,
 });
