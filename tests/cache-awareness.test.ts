@@ -12,6 +12,7 @@ import {
   isTargetCacheCompatible,
   normalizeModelKey,
   resolveActiveCacheAwarenessSnapshot,
+  resolveComposerCacheSnapshot,
   resolveProviderCacheFamily,
   resolveProviderCacheProfile,
   type CacheAwarenessSnapshot,
@@ -1088,5 +1089,137 @@ describe("Fork, Rewind, Context Start Reset & Harness-Change Proofing", () => {
       assert.equal(warmOnB.active, true);
       assert.equal(warmOnB.remainingMs, 5 * MIN);
     }
+  });
+
+  it("keeps composer countdown reset and frozen while running (even with null snapshot on tab switch/reload) and ticks immediately on finish", () => {
+    // 1. Tab opened/switched while already running (server snapshot not yet loaded -> null):
+    //    Antigravity/Gemini Neon immediately renders frozen at full 5m TTL.
+    const runningWithoutSnap = resolveComposerCacheSnapshot({
+      snapshot: null,
+      frozen: true,
+      nowMs: NOW,
+      fallbackProvider: "antigravity",
+      fallbackModel: "gemini-4-neon",
+    });
+    assert.ok(runningWithoutSnap);
+    assert.equal(runningWithoutSnap.ttlMs, 5 * MIN);
+    const frozenAdv1 = evaluateWarmCacheSnapshot(runningWithoutSnap, { nowMs: NOW });
+    assert.equal(frozenAdv1.active, true);
+    assert.equal(frozenAdv1.remainingMs, 5 * MIN);
+
+    // Still frozen at full 5m TTL 2m 53s later while running:
+    const runningLater = resolveComposerCacheSnapshot({
+      snapshot: null,
+      frozen: true,
+      nowMs: NOW + 173_000,
+      fallbackProvider: "antigravity",
+      fallbackModel: "gemini-4-neon",
+    });
+    const frozenAdv2 = evaluateWarmCacheSnapshot(runningLater, { nowMs: NOW + 173_000 });
+    assert.equal(frozenAdv2.active, true);
+    assert.equal(frozenAdv2.remainingMs, 5 * MIN);
+
+    // 2. Running on GPT-5.6+ freezes at full 30m TTL (not clobbered by 5m default):
+    const runningGpt56 = resolveComposerCacheSnapshot({
+      snapshot: null,
+      frozen: true,
+      nowMs: NOW,
+      fallbackProvider: "codex",
+      fallbackModel: "gpt-5.6",
+    });
+    assert.ok(runningGpt56);
+    assert.equal(runningGpt56.ttlMs, 30 * MIN);
+    assert.equal(evaluateWarmCacheSnapshot(runningGpt56, { nowMs: NOW }).remainingMs, 30 * MIN);
+
+    // 3. Running on local/uncached providers (Ollama, FreeLLMAPI) stays strictly hidden:
+    assert.equal(
+      resolveComposerCacheSnapshot({
+        snapshot: null,
+        frozen: true,
+        nowMs: NOW,
+        fallbackProvider: "ollama",
+        fallbackModel: "qwen3",
+      }),
+      null,
+    );
+    assert.equal(
+      resolveComposerCacheSnapshot({
+        snapshot: null,
+        frozen: true,
+        nowMs: NOW,
+        fallbackProvider: "pi",
+        fallbackModel: "FreeLLMAPI/gemini-4-neon",
+      }),
+      null,
+    );
+
+    // 4. Server snapshot with turnInProgress=true while running still yields frozen full TTL:
+    const { snapshot: serverRunningSnap } = resolveActiveCacheAwarenessSnapshot({
+      provider: "antigravity",
+      explicitAgentModel: "gemini-4-neon",
+      isRunning: true,
+      lastUsage: null,
+      liveTurns: [],
+      mergedTurns: [],
+      entries: [mkUser(1, NOW - 10_000)],
+      lastCacheBustSliceTimestampMs: null,
+    });
+    const resolvedFromServerRunning = resolveComposerCacheSnapshot({
+      snapshot: serverRunningSnap,
+      frozen: true,
+      nowMs: NOW,
+    });
+    assert.ok(resolvedFromServerRunning);
+    assert.equal(
+      evaluateWarmCacheSnapshot(resolvedFromServerRunning, { nowMs: NOW }).remainingMs,
+      5 * MIN,
+    );
+
+    // 5. Turn finishes -> ticks immediately from finishedAtMs even before server snapshot flushes:
+    const finishMs = NOW + 180_000;
+    const resumedSnap = resolveComposerCacheSnapshot({
+      snapshot: serverRunningSnap, // still turnInProgress=true before flush
+      frozen: false,
+      nowMs: finishMs + 12_000,
+      lastFinished: {
+        finishedAtMs: finishMs,
+        turnStartedAtMs: NOW,
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        accountId: "acc-b",
+      },
+      selectedProvider: "antigravity",
+      selectedModel: "gemini-4-neon",
+      selectedAccountId: "acc-b",
+    });
+    const tickingAdv = evaluateWarmCacheSnapshot(resumedSnap, {
+      nowMs: finishMs + 12_000,
+      selectedProvider: "antigravity",
+      selectedModel: "gemini-4-neon",
+      selectedAccountId: "acc-b",
+    });
+    assert.equal(tickingAdv.active, true);
+    assert.equal(tickingAdv.remainingMs, 5 * MIN - 12_000);
+
+    // Switching Google accounts after finish still invalidates immediately:
+    const invalidatedAfterFinish = evaluateWarmCacheSnapshot(resumedSnap, {
+      nowMs: finishMs + 12_000,
+      selectedProvider: "antigravity",
+      selectedModel: "gemini-4-neon",
+      selectedAccountId: "acc-a",
+    });
+    assert.equal(invalidatedAfterFinish.active, false);
+
+    // 6. Disabled in settings stays strictly hidden even while running:
+    assert.equal(
+      resolveComposerCacheSnapshot({
+        snapshot: serverRunningSnap,
+        settings: { warmCacheAwarenessEnabled: false },
+        frozen: true,
+        nowMs: NOW,
+        fallbackProvider: "antigravity",
+      }),
+      null,
+    );
   });
 });

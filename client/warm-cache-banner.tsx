@@ -34,6 +34,7 @@ import {
   subscribeContextWindow,
   subscribeLiveAccount,
   subscribeLiveControls,
+  syncAgentRunSource,
 } from "./native";
 
 function useLiveForklySettings(): ForklySettingsValues {
@@ -82,14 +83,26 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
       typeof meta["antigravitly.lastTurnAccountId"] === "string"
         ? meta["antigravitly.lastTurnAccountId"].trim()
         : "";
-    return `${selected}|${lastTurn}`;
+    const prov = typeof agent.provider === "string" ? agent.provider.trim() : "";
+    const model = typeof agent.model === "string" ? agent.model.trim() : "";
+    const running = agent.status === "running" ? "1" : "0";
+    return `${selected}|${lastTurn}|${prov}|${model}|${running}`;
   });
 
   useEffect(() => {
     if (!agentId || liveAccountSig === null) return;
-    const [selected = "", lastTurn = ""] = liveAccountSig.split("|");
-    setLiveAgentAccounts(agentId, selected || null, lastTurn || null);
+    const [selected = "", lastTurn = "", prov = "", model = "", running = "0"] =
+      liveAccountSig.split("|");
+    setLiveAgentAccounts(agentId, selected || null, lastTurn || null, prov || null, model || null);
+    syncAgentRunSource(agentId, "footer", running === "1");
   }, [agentId, liveAccountSig]);
+
+  useEffect(
+    () => () => {
+      if (agentId) syncAgentRunSource(agentId, "footer", false, { isCleanup: true });
+    },
+    [agentId],
+  );
 
   const liveAccount = useSyncExternalStore(
     subscribeLiveAccount,
@@ -337,13 +350,15 @@ export function ForklyWarmCacheTailTag(props: {
       typeof meta["antigravitly.lastTurnAccountId"] === "string"
         ? meta["antigravitly.lastTurnAccountId"].trim()
         : "";
-    return `${selected}|${lastTurn}`;
+    const prov = typeof agent.provider === "string" ? agent.provider.trim() : "";
+    const model = typeof agent.model === "string" ? agent.model.trim() : "";
+    return `${selected}|${lastTurn}|${prov}|${model}`;
   });
 
   useEffect(() => {
     if (!agentId || liveAccountSig === null) return;
-    const [selected = "", lastTurn = ""] = liveAccountSig.split("|");
-    setLiveAgentAccounts(agentId, selected || null, lastTurn || null);
+    const [selected = "", lastTurn = "", prov = "", model = ""] = liveAccountSig.split("|");
+    setLiveAgentAccounts(agentId, selected || null, lastTurn || null, prov || null, model || null);
   }, [agentId, liveAccountSig]);
 
   const liveAccount = useSyncExternalStore(

@@ -814,6 +814,228 @@ export function evaluateWarmCacheSnapshot(
   });
 }
 
+export interface ComposerTurnFinishedContext {
+  finishedAtMs: number;
+  turnStartedAtMs?: number | null;
+  provider?: string | null;
+  model?: string | null;
+  accountId?: string | null;
+}
+
+/**
+ * Resolves the effective `CacheAwarenessSnapshot` for the composer countdown pill:
+ * - While a turn is actively running (`frozen: true`), resets and freezes the countdown at full
+ *   TTL for the active running provider/model (even before the server snapshot arrives or after a
+ *   tab switch/reload), returning `null` for uncached/local providers or when disabled.
+ * - Immediately after a turn finishes (`lastFinished`), starts ticking from `finishedAtMs` so the
+ *   frozen timer seamlessly resumes counting down before the post-turn server snapshot flushes.
+ * - When idle with an up-to-date server snapshot, returns it unchanged with client settings applied.
+ */
+export function resolveComposerCacheSnapshot(params: {
+  snapshot: CacheAwarenessSnapshot | null | undefined;
+  settings?: Partial<ForklySettingsValues> | null;
+  frozen?: boolean;
+  nowMs: number;
+  lastFinished?: ComposerTurnFinishedContext | null;
+  fallbackProvider?: string | null;
+  fallbackModel?: string | null;
+  selectedProvider?: string | null;
+  selectedModel?: string | null;
+  selectedAccountId?: string | null;
+  activeAccountIdOverride?: string | null;
+}): CacheAwarenessSnapshot | null {
+  const {
+    snapshot,
+    settings,
+    frozen = false,
+    nowMs,
+    lastFinished = null,
+    fallbackProvider = null,
+    fallbackModel = null,
+    selectedProvider = null,
+    selectedModel = null,
+    selectedAccountId = null,
+    activeAccountIdOverride = null,
+  } = params;
+
+  if (settings?.warmCacheAwarenessEnabled === false) {
+    return null;
+  }
+
+  const buildSyntheticSnapshot = (opts: {
+    provider: string | null;
+    model: string | null;
+    accountId: string | null;
+    timestampMs: number;
+  }): CacheAwarenessSnapshot | null => {
+    const effectiveProvider = opts.provider || snapshot?.activeProvider || null;
+    const isSameProvider =
+      !opts.provider ||
+      !snapshot?.activeProvider ||
+      normalizeToken(opts.provider) === normalizeToken(snapshot.activeProvider);
+    const effectiveSessionProvider = isSameProvider
+      ? (snapshot?.activeSessionProvider ?? null)
+      : null;
+    const effectiveModel =
+      opts.model ||
+      (isSameProvider
+        ? (snapshot?.configuredModel ?? snapshot?.activeConfiguredModel ?? snapshot?.activeModel ?? null)
+        : null);
+
+    let profile = resolveProviderCacheProfile(
+      {
+        provider: effectiveProvider,
+        sessionProvider: effectiveSessionProvider,
+        model: effectiveModel,
+      },
+      settings,
+    );
+
+    if (!profile) {
+      const modelPrefix = splitModelPrefix(effectiveModel).prefix;
+      const explicitlyUncached =
+        Boolean(effectiveProvider && LOCAL_OR_UNCACHED_PROVIDER_RE.test(effectiveProvider)) ||
+        Boolean(modelPrefix && LOCAL_OR_UNCACHED_PROVIDER_RE.test(modelPrefix));
+      if (
+        !explicitlyUncached &&
+        isSameProvider &&
+        snapshot?.enabled &&
+        snapshot.family &&
+        snapshot.ttlMs > 0
+      ) {
+        const ttlMin =
+          snapshot.family === "anthropic"
+            ? (settings?.anthropicTtlMinutes ?? DEFAULT_TTL_MINUTES.anthropic)
+            : snapshot.family === "openai"
+              ? (settings?.openaiTtlMinutes ?? DEFAULT_TTL_MINUTES.openai)
+              : (settings?.googleTtlMinutes ?? DEFAULT_TTL_MINUTES.google);
+        const explicitOpenAi =
+          snapshot.family === "openai" &&
+          OPENAI_EXPLICIT_CACHE_MODEL_RE.test(normalizeToken(effectiveModel));
+        profile = {
+          family: snapshot.family,
+          label: snapshot.providerLabel ?? snapshot.family,
+          ttlMs: Math.round((explicitOpenAi ? Math.max(ttlMin, 30) : ttlMin) * 60_000),
+          writeMultiplier:
+            snapshot.family === "google"
+              ? settings?.googleWritePricingMode === "write_1_25x"
+                ? 1.25
+                : snapshot.writeMultiplier
+              : snapshot.writeMultiplier,
+          readMultiplier: snapshot.readMultiplier,
+        };
+      }
+    }
+
+    if (!profile) return null;
+
+    return {
+      enabled: true,
+      family: profile.family,
+      providerLabel: profile.label,
+      activeProvider: effectiveProvider,
+      activeModel: effectiveModel,
+      activeConfiguredModel: effectiveModel,
+      activeSessionProvider: effectiveSessionProvider,
+      configuredModel: effectiveModel,
+      activeAccountId: opts.accountId,
+      configuredAccountId: opts.accountId,
+      turnInProgress: false,
+      ttlMs: profile.ttlMs,
+      writeMultiplier: profile.writeMultiplier,
+      readMultiplier: profile.readMultiplier,
+      lastActivityTimestampMs: opts.timestampMs,
+      lastCacheBustSliceTimestampMs: snapshot?.lastCacheBustSliceTimestampMs ?? null,
+      sliceOperation: "tail_fork",
+      keptTokens: snapshot?.keptTokens ?? 0,
+      droppedTokens: snapshot?.droppedTokens ?? 0,
+    };
+  };
+
+  if (frozen) {
+    return buildSyntheticSnapshot({
+      provider: selectedProvider || fallbackProvider || snapshot?.activeProvider || null,
+      model: selectedModel || fallbackModel || null,
+      accountId:
+        selectedAccountId ??
+        snapshot?.configuredAccountId ??
+        activeAccountIdOverride ??
+        snapshot?.activeAccountId ??
+        null,
+      timestampMs: nowMs,
+    });
+  }
+
+  if (lastFinished && Number.isFinite(lastFinished.finishedAtMs) && lastFinished.finishedAtMs > 0) {
+    const freshThreshold = (lastFinished.turnStartedAtMs ?? lastFinished.finishedAtMs) - 1500;
+    const hasFreshServerSnapshot = Boolean(
+      snapshot &&
+        !snapshot.turnInProgress &&
+        typeof snapshot.lastActivityTimestampMs === "number" &&
+        snapshot.lastActivityTimestampMs >= freshThreshold,
+    );
+    if (!hasFreshServerSnapshot) {
+      return buildSyntheticSnapshot({
+        provider: lastFinished.provider ?? fallbackProvider ?? snapshot?.activeProvider ?? null,
+        model: lastFinished.model ?? fallbackModel ?? null,
+        accountId:
+          lastFinished.accountId ??
+          activeAccountIdOverride ??
+          snapshot?.activeAccountId ??
+          null,
+        timestampMs: lastFinished.finishedAtMs,
+      });
+    }
+  }
+
+  if (!snapshot) return null;
+  if (!snapshot.enabled || !snapshot.family) return snapshot;
+
+  const modelForProfile =
+    snapshot.activeConfiguredModel ??
+    snapshot.activeModel ??
+    snapshot.configuredModel ??
+    fallbackModel ??
+    null;
+  const resolved = snapshot.activeProvider
+    ? resolveProviderCacheProfile(
+        {
+          provider: snapshot.activeProvider,
+          sessionProvider: snapshot.activeSessionProvider ?? null,
+          model: modelForProfile,
+        },
+        settings,
+      )
+    : null;
+
+  const ttlMs =
+    resolved?.ttlMs ??
+    (snapshot.family === "anthropic"
+      ? (settings?.anthropicTtlMinutes ?? DEFAULT_TTL_MINUTES.anthropic) * 60_000
+      : snapshot.family === "openai"
+        ? (settings?.openaiTtlMinutes ?? DEFAULT_TTL_MINUTES.openai) * 60_000
+        : (settings?.googleTtlMinutes ?? DEFAULT_TTL_MINUTES.google) * 60_000);
+  const writeMultiplier =
+    resolved?.writeMultiplier ??
+    (snapshot.family === "google"
+      ? settings?.googleWritePricingMode === "write_1_25x"
+        ? 1.25
+        : 1.0
+      : snapshot.writeMultiplier);
+  const readMultiplier = resolved?.readMultiplier ?? snapshot.readMultiplier;
+
+  return {
+    ...snapshot,
+    enabled: true,
+    ttlMs,
+    writeMultiplier,
+    readMultiplier,
+    ...(activeAccountIdOverride && snapshot.activeAccountId !== activeAccountIdOverride
+      ? { activeAccountId: activeAccountIdOverride }
+      : {}),
+  };
+}
+
 export interface ToolBoundaryItem {
   toolCallIds?: readonly string[];
   toolResultIds?: readonly string[];
@@ -1341,8 +1563,9 @@ export function resolveActiveCacheAwarenessSnapshot(
     activeTurn?.configuredModel ??
     (inheritedMatchesContext ? inheritedWarm?.configuredModel ?? null : null);
 
-  const modelForProfile =
-    activeConfiguredModel ?? activeModel ?? explicitAgentModel ?? runtimeModel ?? null;
+  const modelForProfile = isRunning
+    ? (explicitAgentModel ?? runtimeModel ?? activeConfiguredModel ?? activeModel ?? null)
+    : (activeConfiguredModel ?? activeModel ?? explicitAgentModel ?? runtimeModel ?? null);
 
   const profile = resolveProviderCacheProfile(
     {

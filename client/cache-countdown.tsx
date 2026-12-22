@@ -12,7 +12,10 @@ import {
   evaluateWarmCacheSnapshot,
   formatCacheCountdown,
   formatCompactCacheCountdown,
+  resolveComposerCacheSnapshot,
+  resolveProviderCacheProfile,
   type CacheAwarenessSnapshot,
+  type ComposerTurnFinishedContext,
   type ForklySettingsValues,
 } from "../shared/cacheAwareness";
 import { padZeroHourInTimeString } from "../shared/turn-metrics";
@@ -28,24 +31,41 @@ export function applyClientSettingsToSnapshot(
   }
   if (!snapshot.family) return snapshot;
 
+  const modelForProfile =
+    snapshot.activeConfiguredModel ?? snapshot.activeModel ?? snapshot.configuredModel ?? null;
+  const resolved = snapshot.activeProvider
+    ? resolveProviderCacheProfile(
+        {
+          provider: snapshot.activeProvider,
+          sessionProvider: snapshot.activeSessionProvider ?? null,
+          model: modelForProfile,
+        },
+        settings,
+      )
+    : null;
+
   const ttlMs =
-    snapshot.family === "anthropic"
+    resolved?.ttlMs ??
+    (snapshot.family === "anthropic"
       ? settings.anthropicTtlMinutes * 60_000
       : snapshot.family === "openai"
         ? settings.openaiTtlMinutes * 60_000
-        : settings.googleTtlMinutes * 60_000;
+        : settings.googleTtlMinutes * 60_000);
   const writeMultiplier =
-    snapshot.family === "google"
+    resolved?.writeMultiplier ??
+    (snapshot.family === "google"
       ? settings.googleWritePricingMode === "write_1_25x"
         ? 1.25
         : 1.0
-      : snapshot.writeMultiplier;
+      : snapshot.writeMultiplier);
+  const readMultiplier = resolved?.readMultiplier ?? snapshot.readMultiplier;
 
   return {
     ...snapshot,
     enabled: true,
     ttlMs,
     writeMultiplier,
+    readMultiplier,
   };
 }
 
@@ -86,6 +106,9 @@ export function ForklyComposerCacheCountdown(props: {
   selectedModel?: string | null;
   selectedAccountId?: string | null;
   activeAccountIdOverride?: string | null;
+  fallbackProvider?: string | null;
+  fallbackModel?: string | null;
+  lastFinished?: ComposerTurnFinishedContext | null;
   /** True while a turn runs: pill stays visible, reset to full TTL and paused until the turn ends. */
   frozen?: boolean;
 }) {
@@ -97,6 +120,9 @@ export function ForklyComposerCacheCountdown(props: {
     selectedModel,
     selectedAccountId,
     activeAccountIdOverride,
+    fallbackProvider,
+    fallbackModel,
+    lastFinished = null,
   } = props;
   const theme = useLivePluginTheme();
   const { width } = useWindowDimensions();
@@ -104,34 +130,6 @@ export function ForklyComposerCacheCountdown(props: {
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [open, setOpen] = useState(false);
-
-  // Keep the last known snapshot so the pill survives the server nulling it mid-turn.
-  const lastSnapshotRef = useRef<CacheAwarenessSnapshot | null>(null);
-  if (liveSnapshot) lastSnapshotRef.current = liveSnapshot;
-  const baseSnapshot = liveSnapshot ?? lastSnapshotRef.current;
-
-  // The turn just ended: tick from the finish time even before the fresh snapshot arrives.
-  const [resumedAtMs, setResumedAtMs] = useState<number | null>(null);
-  const wasFrozenRef = useRef(frozen);
-  useEffect(() => {
-    if (wasFrozenRef.current && !frozen) {
-      const t = Date.now();
-      setResumedAtMs(t);
-      setNowMs(t);
-    }
-    wasFrozenRef.current = frozen;
-  }, [frozen]);
-
-  const snapshot = useMemo<CacheAwarenessSnapshot | null>(() => {
-    if (!baseSnapshot) return null;
-    if (frozen) {
-      return { ...baseSnapshot, turnInProgress: false, lastActivityTimestampMs: nowMs };
-    }
-    if (resumedAtMs !== null && (baseSnapshot.lastActivityTimestampMs ?? 0) < resumedAtMs) {
-      return { ...baseSnapshot, turnInProgress: false, lastActivityTimestampMs: resumedAtMs };
-    }
-    return baseSnapshot;
-  }, [baseSnapshot, frozen, nowMs, resumedAtMs]);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const cancelClose = useCallback(() => {
@@ -156,32 +154,51 @@ export function ForklyComposerCacheCountdown(props: {
 
   useEffect(() => () => cancelClose(), [cancelClose]);
 
-  // Reset local clock whenever a fresh snapshot arrives so the countdown starts immediately.
+  // Sync local clock when fresh activity arrives or when unfreezing so countdown ticks cleanly.
   useEffect(() => {
-    if (baseSnapshot?.lastActivityTimestampMs) {
-      setNowMs(Date.now());
-    }
-  }, [baseSnapshot?.lastActivityTimestampMs, baseSnapshot?.ttlMs]);
+    setNowMs(Date.now());
+  }, [liveSnapshot?.lastActivityTimestampMs, liveSnapshot?.ttlMs, lastFinished?.finishedAtMs, frozen]);
 
-  const effectiveSnapshot = useMemo(() => {
-    const base = applyClientSettingsToSnapshot(snapshot, settings);
-    if (!base) return null;
-    if (activeAccountIdOverride && base.activeAccountId !== activeAccountIdOverride) {
-      return { ...base, activeAccountId: activeAccountIdOverride };
-    }
-    return base;
-  }, [snapshot, settings, activeAccountIdOverride]);
+  const effectiveSnapshot = useMemo(
+    () =>
+      resolveComposerCacheSnapshot({
+        snapshot: liveSnapshot,
+        settings,
+        frozen,
+        nowMs,
+        lastFinished,
+        fallbackProvider,
+        fallbackModel,
+        selectedProvider,
+        selectedModel,
+        selectedAccountId,
+        activeAccountIdOverride,
+      }),
+    [
+      liveSnapshot,
+      settings,
+      frozen,
+      nowMs,
+      lastFinished,
+      fallbackProvider,
+      fallbackModel,
+      selectedProvider,
+      selectedModel,
+      selectedAccountId,
+      activeAccountIdOverride,
+    ],
+  );
 
   const advisory = useMemo(
     () =>
       evaluateWarmCacheSnapshot(effectiveSnapshot, {
         nowMs,
         operationOverride: "tail_fork",
-        selectedProvider,
-        selectedModel,
-        selectedAccountId,
+        selectedProvider: frozen ? undefined : selectedProvider,
+        selectedModel: frozen ? undefined : selectedModel,
+        selectedAccountId: frozen ? undefined : selectedAccountId,
       }),
-    [effectiveSnapshot, nowMs, selectedProvider, selectedModel, selectedAccountId],
+    [effectiveSnapshot, nowMs, frozen, selectedProvider, selectedModel, selectedAccountId],
   );
 
   // Run a 1-second local tick ONLY while cache is warm; stop immediately at 0:00.
@@ -214,19 +231,21 @@ export function ForklyComposerCacheCountdown(props: {
         : "Google");
   const expiresClock = formatExpiryClock(advisory.expiresAtMs);
   const ttlLabel = formatTtlLabel(effectiveSnapshot.ttlMs);
-  const a11yLabel = `${providerLabel} prompt cache warm: ${verboseRemaining} remaining`;
+  const a11yLabel = frozen
+    ? `${providerLabel} prompt cache active: ${verboseRemaining} (resets when turn finishes)`
+    : `${providerLabel} prompt cache warm: ${verboseRemaining} remaining`;
   const pillHeight = isCompact ? 26 : 22;
 
-  const iconColor = isExpiringSoon ? colors.statusWarning : colors.statusSuccess;
-  const textColor = isExpiringSoon ? colors.statusWarning : colors.foregroundMuted;
-  const borderColor = isExpiringSoon ? colors.statusWarning : colors.border;
+  const iconColor = !frozen && isExpiringSoon ? colors.statusWarning : colors.statusSuccess;
+  const textColor = !frozen && isExpiringSoon ? colors.statusWarning : colors.foregroundMuted;
+  const borderColor = !frozen && isExpiringSoon ? colors.statusWarning : colors.border;
 
   const detailsBody = (
     <View style={styles.popoverBody}>
       <View style={styles.popoverHeader}>
         <Icon name="Flame" size={14} color={iconColor} />
         <Text style={[styles.popoverTitle, { color: colors.foreground }]} numberOfLines={1}>
-          Prompt cache warm
+          {frozen ? "Prompt cache active" : "Prompt cache warm"}
         </Text>
         <View style={[styles.providerBadge, { backgroundColor: colors.surface2 }]}>
           <Text style={[styles.providerBadgeText, { color: colors.foregroundMuted }]}>
@@ -242,13 +261,13 @@ export function ForklyComposerCacheCountdown(props: {
             style={[
               styles.rowValue,
               styles.tabular,
-              { color: isExpiringSoon ? colors.statusWarning : colors.statusSuccess },
+              { color: !frozen && isExpiringSoon ? colors.statusWarning : colors.statusSuccess },
             ]}
           >
-            {verboseRemaining}
+            {frozen ? `${verboseRemaining} (paused)` : verboseRemaining}
           </Text>
         </View>
-        {expiresClock ? (
+        {!frozen && expiresClock ? (
           <View style={styles.popoverRow}>
             <Text style={[styles.rowLabel, { color: colors.foregroundMuted }]}>Expires at</Text>
             <Text style={[styles.rowValue, styles.tabular, { color: colors.foreground }]}>
