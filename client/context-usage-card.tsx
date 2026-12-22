@@ -1,10 +1,12 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, Modal, ProviderIcon } from "@getpaseo/plugin/client/ui";
+import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
+  Modal as RNModal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -133,11 +135,15 @@ function resolveRemainingPct(w: Pick<UsageWindowCard, "usedPct" | "remainingPct"
 }
 
 function formatClock24OrLocale(date: Date): string {
-  const formatted = new Intl.DateTimeFormat(undefined, {
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
-  return padZeroHourInTimeString(formatted);
+  try {
+    const formatted = new Intl.DateTimeFormat(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+    return padZeroHourInTimeString(formatted);
+  } catch {
+    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  }
 }
 
 function localCalendarDaysBetween(from: Date, to: Date): number {
@@ -578,9 +584,38 @@ export function ForklyColdDraftContextMeter(props: {
         >
           <Icon icon={{ svg: RING_EMPTY_SVG }} size={ringSize} color={ringTrackColor} />
         </Pressable>
-        <Modal title="Context window" open={open} onOpenChange={setOpen}>
-          <Modal.Content>{detailsBody}</Modal.Content>
-        </Modal>
+        {/* Use RN Modal: Paseo's plugin UI Modal throws outside contributed plugin slots. */}
+        {open ? (
+          <RNModal
+            transparent
+            visible
+            animationType="fade"
+            statusBarTranslucent
+            onRequestClose={() => setOpen(false)}
+          >
+            <Pressable
+              style={styles.modalBackdrop}
+              onPress={() => setOpen(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Close context window details"
+            >
+              <Pressable
+                onPress={(event) => event.stopPropagation()}
+                style={[
+                  styles.modalCard,
+                  {
+                    backgroundColor: colors.surface1,
+                    borderColor: colors.border,
+                  },
+                ]}
+              >
+                <ScrollView bounces={false} showsVerticalScrollIndicator={false}>
+                  {detailsBody}
+                </ScrollView>
+              </Pressable>
+            </Pressable>
+          </RNModal>
+        ) : null}
       </View>
     );
   }
@@ -772,5 +807,20 @@ const styles = StyleSheet.create({
   },
   footerText: {
     fontSize: 12,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0, 0, 0, 0.48)",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 20,
+  },
+  modalCard: {
+    width: "100%",
+    maxWidth: 340,
+    maxHeight: "80%",
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 14,
   },
 });

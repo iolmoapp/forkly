@@ -1,6 +1,7 @@
-import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Modal as RNModal,
   Platform,
   Pressable,
   StyleSheet,
@@ -73,11 +74,16 @@ function formatExpiryClock(expiresAtMs: number | null): string | null {
   if (typeof expiresAtMs !== "number" || !Number.isFinite(expiresAtMs) || expiresAtMs <= 0) {
     return null;
   }
-  const formatted = new Intl.DateTimeFormat(undefined, {
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(new Date(expiresAtMs));
-  return padZeroHourInTimeString(formatted);
+  const date = new Date(expiresAtMs);
+  try {
+    const formatted = new Intl.DateTimeFormat(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+    return padZeroHourInTimeString(formatted);
+  } catch {
+    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  }
 }
 
 function formatTtlLabel(ttlMs: number): string {
@@ -330,9 +336,36 @@ export function ForklyComposerCacheCountdown(props: {
         >
           {pillContent}
         </Pressable>
-        <Modal title="Prompt cache" open={open} onOpenChange={setOpen}>
-          <Modal.Content>{detailsBody}</Modal.Content>
-        </Modal>
+        {/* Use RN Modal: Paseo's plugin UI Modal throws outside contributed plugin slots. */}
+        {open ? (
+          <RNModal
+            transparent
+            visible
+            animationType="fade"
+            statusBarTranslucent
+            onRequestClose={() => setOpen(false)}
+          >
+            <Pressable
+              style={styles.modalBackdrop}
+              onPress={() => setOpen(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Close prompt cache details"
+            >
+              <Pressable
+                onPress={(event) => event.stopPropagation()}
+                style={[
+                  styles.modalCard,
+                  {
+                    backgroundColor: colors.surface1,
+                    borderColor: colors.border,
+                  },
+                ]}
+              >
+                {detailsBody}
+              </Pressable>
+            </Pressable>
+          </RNModal>
+        ) : null}
       </View>
     );
   }
@@ -452,5 +485,19 @@ const styles = StyleSheet.create({
   rowValue: {
     fontSize: 12,
     fontWeight: "500",
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0, 0, 0, 0.48)",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 20,
+  },
+  modalCard: {
+    width: "100%",
+    maxWidth: 320,
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 14,
   },
 });

@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import {
+  Component,
   Fragment,
   cloneElement,
   createContext,
@@ -13,6 +14,7 @@ import {
   useState,
   useSyncExternalStore,
   type ReactElement,
+  type ReactNode,
 } from "react";
 import { Platform, Pressable, View } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
@@ -2394,6 +2396,28 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     });
   }
 
+  class ForklySilentErrorBoundary extends Component<
+    { resetKey?: string; children?: ReactNode },
+    { crashed: boolean; lastResetKey?: string }
+  > {
+    state = { crashed: false, lastResetKey: this.props.resetKey };
+    static getDerivedStateFromError() {
+      return { crashed: true };
+    }
+    static getDerivedStateFromProps(
+      nextProps: { resetKey?: string },
+      prevState: { crashed: boolean; lastResetKey?: string },
+    ) {
+      if (nextProps.resetKey !== prevState.lastResetKey) {
+        return { crashed: false, lastResetKey: nextProps.resetKey };
+      }
+      return null;
+    }
+    render() {
+      return this.state.crashed ? null : (this.props.children ?? null);
+    }
+  }
+
   function ForklyMessageInputWrapper(rawProps: Record<string, unknown>) {
     const {
       __forklyOrigType: OrigType,
@@ -2483,17 +2507,31 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () =>
         shouldInjectDraftMeter && serverId
           ? origJsx(
-              ForklyDraftContextSlot,
-              { draftId: agentId, serverId },
-              "forkly-draft-context-meter",
+              ForklySilentErrorBoundary,
+              {
+                resetKey: agentId,
+                children: origJsx(
+                  ForklyDraftContextSlot,
+                  { draftId: agentId, serverId },
+                  "forkly-draft-context-meter",
+                ),
+              },
+              "forkly-draft-context-boundary",
             )
           : shouldInjectLiveCacheCountdown
             ? state.origJsxs(Fragment, {
                 children: [
                   origJsx(
-                    ForklyComposerCacheSlot,
-                    { agentId, serverId, isAgentRunning },
-                    `forkly-composer-cache-countdown:${agentId}`,
+                    ForklySilentErrorBoundary,
+                    {
+                      resetKey: agentId,
+                      children: origJsx(
+                        ForklyComposerCacheSlot,
+                        { agentId, serverId, isAgentRunning },
+                        `forkly-composer-cache-countdown:${agentId}`,
+                      ),
+                    },
+                    `forkly-composer-cache-boundary:${agentId}`,
                   ),
                   origBeforeVoiceContent,
                 ],
