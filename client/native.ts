@@ -2279,11 +2279,10 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       [agentId],
     );
 
-    if (busy) return null;
-
     return origJsx(ForklyComposerCacheCountdown, {
       snapshot,
       settings,
+      frozen: busy,
       selectedProvider: liveControls?.provider,
       selectedModel: liveControls?.model,
       selectedAccountId: liveAccount?.selectedAccountId,

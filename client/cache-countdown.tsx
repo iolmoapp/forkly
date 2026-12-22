@@ -86,9 +86,12 @@ export function ForklyComposerCacheCountdown(props: {
   selectedModel?: string | null;
   selectedAccountId?: string | null;
   activeAccountIdOverride?: string | null;
+  /** True while a turn runs: pill stays visible, reset to full TTL and paused until the turn ends. */
+  frozen?: boolean;
 }) {
   const {
-    snapshot,
+    frozen = false,
+    snapshot: liveSnapshot,
     settings,
     selectedProvider,
     selectedModel,
@@ -101,6 +104,34 @@ export function ForklyComposerCacheCountdown(props: {
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [open, setOpen] = useState(false);
+
+  // Keep the last known snapshot so the pill survives the server nulling it mid-turn.
+  const lastSnapshotRef = useRef<CacheAwarenessSnapshot | null>(null);
+  if (liveSnapshot) lastSnapshotRef.current = liveSnapshot;
+  const baseSnapshot = liveSnapshot ?? lastSnapshotRef.current;
+
+  // The turn just ended: tick from the finish time even before the fresh snapshot arrives.
+  const [resumedAtMs, setResumedAtMs] = useState<number | null>(null);
+  const wasFrozenRef = useRef(frozen);
+  useEffect(() => {
+    if (wasFrozenRef.current && !frozen) {
+      const t = Date.now();
+      setResumedAtMs(t);
+      setNowMs(t);
+    }
+    wasFrozenRef.current = frozen;
+  }, [frozen]);
+
+  const snapshot = useMemo<CacheAwarenessSnapshot | null>(() => {
+    if (!baseSnapshot) return null;
+    if (frozen) {
+      return { ...baseSnapshot, turnInProgress: false, lastActivityTimestampMs: nowMs };
+    }
+    if (resumedAtMs !== null && (baseSnapshot.lastActivityTimestampMs ?? 0) < resumedAtMs) {
+      return { ...baseSnapshot, turnInProgress: false, lastActivityTimestampMs: resumedAtMs };
+    }
+    return baseSnapshot;
+  }, [baseSnapshot, frozen, nowMs, resumedAtMs]);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const cancelClose = useCallback(() => {
@@ -127,10 +158,10 @@ export function ForklyComposerCacheCountdown(props: {
 
   // Reset local clock whenever a fresh snapshot arrives so the countdown starts immediately.
   useEffect(() => {
-    if (snapshot?.lastActivityTimestampMs) {
+    if (baseSnapshot?.lastActivityTimestampMs) {
       setNowMs(Date.now());
     }
-  }, [snapshot?.lastActivityTimestampMs, snapshot?.ttlMs]);
+  }, [baseSnapshot?.lastActivityTimestampMs, baseSnapshot?.ttlMs]);
 
   const effectiveSnapshot = useMemo(() => {
     const base = applyClientSettingsToSnapshot(snapshot, settings);
@@ -159,11 +190,12 @@ export function ForklyComposerCacheCountdown(props: {
       setOpen(false);
       return;
     }
+    if (frozen) return;
     const timer = setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
     return () => clearInterval(timer);
-  }, [advisory.active]);
+  }, [advisory.active, frozen]);
 
   if (!advisory.active || !effectiveSnapshot) {
     return null;
