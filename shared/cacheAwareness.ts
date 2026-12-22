@@ -14,9 +14,14 @@ export type AdvisoryTone = "good" | "info" | "warning" | "neutral";
 
 export const DEFAULT_TTL_MINUTES: Record<CacheProviderFamily, number> = {
   anthropic: 5,
-  openai: 30,
+  openai: 5,
   google: 5,
 };
+
+// GPT-5.6+ documents a 30-minute minimum TTL with a 1.25x write surcharge; earlier models write at 1x.
+const OPENAI_EXPLICIT_CACHE_MODEL_RE = /gpt-(?:5\.(?:[6-9]|\d{2,})|[6-9])/i;
+const GEMINI_4_MODEL_RE = /gemini-4/i;
+const GEMINI_4_WRITE_SURCHARGE_FROM_MS = Date.UTC(2027, 0, 12);
 
 export const forklySettingsSchema = z.object({
   warmCacheAwarenessEnabled: z.boolean().default(true),
@@ -117,6 +122,8 @@ export interface CacheAwarenessSnapshot {
   activeConfiguredModel?: string | null;
   activeSessionProvider?: string | null;
   configuredModel?: string | null;
+  activeAccountId?: string | null;
+  configuredAccountId?: string | null;
   turnInProgress?: boolean;
   ttlMs: number;
   writeMultiplier: number;
@@ -133,7 +140,7 @@ const LOCAL_OR_UNCACHED_PROVIDER_RE =
 
 const ANTHROPIC_PROVIDER_RE = /(?:^|[-_/.:])(anthropic|claude|claude-code)(?:$|[-_/.:])/i;
 const OPENAI_PROVIDER_RE = /(?:^|[-_/.:])(openai|openai-codex|codex|chatgpt)(?:$|[-_/.:])/i;
-const GOOGLE_PROVIDER_RE = /(?:^|[-_/.:])(google|gemini|vertex|antigravity)(?:$|[-_/.:])/i;
+const GOOGLE_PROVIDER_RE = /(?:^|[-_/.:])(google|gemini|vertex|antigravity|antigravitly)(?:$|[-_/.:])/i;
 
 const ANTHROPIC_MODEL_RE = /(?:^|\/)claude(?:[-_.\s]|$)/i;
 const OPENAI_MODEL_RE = /(?:^|\/)(?:gpt-[3456]|gpt-?4o|o[134](?:[-_.]|$)|codex(?:[-_.]|$)|chatgpt)/i;
@@ -201,14 +208,23 @@ export function isTargetCacheCompatible(params: {
   activeModel?: string | null;
   activeConfiguredModel?: string | null;
   activeSessionProvider?: string | null;
+  activeAccountId?: string | null;
   selectedProvider?: string | null;
   selectedModel?: string | null;
+  selectedAccountId?: string | null;
 }): boolean {
   const activeProv = normalizeToken(params.activeProvider);
   const selectedProv = normalizeToken(params.selectedProvider);
 
   // Any harness switch (e.g. claude -> codex, antigravity -> pi) starts a fresh cold session.
   if (activeProv && selectedProv && activeProv !== selectedProv) {
+    return false;
+  }
+
+  // Switching Google accounts on Antigravity or Gemini invalidates the prior account's prompt cache.
+  const activeAcc = normalizeToken(params.activeAccountId);
+  const selectedAcc = normalizeToken(params.selectedAccountId);
+  if (activeAcc && selectedAcc && activeAcc !== selectedAcc) {
     return false;
   }
 
@@ -261,7 +277,9 @@ export function resolveProviderCacheFamily(
 
   if (provider === "claude" || provider === "claude-code") return "anthropic";
   if (provider === "codex") return "openai";
-  if (provider === "antigravity") return "google";
+  if (provider === "antigravity" || provider === "antigravitly" || provider === "gemini") {
+    return "google";
+  }
 
   if (provider === "pi" || provider === "opencode") {
     // Reject explicitly local/custom/non-cached backends even if a model ID looks vendor-like
@@ -333,15 +351,13 @@ export function resolveProviderCacheProfile(
       settings.openaiTtlMinutes > 0
         ? settings.openaiTtlMinutes
         : DEFAULT_TTL_MINUTES.openai;
-    // OpenAI GPT-5+ / Codex prompt caching uses 0.10x cached read (0.05x on select models if overridden).
-    const readMult =
-      modelLower.includes("gpt-4.1") || modelLower.includes("o4-mini") ? 0.1 : 0.1;
+    const explicit = OPENAI_EXPLICIT_CACHE_MODEL_RE.test(modelLower);
     base = {
       family: "openai",
       label: "OpenAI",
-      ttlMs: Math.round(ttlMin * 60_000),
-      writeMultiplier: 1.25,
-      readMultiplier: readMult,
+      ttlMs: Math.round((explicit ? Math.max(ttlMin, 30) : ttlMin) * 60_000),
+      writeMultiplier: explicit ? 1.25 : 1.0,
+      readMultiplier: 0.1,
     };
   } else {
     const ttlMin =
@@ -350,13 +366,19 @@ export function resolveProviderCacheProfile(
       settings.googleTtlMinutes > 0
         ? settings.googleTtlMinutes
         : DEFAULT_TTL_MINUTES.google;
-    const writeMult = settings?.googleWritePricingMode === "write_1_25x" ? 1.25 : 1.0;
+    const gemini4 = GEMINI_4_MODEL_RE.test(modelLower);
+    const writeMult =
+      settings?.googleWritePricingMode === "write_1_25x" ||
+      (gemini4 && Date.now() >= GEMINI_4_WRITE_SURCHARGE_FROM_MS)
+        ? 1.25
+        : 1.0;
     base = {
       family: "google",
       label: "Google",
       ttlMs: Math.round(ttlMin * 60_000),
       writeMultiplier: writeMult,
-      readMultiplier: 0.05,
+      // Gemini 4 implicit reads bill 0.05x; Gemini 3 / 2.5 bill 0.1x.
+      readMultiplier: gemini4 || !modelLower ? 0.05 : 0.1,
     };
   }
 
@@ -718,6 +740,7 @@ export function evaluateWarmCacheSnapshot(
     operationOverride?: SliceOperationKind;
     selectedProvider?: string | null;
     selectedModel?: string | null;
+    selectedAccountId?: string | null;
   } = {},
 ): WarmCacheAdvisory {
   const operation = options.operationOverride ?? snapshot?.sliceOperation ?? "tail_fork";
@@ -728,18 +751,22 @@ export function evaluateWarmCacheSnapshot(
     return buildColdOrUnavailableAdvisory("cold", snapshot.family, operation);
   }
 
-  // If the user staged a harness change or switched to an incompatible model in the composer
+  // If the user staged a harness, model, or account change in the composer
   // (or via setAgentModel before sending), the target has no warm cache from previous turns.
   const effectiveSelectedModel =
     options.selectedModel !== undefined ? options.selectedModel : snapshot.configuredModel;
+  const effectiveSelectedAccountId =
+    options.selectedAccountId !== undefined ? options.selectedAccountId : snapshot.configuredAccountId;
   if (
     !isTargetCacheCompatible({
       activeProvider: snapshot.activeProvider,
       activeModel: snapshot.activeModel,
       activeConfiguredModel: snapshot.activeConfiguredModel,
       activeSessionProvider: snapshot.activeSessionProvider,
+      activeAccountId: snapshot.activeAccountId,
       selectedProvider: options.selectedProvider,
       selectedModel: effectiveSelectedModel,
+      selectedAccountId: effectiveSelectedAccountId,
     })
   ) {
     const targetProvider = options.selectedProvider || snapshot.activeProvider;
@@ -1093,6 +1120,8 @@ export function buildUnavailableCacheSnapshot(
     activeConfiguredModel: null,
     activeSessionProvider: null,
     configuredModel: null,
+    activeAccountId: null,
+    configuredAccountId: null,
     turnInProgress: false,
     ttlMs: 0,
     writeMultiplier: 0,
@@ -1109,6 +1138,8 @@ export interface ResolveActiveCacheSnapshotInput {
   provider: string;
   explicitAgentModel?: string | null;
   runtimeModel?: string | null;
+  activeAccountId?: string | null;
+  configuredAccountId?: string | null;
   isRunning?: boolean;
   /** Timestamp when a Forkly fork/rewind created this agent (used for session-ID-keyed providers). */
   forkSetupCompletedAtMs?: number | null;
@@ -1139,6 +1170,8 @@ export function resolveActiveCacheAwarenessSnapshot(
     provider,
     explicitAgentModel = null,
     runtimeModel = null,
+    activeAccountId = null,
+    configuredAccountId = null,
     isRunning = false,
     forkSetupCompletedAtMs = null,
     lastUsage,
@@ -1399,6 +1432,8 @@ export function resolveActiveCacheAwarenessSnapshot(
       activeConfiguredModel,
       activeSessionProvider,
       configuredModel: explicitAgentModel ?? null,
+      activeAccountId,
+      configuredAccountId,
       turnInProgress: isRunning,
       ttlMs: profile.ttlMs,
       writeMultiplier: profile.writeMultiplier,

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -2593,7 +2594,13 @@ export async function collectAgentTurnMetrics(params: {
 // Unified Context Window Display & Subscription/Credits Usage Engine
 // ============================================================================
 
-export const SUBSCRIPTION_USAGE_PROVIDERS = new Set(["antigravity", "codex", "claude", "opencode"]);
+export const SUBSCRIPTION_USAGE_PROVIDERS = new Set([
+  "antigravity",
+  "antigravitly",
+  "codex",
+  "claude",
+  "opencode",
+]);
 
 interface ModelLimitCache {
   signature: string;
@@ -2964,7 +2971,75 @@ function usageSourceMatchesProvider(sourceId: string, provider: string): boolean
   const src = sourceId.toLowerCase();
   const prov = provider.toLowerCase();
   if (prov === "opencode") return src === "opencode-go" || src === "opencode";
+  if (prov === "antigravitly") return src === "antigravitly-gemini-web";
   return src === prov;
+}
+
+function hashAccountKeySha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+async function readAntigravitlyPluginAccountDefaults(): Promise<{
+  defaultAccountId: string | null;
+  activeAgyAccountId: string | null;
+}> {
+  const paseoHome = process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+  const settingsPath = path.join(paseoHome, "plugin-data", "antigravitly", "settings.json");
+  try {
+    const raw = await readFile(settingsPath, "utf8");
+    const parsed = JSON.parse(raw) as {
+      defaultAccountId?: unknown;
+      activeAgyAccountId?: unknown;
+    };
+    return {
+      defaultAccountId:
+        typeof parsed.defaultAccountId === "string" && parsed.defaultAccountId.trim()
+          ? parsed.defaultAccountId.trim()
+          : null,
+      activeAgyAccountId:
+        typeof parsed.activeAgyAccountId === "string" && parsed.activeAgyAccountId.trim()
+          ? parsed.activeAgyAccountId.trim()
+          : null,
+    };
+  } catch {
+    return { defaultAccountId: null, activeAgyAccountId: null };
+  }
+}
+
+async function selectSingleProviderHostReports(
+  hostReports: readonly RawUsageReportEntryLike[],
+  provider: string,
+  selectedAccountId?: string | null,
+): Promise<RawUsageReportEntryLike[]> {
+  const prov = provider.toLowerCase();
+  if (prov === "antigravity") {
+    const defaults = await readAntigravitlyPluginAccountDefaults();
+    const targetId = selectedAccountId?.trim() || defaults.activeAgyAccountId;
+    if (targetId) {
+      const isolatedReportId = `antigravitly-agy-accounts:${hashAccountKeySha256(`antigravitly:agy:${targetId}`)}`;
+      const isolated = hostReports.find((r) => r.id === isolatedReportId);
+      if (isolated) return [isolated];
+    }
+    const hostAgy = hostReports.find((r) => r.sourceId.toLowerCase() === "antigravity");
+    return hostAgy ? [hostAgy] : [];
+  }
+
+  if (prov === "antigravitly") {
+    const geminiReports = hostReports.filter(
+      (r) => r.sourceId.toLowerCase() === "antigravitly-gemini-web",
+    );
+    if (geminiReports.length === 0) return [];
+    const defaults = await readAntigravitlyPluginAccountDefaults();
+    const targetId = selectedAccountId?.trim() || defaults.defaultAccountId;
+    if (targetId) {
+      const exactId = `antigravitly-gemini-web:${hashAccountKeySha256(`antigravitly:gemini-web:${targetId}`)}`;
+      const exact = geminiReports.find((r) => r.id === exactId);
+      if (exact) return [exact];
+    }
+    return [geminiReports[0]!];
+  }
+
+  return hostReports.filter((r) => usageSourceMatchesProvider(r.sourceId, provider));
 }
 
 function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUsageReport {
@@ -3020,6 +3095,23 @@ function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUs
         successfulAt: null,
         refreshable: true,
       };
+    case "antigravitly":
+      return {
+        id: "forkly-fallback:antigravitly",
+        sourceId: "antigravitly-gemini-web",
+        sourceLabel: "Gemini",
+        provider: "antigravitly",
+        icon: null,
+        planLabel: null,
+        accountLabel: null,
+        status: "unavailable",
+        message: "Refresh Gemini login in Antigravitly to view quota limits",
+        windows: [],
+        balances: [],
+        details: [],
+        successfulAt: null,
+        refreshable: true,
+      };
     default:
       return {
         id: `forkly-fallback:${provider}`,
@@ -3045,6 +3137,7 @@ let hostUsageCache: { fetchedAt: number; reports: RawUsageReportEntryLike[] } | 
 
 async function fetchHostFallbackUsageState(
   provider: string,
+  selectedAccountId?: string | null,
 ): Promise<{ hasNativeAgentUsage: boolean; fallbackUsageReports: FallbackUsageReport[] }> {
   if (!SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
     return { hasNativeAgentUsage: false, fallbackUsageReports: [] };
@@ -3065,7 +3158,7 @@ async function fetchHostFallbackUsageState(
       }
     }
 
-    const matched = hostReports.filter((r) => usageSourceMatchesProvider(r.sourceId, provider));
+    const matched = await selectSingleProviderHostReports(hostReports, provider, selectedAccountId);
     if (matched.length > 0) {
       return {
         hasNativeAgentUsage: false,
@@ -3086,6 +3179,7 @@ async function fetchHostFallbackUsageState(
 async function fetchProviderUsageState(
   agentId: string,
   provider: string,
+  selectedAccountId?: string | null,
 ): Promise<{ hasNativeAgentUsage: boolean; fallbackUsageReports: FallbackUsageReport[] }> {
   if (!SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
     return { hasNativeAgentUsage: false, fallbackUsageReports: [] };
@@ -3113,7 +3207,7 @@ async function fetchProviderUsageState(
       };
     }
 
-    return fetchHostFallbackUsageState(provider);
+    return fetchHostFallbackUsageState(provider, selectedAccountId);
   }).catch(() => ({
     hasNativeAgentUsage: false,
     fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(provider)],
@@ -3132,9 +3226,10 @@ export async function collectDraftContextWindowData(params: {
     model: params.model ?? null,
     liveMaxTokens: params.contextWindowMaxTokens ?? null,
   });
-  const usageState = supported
-    ? await fetchHostFallbackUsageState(provider)
-    : { hasNativeAgentUsage: false, fallbackUsageReports: [] };
+  const usageState =
+    supported || SUBSCRIPTION_USAGE_PROVIDERS.has(provider)
+      ? await fetchHostFallbackUsageState(provider)
+      : { hasNativeAgentUsage: false, fallbackUsageReports: [] };
 
   const sessionMetrics: TurnMetricRow[] = supported
     ? [
@@ -3310,6 +3405,7 @@ export async function collectAgentContextWindowData(params: {
   model: string | null | undefined;
   title: string | null | undefined;
   cwd: string;
+  selectedAccountId?: string | null;
   lastUsage: AgentLastUsageLike | null | undefined;
   liveSessionMetrics: readonly unknown[] | null | undefined;
   segments: readonly MetricsSegmentInput[];
@@ -3322,6 +3418,7 @@ export async function collectAgentContextWindowData(params: {
     model,
     title,
     cwd,
+    selectedAccountId = null,
     lastUsage,
     liveSessionMetrics,
     segments,
@@ -3330,9 +3427,10 @@ export async function collectAgentContextWindowData(params: {
   } = params;
 
   const supported = isSupportedProvider(provider);
-  const usagePromise = supported
-    ? fetchProviderUsageState(agentId, provider)
-    : Promise.resolve({ hasNativeAgentUsage: false, fallbackUsageReports: [] });
+  const usagePromise =
+    supported || SUBSCRIPTION_USAGE_PROVIDERS.has(provider)
+      ? fetchProviderUsageState(agentId, provider, selectedAccountId)
+      : Promise.resolve({ hasNativeAgentUsage: false, fallbackUsageReports: [] });
 
   if (!supported) {
     const usageState = await usagePromise;

@@ -140,8 +140,14 @@ describe("Warm-Cache Break-Even ROI Math", () => {
     assert.ok(Math.abs(lowRoi - 23) < 1e-9);
   });
 
-  it("computes exact break-even turns for OpenAI (1.25x / 0.10x, 30m default TTL)", () => {
-    const profile = resolveProviderCacheProfile({ provider: "codex" })!;
+  it("defaults OpenAI pre-5.6 to 5m TTL and 1x write", () => {
+    const profile = resolveProviderCacheProfile({ provider: "codex", model: "gpt-5.4" })!;
+    assert.equal(profile.ttlMs, 5 * MIN);
+    assert.equal(profile.writeMultiplier, 1.0);
+  });
+
+  it("computes exact break-even turns for OpenAI GPT-5.6+ (1.25x / 0.10x, 30m TTL)", () => {
+    const profile = resolveProviderCacheProfile({ provider: "codex", model: "gpt-5.6" })!;
     assert.equal(profile.family, "openai");
     assert.equal(profile.ttlMs, 30 * MIN);
     assert.equal(profile.writeMultiplier, 1.25);
@@ -149,6 +155,7 @@ describe("Warm-Cache Break-Even ROI Math", () => {
 
     const advisory = evaluateWarmCacheAdvisory({
       provider: "codex",
+      model: "gpt-5.6",
       lastActivityTimestampMs: NOW - 15 * MIN, // Still warm at 15m remaining!
       nowMs: NOW,
       operation: "head_cut",
@@ -997,5 +1004,89 @@ describe("Fork, Rewind, Context Start Reset & Harness-Change Proofing", () => {
     });
     assert.equal(claudeForked.lastActivityTimestampMs, NOW - 30_000);
     assert.equal(evaluateWarmCacheSnapshot(claudeForked, { nowMs: NOW }).active, true);
+  });
+
+  it("tracks Google cache countdown for Gemini (antigravitly) and invalidates/restores consistently across Antigravity & Gemini account switches", () => {
+    assert.equal(resolveProviderCacheFamily({ provider: "antigravitly" }), "google");
+    assert.equal(resolveProviderCacheFamily({ provider: "gemini" }), "google");
+
+    const accA = "11111111-1111-4111-8111-111111111111";
+    const accB = "22222222-2222-4222-8222-222222222222";
+
+    // Both Antigravity and Gemini (antigravitly) sessions warm up after a completed turn on Account A.
+    for (const provider of ["antigravity", "antigravitly"] as const) {
+      const { snapshot } = resolveActiveCacheAwarenessSnapshot({
+        provider,
+        explicitAgentModel: "gemini-neon",
+        activeAccountId: accA,
+        configuredAccountId: accA,
+        lastUsage: null,
+        liveTurns: [],
+        mergedTurns: [],
+        entries: [mkUser(1, NOW - 60_000), mkAsst(2, NOW - 30_000)],
+        lastCacheBustSliceTimestampMs: null,
+      });
+
+      assert.equal(snapshot.family, "google");
+      assert.equal(snapshot.activeAccountId, accA);
+      assert.equal(snapshot.configuredAccountId, accA);
+
+      // Same account -> warm (4m 30s left)
+      const warmOnA = evaluateWarmCacheSnapshot(snapshot, {
+        nowMs: NOW,
+        selectedProvider: provider,
+        selectedModel: "gemini-neon",
+        selectedAccountId: accA,
+      });
+      assert.equal(warmOnA.active, true);
+      assert.equal(warmOnA.remainingMs, 4 * MIN + 30_000);
+
+      // User switches composer Account dropdown to Account B -> immediately cold (countdown hidden)
+      const switchedToB = evaluateWarmCacheSnapshot(snapshot, {
+        nowMs: NOW,
+        selectedProvider: provider,
+        selectedModel: "gemini-neon",
+        selectedAccountId: accB,
+      });
+      assert.equal(switchedToB.active, false);
+      assert.equal(switchedToB.cacheState, "cold");
+      assert.equal(switchedToB.headline, null);
+
+      // User switches back to Account A while still within TTL -> warm countdown immediately restored
+      const restoredToA = evaluateWarmCacheSnapshot(snapshot, {
+        nowMs: NOW + 10_000,
+        selectedProvider: provider,
+        selectedModel: "gemini-neon",
+        selectedAccountId: accA,
+      });
+      assert.equal(restoredToA.active, true);
+      assert.equal(restoredToA.remainingMs, 4 * MIN + 20_000);
+
+      // After completing a new turn on Account B -> fresh 5m warm countdown on Account B
+      const { snapshot: afterTurnOnB } = resolveActiveCacheAwarenessSnapshot({
+        provider,
+        explicitAgentModel: "gemini-neon",
+        activeAccountId: accB,
+        configuredAccountId: accB,
+        lastUsage: null,
+        liveTurns: [],
+        mergedTurns: [],
+        entries: [
+          mkUser(1, NOW - 60_000),
+          mkAsst(2, NOW - 30_000),
+          mkUser(3, NOW - 5_000),
+          mkAsst(4, NOW),
+        ],
+        lastCacheBustSliceTimestampMs: null,
+      });
+      const warmOnB = evaluateWarmCacheSnapshot(afterTurnOnB, {
+        nowMs: NOW,
+        selectedProvider: provider,
+        selectedModel: "gemini-neon",
+        selectedAccountId: accB,
+      });
+      assert.equal(warmOnB.active, true);
+      assert.equal(warmOnB.remainingMs, 5 * MIN);
+    }
   });
 });

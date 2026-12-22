@@ -1,6 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   type PluginChatFooterItemProps,
+  useAgent,
   useRpc,
   useSettings,
 } from "@getpaseo/plugin/client";
@@ -20,15 +21,18 @@ import { setLivePluginTheme } from "./context-usage-card";
 import {
   getCachedCacheAwareness,
   getCachedContextState,
+  getCachedLiveAgentAccounts,
   getCachedLiveSelectedConfig,
   getContextWindowRevision,
   isAgentBusy,
   setCachedCacheAwareness,
+  setLiveAgentAccounts,
   setLiveForklySettings,
   subscribeAgentRunning,
   subscribeCacheAwareness,
   subscribeContextState,
   subscribeContextWindow,
+  subscribeLiveAccount,
   subscribeLiveControls,
 } from "./native";
 
@@ -56,6 +60,39 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
 
   const settings = useLiveForklySettings();
   const fetchCacheAwareness = useRpc(getCacheAwarenessRpc);
+
+  // Bridge live Antigravity / Gemini account selection metadata to Forkly's composer countdown
+  // so switching accounts invalidates (or restores) the warm-cache timer immediately.
+  const liveAccountSig = useAgent(agentId, (agent) => {
+    const meta = agent.metadata ?? {};
+    const selected =
+      agent.provider === "antigravity"
+        ? typeof meta["antigravitly.agyAccountId"] === "string"
+          ? meta["antigravitly.agyAccountId"].trim()
+          : ""
+        : agent.provider === "antigravitly"
+          ? typeof meta["antigravitly.webAccountId"] === "string"
+            ? meta["antigravitly.webAccountId"].trim()
+            : ""
+          : "";
+    const lastTurn =
+      typeof meta["antigravitly.lastTurnAccountId"] === "string"
+        ? meta["antigravitly.lastTurnAccountId"].trim()
+        : "";
+    return `${selected}|${lastTurn}`;
+  });
+
+  useEffect(() => {
+    if (!agentId || liveAccountSig === null) return;
+    const [selected = "", lastTurn = ""] = liveAccountSig.split("|");
+    setLiveAgentAccounts(agentId, selected || null, lastTurn || null);
+  }, [agentId, liveAccountSig]);
+
+  const liveAccount = useSyncExternalStore(
+    subscribeLiveAccount,
+    () => (agentId ? getCachedLiveAgentAccounts(agentId) : undefined),
+    () => undefined,
+  );
 
   const ctxState = useSyncExternalStore(
     subscribeContextState,
@@ -110,10 +147,14 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     };
   }, [shouldInspect, agentId, activeSlotId, revision, fetchCacheAwareness]);
 
-  const effectiveSnapshot = useMemo(
-    () => applyClientSettingsToSnapshot(sharedSnapshot, settings),
-    [sharedSnapshot, settings],
-  );
+  const effectiveSnapshot = useMemo(() => {
+    const base = applyClientSettingsToSnapshot(sharedSnapshot, settings);
+    if (!base) return null;
+    if (liveAccount?.lastTurnAccountId && base.activeAccountId !== liveAccount.lastTurnAccountId) {
+      return { ...base, activeAccountId: liveAccount.lastTurnAccountId };
+    }
+    return base;
+  }, [sharedSnapshot, settings, liveAccount?.lastTurnAccountId]);
 
   const advisory = useMemo(
     () =>
@@ -122,9 +163,17 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
             nowMs,
             selectedProvider: liveControls?.provider,
             selectedModel: liveControls?.model,
+            selectedAccountId: liveAccount?.selectedAccountId,
           })
         : null,
-    [shouldInspect, effectiveSnapshot, nowMs, liveControls?.provider, liveControls?.model],
+    [
+      shouldInspect,
+      effectiveSnapshot,
+      nowMs,
+      liveControls?.provider,
+      liveControls?.model,
+      liveAccount?.selectedAccountId,
+    ],
   );
 
   const isWarm = Boolean(advisory?.active);
@@ -263,6 +312,39 @@ export function ForklyWarmCacheTailTag(props: {
   const { agentId, theme } = props;
   const settings = useLiveForklySettings();
   const fetchCacheAwareness = useRpc(getCacheAwarenessRpc);
+
+  // Bridge live Antigravity / Gemini account selection metadata to Forkly's composer countdown
+  // so switching accounts invalidates (or restores) the warm-cache timer immediately.
+  const liveAccountSig = useAgent(agentId, (agent) => {
+    const meta = agent.metadata ?? {};
+    const selected =
+      agent.provider === "antigravity"
+        ? typeof meta["antigravitly.agyAccountId"] === "string"
+          ? meta["antigravitly.agyAccountId"].trim()
+          : ""
+        : agent.provider === "antigravitly"
+          ? typeof meta["antigravitly.webAccountId"] === "string"
+            ? meta["antigravitly.webAccountId"].trim()
+            : ""
+          : "";
+    const lastTurn =
+      typeof meta["antigravitly.lastTurnAccountId"] === "string"
+        ? meta["antigravitly.lastTurnAccountId"].trim()
+        : "";
+    return `${selected}|${lastTurn}`;
+  });
+
+  useEffect(() => {
+    if (!agentId || liveAccountSig === null) return;
+    const [selected = "", lastTurn = ""] = liveAccountSig.split("|");
+    setLiveAgentAccounts(agentId, selected || null, lastTurn || null);
+  }, [agentId, liveAccountSig]);
+
+  const liveAccount = useSyncExternalStore(
+    subscribeLiveAccount,
+    () => (agentId ? getCachedLiveAgentAccounts(agentId) : undefined),
+    () => undefined,
+  );
   const liveControls = useSyncExternalStore(
     subscribeLiveControls,
     () => (agentId ? getCachedLiveSelectedConfig(agentId) : undefined),
@@ -299,10 +381,14 @@ export function ForklyWarmCacheTailTag(props: {
     };
   }, [agentId, busy, settings.warmCacheAwarenessEnabled, fetchCacheAwareness]);
 
-  const effectiveSnapshot = useMemo(
-    () => applyClientSettingsToSnapshot(snapshot, settings),
-    [snapshot, settings],
-  );
+  const effectiveSnapshot = useMemo(() => {
+    const base = applyClientSettingsToSnapshot(snapshot, settings);
+    if (!base) return null;
+    if (liveAccount?.lastTurnAccountId && base.activeAccountId !== liveAccount.lastTurnAccountId) {
+      return { ...base, activeAccountId: liveAccount.lastTurnAccountId };
+    }
+    return base;
+  }, [snapshot, settings, liveAccount?.lastTurnAccountId]);
 
   const advisory = useMemo(
     () =>
@@ -311,8 +397,15 @@ export function ForklyWarmCacheTailTag(props: {
         operationOverride: "tail_fork",
         selectedProvider: liveControls?.provider,
         selectedModel: liveControls?.model,
+        selectedAccountId: liveAccount?.selectedAccountId,
       }),
-    [effectiveSnapshot, nowMs, liveControls?.provider, liveControls?.model],
+    [
+      effectiveSnapshot,
+      nowMs,
+      liveControls?.provider,
+      liveControls?.model,
+      liveAccount?.selectedAccountId,
+    ],
   );
 
   useEffect(() => {

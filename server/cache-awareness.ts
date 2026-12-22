@@ -157,6 +157,8 @@ export async function collectAgentCacheAwarenessSnapshot(params: {
   provider: string;
   explicitAgentModel?: string | null;
   runtimeModel?: string | null;
+  activeAccountId?: string | null;
+  configuredAccountId?: string | null;
   isRunning?: boolean;
   forkSetupCompletedAtMs?: number | null;
   cwd: string;
@@ -169,6 +171,8 @@ export async function collectAgentCacheAwarenessSnapshot(params: {
     provider,
     explicitAgentModel = null,
     runtimeModel = null,
+    activeAccountId = null,
+    configuredAccountId = null,
     isRunning = false,
     forkSetupCompletedAtMs = null,
     cwd,
@@ -212,6 +216,8 @@ export async function collectAgentCacheAwarenessSnapshot(params: {
     provider: activeProvider,
     explicitAgentModel,
     runtimeModel,
+    activeAccountId,
+    configuredAccountId,
     isRunning,
     forkSetupCompletedAtMs,
     lastUsage,

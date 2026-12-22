@@ -234,6 +234,42 @@ const liveToastByAgent = new Map<string, HostToastLike>();
 const composerRestoreByAgent = new Map<string, ComposerRestoreFn>();
 const composerAttachmentsSetterByAgent = new Map<string, AttachmentsSetterFn>();
 
+// Live per-agent Google account metadata (Antigravity / Gemini) bridged from Paseo's client state
+// so Forkly's warm-cache countdown invalidates immediately on account switches.
+export interface LiveAgentAccountState {
+  selectedAccountId: string | null;
+  lastTurnAccountId: string | null;
+}
+const liveAccountByAgent = new Map<string, LiveAgentAccountState>();
+const liveAccountListeners = new Set<() => void>();
+
+export function subscribeLiveAccount(listener: () => void): () => void {
+  liveAccountListeners.add(listener);
+  return () => liveAccountListeners.delete(listener);
+}
+
+export function getCachedLiveAgentAccounts(agentId: string): LiveAgentAccountState | undefined {
+  return liveAccountByAgent.get(agentId);
+}
+
+export function setLiveAgentAccounts(
+  agentId: string,
+  selectedAccountId: string | null,
+  lastTurnAccountId: string | null,
+): void {
+  if (!agentId) return;
+  const prev = liveAccountByAgent.get(agentId);
+  if (
+    prev &&
+    prev.selectedAccountId === selectedAccountId &&
+    prev.lastTurnAccountId === lastTurnAccountId
+  ) {
+    return;
+  }
+  setBoundedMap(liveAccountByAgent, agentId, { selectedAccountId, lastTurnAccountId });
+  for (const listener of liveAccountListeners) listener();
+}
+
 // Per-agent run / submit state: keeps countdown strictly hidden from Send until turn completion.
 interface AgentRunFlags {
   streamRunning: boolean;
@@ -429,6 +465,8 @@ export function setCachedCacheAwareness(agentId: string, snapshot: CacheAwarenes
     prev.activeConfiguredModel === snapshot.activeConfiguredModel &&
     prev.activeSessionProvider === snapshot.activeSessionProvider &&
     prev.configuredModel === snapshot.configuredModel &&
+    prev.activeAccountId === snapshot.activeAccountId &&
+    prev.configuredAccountId === snapshot.configuredAccountId &&
     prev.turnInProgress === snapshot.turnInProgress &&
     prev.ttlMs === snapshot.ttlMs &&
     prev.writeMultiplier === snapshot.writeMultiplier &&
@@ -2120,6 +2158,11 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () => (agentId ? getCachedLiveSelectedConfig(agentId) : undefined),
       () => undefined,
     );
+    const liveAccount = useSyncExternalStore(
+      subscribeLiveAccount,
+      () => (agentId ? getCachedLiveAgentAccounts(agentId) : undefined),
+      () => undefined,
+    );
     const settings = useSyncExternalStore(
       subscribeLiveForklySettings,
       getLiveForklySettings,
@@ -2172,6 +2215,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       settings,
       selectedProvider: liveControls?.provider,
       selectedModel: liveControls?.model,
+      selectedAccountId: liveAccount?.selectedAccountId,
+      activeAccountIdOverride: liveAccount?.lastTurnAccountId,
     });
   }
 
@@ -2696,7 +2741,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       return null;
     }
 
-    if (cached && cached.supported) {
+    if (cached && (cached.supported || cached.fallbackUsageReports.length > 0 || cached.hasNativeAgentUsage)) {
       if (cached.hasNativeAgentUsage) {
         return origJsx(OrigType, { ...rest, serverId, agentId, refreshable });
       }

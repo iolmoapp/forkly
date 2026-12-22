@@ -320,6 +320,8 @@ export const cacheAwarenessSnapshotSchema = z.object({
   activeConfiguredModel: z.string().nullable().optional(),
   activeSessionProvider: z.string().nullable().optional(),
   configuredModel: z.string().nullable().optional(),
+  activeAccountId: z.string().nullable().optional(),
+  configuredAccountId: z.string().nullable().optional(),
   turnInProgress: z.boolean().optional(),
   ttlMs: z.number().int().nonnegative(),
   writeMultiplier: z.number().nonnegative(),

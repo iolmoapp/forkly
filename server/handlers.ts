@@ -158,6 +158,7 @@ interface AuthoritativeAgentLike {
   updatedAt?: string | Date | null;
   lastUserMessageAt?: string | Date | null;
   labels?: Record<string, string> | null;
+  metadata?: Record<string, unknown> | null;
   lastUsage?: AgentLastUsageLike | null;
   sessionMetrics?: readonly unknown[] | null;
 }
@@ -2147,6 +2148,27 @@ export async function getTurnMetrics(
   return { turns };
 }
 
+function resolveAgentAccountMeta(agent: AuthoritativeAgentLike): {
+  configuredAccountId: string | null;
+  activeAccountId: string | null;
+} {
+  const meta = agent.metadata ?? {};
+  const readStr = (val: unknown): string | null =>
+    typeof val === "string" && val.trim() ? val.trim() : null;
+
+  const configuredAccountId =
+    agent.provider === "antigravity"
+      ? readStr(meta["antigravitly.agyAccountId"])
+      : agent.provider === "antigravitly"
+        ? readStr(meta["antigravitly.webAccountId"]) ?? readStr(agent.options?.accountId)
+        : null;
+  const lastTurnAccountId = readStr(meta["antigravitly.lastTurnAccountId"]);
+  return {
+    configuredAccountId,
+    activeAccountId: lastTurnAccountId ?? configuredAccountId,
+  };
+}
+
 export async function getContextWindowData(
   { agentId }: RpcInput<typeof getContextWindowDataRpc>,
   { paseo }: PluginHandlerContext,
@@ -2159,12 +2181,14 @@ export async function getContextWindowData(
   const segments = buildHarnessSegments(entries, agent, previousSessions);
   const logicalTurns = extractLogicalUserTurns(entries);
   const timelineTurns = buildTimelineTurnTargets(entries, logicalTurns, segments);
+  const { configuredAccountId } = resolveAgentAccountMeta(agent);
   return collectAgentContextWindowData({
     agentId,
     provider: agent.provider,
     model: agent.model ?? agent.runtimeInfo?.model ?? null,
     title: agent.title,
     cwd: agent.cwd,
+    selectedAccountId: configuredAccountId,
     lastUsage: agent.lastUsage,
     liveSessionMetrics: agent.sessionMetrics,
     segments,
@@ -2213,11 +2237,15 @@ export async function getCacheAwareness(
       ? Date.parse(setupCompletedIso)
       : Number.NaN;
 
+  const { configuredAccountId, activeAccountId } = resolveAgentAccountMeta(agent);
+
   return collectAgentCacheAwarenessSnapshot({
     agentId,
     provider: agent.provider,
     explicitAgentModel: agent.model ?? null,
     runtimeModel: agent.runtimeInfo?.model ?? null,
+    activeAccountId,
+    configuredAccountId,
     isRunning: agent.status === "running",
     forkSetupCompletedAtMs: Number.isFinite(setupCompletedMs) ? Math.round(setupCompletedMs) : null,
     cwd: agent.cwd,

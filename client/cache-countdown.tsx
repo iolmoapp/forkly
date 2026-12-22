@@ -84,8 +84,17 @@ export function ForklyComposerCacheCountdown(props: {
   settings: ForklySettingsValues;
   selectedProvider?: string | null;
   selectedModel?: string | null;
+  selectedAccountId?: string | null;
+  activeAccountIdOverride?: string | null;
 }) {
-  const { snapshot, settings, selectedProvider, selectedModel } = props;
+  const {
+    snapshot,
+    settings,
+    selectedProvider,
+    selectedModel,
+    selectedAccountId,
+    activeAccountIdOverride,
+  } = props;
   const theme = useLivePluginTheme();
   const { width } = useWindowDimensions();
   const isCompact = Platform.OS !== "web" || width < 640;
@@ -123,10 +132,14 @@ export function ForklyComposerCacheCountdown(props: {
     }
   }, [snapshot?.lastActivityTimestampMs, snapshot?.ttlMs]);
 
-  const effectiveSnapshot = useMemo(
-    () => applyClientSettingsToSnapshot(snapshot, settings),
-    [snapshot, settings],
-  );
+  const effectiveSnapshot = useMemo(() => {
+    const base = applyClientSettingsToSnapshot(snapshot, settings);
+    if (!base) return null;
+    if (activeAccountIdOverride && base.activeAccountId !== activeAccountIdOverride) {
+      return { ...base, activeAccountId: activeAccountIdOverride };
+    }
+    return base;
+  }, [snapshot, settings, activeAccountIdOverride]);
 
   const advisory = useMemo(
     () =>
@@ -135,8 +148,9 @@ export function ForklyComposerCacheCountdown(props: {
         operationOverride: "tail_fork",
         selectedProvider,
         selectedModel,
+        selectedAccountId,
       }),
-    [effectiveSnapshot, nowMs, selectedProvider, selectedModel],
+    [effectiveSnapshot, nowMs, selectedProvider, selectedModel, selectedAccountId],
   );
 
   // Run a 1-second local tick ONLY while cache is warm; stop immediately at 0:00.
