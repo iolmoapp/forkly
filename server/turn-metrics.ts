@@ -1,9 +1,13 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import {
   isSupportedProvider,
   type ContextWindowData,
@@ -2979,6 +2983,7 @@ function cleanUsageErrorMessage(raw: string | undefined): string {
 function normalizeUsageReportEntry(
   raw: RawUsageReportEntryLike,
   provider: string,
+  accountLabelOverride?: string | null,
 ): FallbackUsageReport {
   const rep = raw.report;
   const base = {
@@ -2988,7 +2993,7 @@ function normalizeUsageReportEntry(
     provider,
     icon: raw.icon ?? null,
     planLabel: rep.planLabel ?? null,
-    accountLabel: raw.account?.label ?? null,
+    accountLabel: raw.account?.label?.trim() || accountLabelOverride?.trim() || null,
     successfulAt: raw.successfulAt ?? raw.fetchedAt ?? null,
     refreshable: true,
   };
@@ -3123,6 +3128,141 @@ function isGeminiWebModelForHarness(
 
 function hashAccountKeySha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function canonicalizeGoogleEmailForMatch(email: string): string {
+  const trimmed = email.trim().toLowerCase();
+  const at = trimmed.indexOf("@");
+  if (at <= 0) return trimmed;
+  let local = trimmed.slice(0, at);
+  let domain = trimmed.slice(at + 1);
+  if (domain === "googlemail.com") domain = "gmail.com";
+  if (domain === "gmail.com") {
+    const plus = local.indexOf("+");
+    if (plus >= 0) local = local.slice(0, plus);
+    local = local.replace(/\./g, "");
+  }
+  return `${local}@${domain}`;
+}
+
+function resolveHostAgyBinarySync(): string | null {
+  const home = homedir();
+  const candidates =
+    process.platform === "win32"
+      ? [
+          path.join(process.env.USERPROFILE || home, ".local", "bin", "agy.exe"),
+          path.join(process.env.USERPROFILE || home, ".local", "bin", "agy.cmd"),
+        ]
+      : [
+          path.join(home, ".local", "bin", "agy"),
+          ...(process.platform === "darwin" ? ["/opt/homebrew/bin/agy"] : []),
+          "/usr/local/bin/agy",
+          path.join(home, "bin", "agy"),
+          "/usr/bin/agy",
+        ];
+  for (const candidate of candidates) {
+    try {
+      const st = statSync(candidate);
+      if (st.isFile() && (process.platform === "win32" || (st.mode & 0o111) !== 0)) {
+        return candidate;
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
+const HOST_AGY_LABEL_CACHE_TTL_MS = 5 * 60_000;
+let hostAgyLabelCache: { value: string | null; expiresAt: number } | null = null;
+let hostAgyLabelInFlight: Promise<string | null> | null = null;
+
+/**
+ * Formats the main host Antigravity (`agy`) account as `"<label> (<email>)"` to match
+ * Antigravitly's isolated account usage cards (strictly read-only, 5-minute TTL cache).
+ */
+export async function resolveHostAntigravityAccountLabel(options?: {
+  force?: boolean;
+  emailOverride?: string | null;
+  paseoHomeOverride?: string;
+}): Promise<string | null> {
+  const force = options?.force === true;
+  if (!force && options?.emailOverride === undefined && !options?.paseoHomeOverride) {
+    if (hostAgyLabelCache && hostAgyLabelCache.expiresAt > Date.now()) {
+      return hostAgyLabelCache.value;
+    }
+    if (hostAgyLabelInFlight) return hostAgyLabelInFlight;
+  }
+
+  const job = (async (): Promise<string | null> => {
+    let signedInEmail = options?.emailOverride?.trim().toLowerCase() ?? "";
+    if (!signedInEmail) {
+      const bin = resolveHostAgyBinarySync();
+      if (!bin) return null;
+      try {
+        const cleanEnv: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
+        delete cleanEnv.PASEO_AGY_GEMINI_DIR;
+        const { stdout, stderr } = await execFileAsync(bin, ["--no-server", "login", "--status"], {
+          timeout: 6_000,
+          env: cleanEnv,
+        });
+        const match = /Signed in as\s+([^\s(]+)/i.exec(`${stdout}\n${stderr}`);
+        if (match?.[1]?.includes("@")) {
+          signedInEmail = match[1].trim().toLowerCase();
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (!signedInEmail || !signedInEmail.includes("@")) return null;
+
+    const canonicalTarget = canonicalizeGoogleEmailForMatch(signedInEmail);
+    const paseoHome =
+      options?.paseoHomeOverride || process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+    const accountsDir = path.join(paseoHome, "plugin-data", "antigravitly", "accounts");
+
+    let friendlyLabel: string | null = null;
+    try {
+      const entries = await readdir(accountsDir);
+      for (const dirName of entries) {
+        const accPath = path.join(accountsDir, dirName, "account.json");
+        try {
+          const raw = await readFile(accPath, "utf8");
+          const parsed = JSON.parse(raw) as { email?: unknown; label?: unknown };
+          if (
+            typeof parsed.email === "string" &&
+            canonicalizeGoogleEmailForMatch(parsed.email) === canonicalTarget &&
+            typeof parsed.label === "string" &&
+            parsed.label.trim()
+          ) {
+            friendlyLabel = parsed.label.trim();
+            break;
+          }
+        } catch {
+          // Skip unreadable entry.
+        }
+      }
+    } catch {
+      // Antigravitly accounts dir absent; fall back to email local-part.
+    }
+
+    const label = friendlyLabel || signedInEmail.split("@")[0] || signedInEmail;
+    return `${label} (${signedInEmail})`;
+  })();
+
+  if (options?.emailOverride !== undefined || options?.paseoHomeOverride) {
+    return job;
+  }
+
+  hostAgyLabelInFlight = job
+    .then((val) => {
+      hostAgyLabelCache = { value: val, expiresAt: Date.now() + HOST_AGY_LABEL_CACHE_TTL_MS };
+      return val;
+    })
+    .finally(() => {
+      if (hostAgyLabelInFlight === job) hostAgyLabelInFlight = null;
+    });
+  return hostAgyLabelInFlight;
 }
 
 async function readAntigravitlyPluginAccountDefaults(): Promise<{
@@ -3315,9 +3455,21 @@ async function fetchHostFallbackUsageState(
       model,
     );
     if (matched.length > 0) {
+      const needsHostAgyLabel = matched.some(
+        (r) => r.sourceId.toLowerCase() === "antigravity" && !r.account?.label?.trim(),
+      );
+      const hostAgyLabel = needsHostAgyLabel
+        ? await resolveHostAntigravityAccountLabel().catch(() => null)
+        : null;
       return {
         hasNativeAgentUsage: false,
-        fallbackUsageReports: matched.map((r) => normalizeUsageReportEntry(r, effectiveUsageProvider)),
+        fallbackUsageReports: matched.map((r) =>
+          normalizeUsageReportEntry(
+            r,
+            effectiveUsageProvider,
+            r.sourceId.toLowerCase() === "antigravity" ? hostAgyLabel : null,
+          ),
+        ),
       };
     }
 
@@ -3336,16 +3488,17 @@ async function fetchProviderUsageState(
   provider: string,
   selectedAccountId?: string | null,
   model?: string | null,
+  options?: { forceHostFallback?: boolean },
 ): Promise<{ hasNativeAgentUsage: boolean; fallbackUsageReports: FallbackUsageReport[] }> {
   const isGeminiWeb = isGeminiWebModelForHarness(provider, model);
   if (!isGeminiWeb && !SUBSCRIPTION_USAGE_PROVIDERS.has(provider)) {
     return { hasNativeAgentUsage: false, fallbackUsageReports: [] };
   }
 
-  // Always resolve the single selected account report directly for Antigravity, Gemini, and
-  // Pi/OpenCode/Codex sessions on Gemini Web models so switching accounts updates the Context
-  // window immediately rather than sticking to the launched process's native usage report.
-  if (provider === "antigravity" || isGeminiWeb) {
+  // Always resolve the single selected account report directly for Antigravity, Gemini,
+  // Pi/OpenCode/Codex sessions on Gemini Web models, or whenever a staged provider switch is
+  // active in the composer (so the popover immediately displays the newly selected provider).
+  if (options?.forceHostFallback || provider === "antigravity" || isGeminiWeb) {
     return fetchHostFallbackUsageState(provider, selectedAccountId, model);
   }
 
@@ -3432,12 +3585,28 @@ export async function refreshFallbackUsageReport(params: {
     );
     const reports = (res?.reports ?? []) as unknown as RawUsageReportEntryLike[];
     const effectiveProvider = isGeminiReport ? "antigravitly" : provider;
+    const hostAgyLabel =
+      effectiveProvider === "antigravity" || reportId.startsWith("antigravity:")
+        ? await resolveHostAntigravityAccountLabel({ force: true }).catch(() => null)
+        : null;
     if (!isPlaceholder) {
       const exact = reports.find((r) => r.id === reportId);
-      if (exact) return normalizeUsageReportEntry(exact, effectiveProvider);
+      if (exact) {
+        return normalizeUsageReportEntry(
+          exact,
+          effectiveProvider,
+          exact.sourceId.toLowerCase() === "antigravity" ? hostAgyLabel : null,
+        );
+      }
     }
     const matched = reports.find((r) => usageSourceMatchesProvider(r.sourceId, effectiveProvider));
-    if (matched) return normalizeUsageReportEntry(matched, effectiveProvider);
+    if (matched) {
+      return normalizeUsageReportEntry(
+        matched,
+        effectiveProvider,
+        matched.sourceId.toLowerCase() === "antigravity" ? hostAgyLabel : null,
+      );
+    }
     return createUnavailableProviderUsagePlaceholder(effectiveProvider);
   });
 }
@@ -3570,6 +3739,7 @@ function estimateTimelineChars(entries: readonly ContextTimelineEntry[]): number
 export async function collectAgentContextWindowData(params: {
   agentId: string;
   provider: string;
+  selectedProvider?: string | null;
   model: string | null | undefined;
   title: string | null | undefined;
   cwd: string;
@@ -3583,6 +3753,7 @@ export async function collectAgentContextWindowData(params: {
   const {
     agentId,
     provider,
+    selectedProvider = null,
     model,
     title,
     cwd,
@@ -3594,17 +3765,25 @@ export async function collectAgentContextWindowData(params: {
     timelineTurns,
   } = params;
 
+  const trimmedSelectedProvider = selectedProvider?.trim() || "";
+  const effectiveUsageProvider = trimmedSelectedProvider || provider;
+  const isStagedSwitch = Boolean(trimmedSelectedProvider && trimmedSelectedProvider !== provider);
   const supported = isSupportedProvider(provider);
-  const usagePromise =
-    supported || SUBSCRIPTION_USAGE_PROVIDERS.has(provider) || isGeminiWebModelForHarness(provider, model)
-      ? fetchProviderUsageState(agentId, provider, selectedAccountId, model)
-      : Promise.resolve({ hasNativeAgentUsage: false, fallbackUsageReports: [] });
+  const usageSupported =
+    isSupportedProvider(effectiveUsageProvider) ||
+    SUBSCRIPTION_USAGE_PROVIDERS.has(effectiveUsageProvider) ||
+    isGeminiWebModelForHarness(effectiveUsageProvider, model);
+  const usagePromise = usageSupported
+    ? fetchProviderUsageState(agentId, effectiveUsageProvider, selectedAccountId, model, {
+        forceHostFallback: isStagedSwitch,
+      })
+    : Promise.resolve({ hasNativeAgentUsage: false, fallbackUsageReports: [] });
 
   if (!supported) {
     const usageState = await usagePromise;
     return {
       supported: false,
-      provider,
+      provider: effectiveUsageProvider,
       maxTokens: numOrNull(lastUsage?.contextWindowMaxTokens),
       usedTokens: numOrNull(lastUsage?.contextWindowUsedTokens),
       totalCostUsd: numOrNull(lastUsage?.totalCostUsd),
@@ -3860,7 +4039,7 @@ export async function collectAgentContextWindowData(params: {
 
   return {
     supported: true,
-    provider,
+    provider: effectiveUsageProvider,
     maxTokens,
     usedTokens,
     totalCostUsd,

@@ -3,6 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveHostAntigravityAccountLabel } from "./turn-metrics";
 
 interface ListingAssetsPayload {
   iconUri: string | null;
@@ -10,6 +11,7 @@ interface ListingAssetsPayload {
   overview: string;
   version: string;
   description: string;
+  hostAgyAccountLabel: string | null;
 }
 
 let cachedAssets: ListingAssetsPayload | null = null;
@@ -71,7 +73,10 @@ async function readPngDataUri(filePath: string): Promise<string | null> {
 }
 
 export async function getListingAssets(): Promise<ListingAssetsPayload> {
-  if (cachedAssets) return cachedAssets;
+  const hostAgyAccountLabel = await resolveHostAntigravityAccountLabel().catch(() => null);
+  if (cachedAssets) {
+    return { ...cachedAssets, hostAgyAccountLabel };
+  }
 
   const root = await findPluginRoot();
   if (!root) {
@@ -79,9 +84,10 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.5.0",
+      version: "1.5.5",
       description:
         "Native chat forking, universal rewind & edit, pinned Context Start, warm-cache countdown & ROI guardrails, unified Context Window & quota, and Pi-style Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+      hostAgyAccountLabel,
     };
   }
 
@@ -172,6 +178,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
     overview,
     version: pkg.version ?? "1.0.0",
     description: manifest.description ?? pkg.description ?? "",
+    hostAgyAccountLabel,
   };
   return cachedAssets;
 }

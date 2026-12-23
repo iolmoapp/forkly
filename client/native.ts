@@ -30,6 +30,11 @@ import {
 } from "../shared/composer-attachments";
 export { buildComposerAttachments, mergeComposerAttachments };
 import {
+  findUnlabeledHostAgyPropKind,
+  patchHostAgyLabelInProps,
+} from "../shared/host-agy-usage";
+export { patchHostAgyLabelInProps };
+import {
   isSupportedProvider,
   type ContextAnchor,
   type ContextWindowData,
@@ -143,7 +148,11 @@ interface RegisteredForkHandler {
   onLoadTurnMetrics?: (agentId: string) => Promise<{ turns: TurnMetricsEntry[] }>;
   onLoadContextWindow?: (
     agentId: string,
-    options?: { selectedAccountId?: string | null; selectedModel?: string | null },
+    options?: {
+      selectedProvider?: string | null;
+      selectedAccountId?: string | null;
+      selectedModel?: string | null;
+    },
   ) => Promise<ContextWindowData>;
   onLoadCacheAwareness?: (agentId: string) => Promise<CacheAwarenessSnapshot>;
   onLoadDraftContextWindow?: (input: {
@@ -241,6 +250,54 @@ export function preseedLiveSelectedConfig(agentId: string, config: SelectedAgent
   scheduleLiveControlsNotify();
 }
 
+/** Syncs live composer provider/model/mode/thinking controls only when values actually change. */
+export function syncLiveSelectedConfigFromComposer(
+  agentId: string,
+  config: SelectedAgentConfig,
+): void {
+  if (!agentId) return;
+  const prev = liveControlsByAgent.get(agentId);
+  const next: SelectedAgentConfig = {
+    ...(config.provider !== undefined
+      ? { provider: config.provider }
+      : prev?.provider !== undefined
+        ? { provider: prev.provider }
+        : {}),
+    ...(config.model !== undefined
+      ? { model: config.model }
+      : prev?.model !== undefined
+        ? { model: prev.model }
+        : {}),
+    ...(config.modeId !== undefined
+      ? { modeId: config.modeId }
+      : prev?.modeId !== undefined
+        ? { modeId: prev.modeId }
+        : {}),
+    ...(config.thinkingOptionId !== undefined
+      ? { thinkingOptionId: config.thinkingOptionId }
+      : prev?.thinkingOptionId !== undefined
+        ? { thinkingOptionId: prev.thinkingOptionId }
+        : {}),
+    ...(config.options !== undefined
+      ? { options: config.options }
+      : prev?.options !== undefined
+        ? { options: prev.options }
+        : {}),
+  };
+  const providerOrModelChanged =
+    !prev || prev.provider !== next.provider || prev.model !== next.model;
+  const unchanged =
+    !providerOrModelChanged &&
+    prev.modeId === next.modeId &&
+    prev.thinkingOptionId === next.thinkingOptionId &&
+    JSON.stringify(prev.options ?? null) === JSON.stringify(next.options ?? null);
+  if (unchanged) return;
+  setBoundedMap(liveControlsByAgent, agentId, next);
+  if (providerOrModelChanged) {
+    scheduleLiveControlsNotify();
+  }
+}
+
 const liveProviderByAgent = new Map<string, string>();
 const liveToastByAgent = new Map<string, HostToastLike>();
 const composerRestoreByAgent = new Map<string, ComposerRestoreFn>();
@@ -253,6 +310,8 @@ export interface LiveAgentAccountState {
   lastTurnAccountId: string | null;
   provider?: string | null;
   model?: string | null;
+  agyAccountId?: string | null;
+  webAccountId?: string | null;
 }
 const liveAccountByAgent = new Map<string, LiveAgentAccountState>();
 const liveAccountListeners = new Set<() => void>();
@@ -272,17 +331,23 @@ export function setLiveAgentAccounts(
   lastTurnAccountId: string | null,
   provider?: string | null,
   model?: string | null,
+  agyAccountId?: string | null,
+  webAccountId?: string | null,
 ): void {
   if (!agentId) return;
   const prev = liveAccountByAgent.get(agentId);
   const nextProvider = provider !== undefined ? provider : (prev?.provider ?? null);
   const nextModel = model !== undefined ? model : (prev?.model ?? null);
+  const nextAgyAccountId = agyAccountId !== undefined ? agyAccountId : (prev?.agyAccountId ?? null);
+  const nextWebAccountId = webAccountId !== undefined ? webAccountId : (prev?.webAccountId ?? null);
   if (
     prev &&
     prev.selectedAccountId === selectedAccountId &&
     prev.lastTurnAccountId === lastTurnAccountId &&
     (prev.provider ?? null) === (nextProvider ?? null) &&
-    (prev.model ?? null) === (nextModel ?? null)
+    (prev.model ?? null) === (nextModel ?? null) &&
+    (prev.agyAccountId ?? null) === (nextAgyAccountId ?? null) &&
+    (prev.webAccountId ?? null) === (nextWebAccountId ?? null)
   ) {
     return;
   }
@@ -294,6 +359,8 @@ export function setLiveAgentAccounts(
     lastTurnAccountId,
     provider: nextProvider,
     model: nextModel,
+    agyAccountId: nextAgyAccountId,
+    webAccountId: nextWebAccountId,
   });
   for (const listener of liveAccountListeners) listener();
 }
@@ -1135,6 +1202,27 @@ function subscribeIcon(listener: () => void): () => void {
 
 function getIconSnapshot(): string | null {
   return forklyIconUri;
+}
+
+// Shared reactive label ("<label> (<email>)") for Paseo's built-in host Antigravity usage card
+// so the main Antigravity card in Settings/Sidebar Usage shows name/email alongside extra accounts.
+let hostAgyAccountLabel: string | null = null;
+const hostAgyLabelListeners = new Set<() => void>();
+
+export function setHostAgyAccountLabel(label: string | null): void {
+  const clean = label?.trim() || null;
+  if (hostAgyAccountLabel === clean) return;
+  hostAgyAccountLabel = clean;
+  for (const listener of hostAgyLabelListeners) listener();
+}
+
+function subscribeHostAgyLabel(listener: () => void): () => void {
+  hostAgyLabelListeners.add(listener);
+  return () => hostAgyLabelListeners.delete(listener);
+}
+
+function getHostAgyLabelSnapshot(): string | null {
+  return hostAgyAccountLabel;
 }
 
 function unwrapAssistantReply(raw: unknown): Record<string, unknown> | null {
@@ -2683,7 +2771,18 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () => 0,
     );
 
-    const selectedAccountId = liveAccount?.selectedAccountId ?? null;
+    const selectedProvider = liveControls?.provider ?? null;
+    const effectiveProvider =
+      selectedProvider ?? liveAccount?.provider ?? (id ? liveProviderByAgent.get(id) : null) ?? null;
+    const selectedAccountId =
+      effectiveProvider === "antigravity"
+        ? (liveAccount?.agyAccountId ?? null)
+        : effectiveProvider === "antigravitly" ||
+            effectiveProvider === "pi" ||
+            effectiveProvider === "opencode" ||
+            effectiveProvider === "codex"
+          ? (liveAccount?.webAccountId ?? null)
+          : (liveAccount?.selectedAccountId ?? null);
     const selectedModel = liveControls?.model ?? null;
 
     const liveMetricsCount = Array.isArray(sessionMetrics) ? sessionMetrics.length : 0;
@@ -2707,6 +2806,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       const load = (allowRetry: boolean) => {
         void handler
           .onLoadContextWindow!(id, {
+            selectedProvider,
             selectedAccountId,
             selectedModel,
           })
@@ -2737,6 +2837,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       totalCostUsd,
       liveMetricsCount,
       liveMetricsSig,
+      selectedProvider,
       selectedAccountId,
       selectedModel,
       extAccountVersion,
@@ -2803,16 +2904,35 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       () => null,
     );
 
+    const liveControls = useSyncExternalStore(
+      subscribeLiveControls,
+      () => (id ? getCachedLiveSelectedConfig(id) : undefined),
+      () => undefined,
+    );
+
+    const liveAccount = useSyncExternalStore(
+      subscribeLiveAccount,
+      () => (id ? getCachedLiveAgentAccounts(id) : undefined),
+      () => undefined,
+    );
+
     const draftSelection = useSyncExternalStore(
       subscribeDraftSelection,
       () => (id ? getDraftSelection(id) : null),
       () => null,
     );
 
+    const stagedProvider = liveControls?.provider?.trim() || null;
+    const actualAgentProvider =
+      liveAccount?.provider?.trim() || (id ? liveProviderByAgent.get(id) : null) || null;
+    const isStagedSwitch = Boolean(
+      stagedProvider && actualAgentProvider && stagedProvider !== actualAgentProvider,
+    );
     const provider =
+      stagedProvider ??
       cached?.provider ??
       draftSelection?.provider ??
-      (id ? liveProviderByAgent.get(id) : undefined) ??
+      actualAgentProvider ??
       "";
 
     const handleRefresh = useCallback(
@@ -2830,13 +2950,19 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       [sid, id, draftSelection],
     );
 
+    // Wait cleanly for the fresh usage report while a staged harness switch is loading
+    // instead of flashing the previous harness's quota card.
+    if (isStagedSwitch && (!cached || cached.provider !== stagedProvider)) {
+      return null;
+    }
+
     // Pi has no native subscription quota; only render when a Gemini Web model quota report is present.
     if (provider === "pi" && (!cached || cached.fallbackUsageReports.length === 0)) {
       return null;
     }
 
     if (cached && (cached.supported || cached.fallbackUsageReports.length > 0 || cached.hasNativeAgentUsage)) {
-      if (cached.hasNativeAgentUsage) {
+      if (cached.hasNativeAgentUsage && !isStagedSwitch) {
         return origJsx(OrigType, { ...rest, serverId, agentId, refreshable });
       }
       if (cached.fallbackUsageReports.length > 0) {
@@ -2863,6 +2989,17 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     return origJsx(OrigType, iconUri ? { ...props, icon: iconUri } : props);
   }
 
+  function ForklyHostAgyUsageLabelWrapper(rawProps: Record<string, unknown>) {
+    const { __forklyOrigType: OrigType, ...props } = rawProps;
+    const label = useSyncExternalStore(
+      subscribeHostAgyLabel,
+      getHostAgyLabelSnapshot,
+      getHostAgyLabelSnapshot,
+    );
+    const patched = label ? patchHostAgyLabelInProps(props, label) : props;
+    return origJsx(OrigType, patched);
+  }
+
   return {
     ForklyAgentProvider,
     ForklyBoundaryProvider,
@@ -2877,6 +3014,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     ForklyContextWindowMeterWrapper,
     ForklyAgentUsageWrapper,
     ForklyPluginTileWrapper,
+    ForklyHostAgyUsageLabelWrapper,
     hasForklyContextButton,
   };
 }
@@ -2919,6 +3057,7 @@ export function installNativeReactOverrides(
       ForklyContextWindowMeterWrapper,
       ForklyAgentUsageWrapper,
       ForklyPluginTileWrapper,
+      ForklyHostAgyUsageLabelWrapper,
       hasForklyContextButton,
     } = createForklyRuntimeComponents(state);
 
@@ -3277,6 +3416,19 @@ export function installNativeReactOverrides(
           ) {
             return origJsx(
               ForklyPluginTileWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          // 8. Label Paseo's built-in host Antigravity usage card with "name (email)" in Sidebar / Settings Usage.
+          if (
+            type !== ForklyHostAgyUsageLabelWrapper &&
+            (typeof type === "function" || (typeof type === "object" && type !== null)) &&
+            findUnlabeledHostAgyPropKind(props) !== null
+          ) {
+            return origJsx(
+              ForklyHostAgyUsageLabelWrapper,
               { ...props, __forklyOrigType: type },
               resolvedKey,
             );

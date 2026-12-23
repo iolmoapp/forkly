@@ -15,6 +15,7 @@ import {
   setCachedCacheAwareness,
   setCachedContextState,
   setForklyIconUri,
+  setHostAgyAccountLabel,
   type AfterNativeRewindInfo,
   type NativeRewindRequest,
 } from "./client/native";
@@ -68,11 +69,12 @@ export default function contribute(client: PluginClientContext) {
     })
     .catch(() => undefined);
 
-  // Preload Forkly's icon so Settings -> Plugins replaces the placeholder "F" tile immediately.
+  // Preload Forkly's icon and host Antigravity account label ("name (email)") on boot.
   void client
     .rpc(getListingAssetsRpc, {})
     .then((assets) => {
       if (assets.iconUri) setForklyIconUri(assets.iconUri);
+      if (assets.hostAgyAccountLabel) setHostAgyAccountLabel(assets.hostAgyAccountLabel);
     })
     .catch(() => undefined);
 
@@ -404,10 +406,17 @@ export default function contribute(client: PluginClientContext) {
 
   const handleLoadContextWindow = async (
     agentId: string,
-    options?: { selectedAccountId?: string | null; selectedModel?: string | null },
+    options?: {
+      selectedProvider?: string | null;
+      selectedAccountId?: string | null;
+      selectedModel?: string | null;
+    },
   ) => {
     return client.rpc(getContextWindowDataRpc, {
       agentId,
+      ...(options?.selectedProvider !== undefined
+        ? { selectedProvider: options.selectedProvider }
+        : {}),
       ...(options?.selectedAccountId !== undefined
         ? { selectedAccountId: options.selectedAccountId }
         : {}),

@@ -2151,22 +2151,28 @@ export async function getTurnMetrics(
   return { turns };
 }
 
-function resolveAgentAccountMeta(agent: AuthoritativeAgentLike): {
+function resolveAgentAccountMeta(
+  agent: AuthoritativeAgentLike,
+  providerOverride?: string | null,
+): {
   configuredAccountId: string | null;
   activeAccountId: string | null;
 } {
   const meta = agent.metadata ?? {};
   const readStr = (val: unknown): string | null =>
     typeof val === "string" && val.trim() ? val.trim() : null;
+  const effectiveProvider = providerOverride?.trim() || agent.provider;
+  const sameAsAgentProvider = effectiveProvider === agent.provider;
 
   const configuredAccountId =
-    agent.provider === "antigravity"
+    effectiveProvider === "antigravity"
       ? readStr(meta["antigravitly.agyAccountId"])
-      : agent.provider === "antigravitly" ||
-          agent.provider === "pi" ||
-          agent.provider === "opencode" ||
-          agent.provider === "codex"
-        ? readStr(meta["antigravitly.webAccountId"]) ?? readStr(agent.options?.accountId)
+      : effectiveProvider === "antigravitly" ||
+          effectiveProvider === "pi" ||
+          effectiveProvider === "opencode" ||
+          effectiveProvider === "codex"
+        ? readStr(meta["antigravitly.webAccountId"]) ??
+          (sameAsAgentProvider ? readStr(agent.options?.accountId) : null)
         : null;
   const lastTurnAccountId = readStr(meta["antigravitly.lastTurnAccountId"]);
   return {
@@ -2176,7 +2182,7 @@ function resolveAgentAccountMeta(agent: AuthoritativeAgentLike): {
 }
 
 export async function getContextWindowData(
-  { agentId, selectedAccountId, selectedModel }: RpcInput<typeof getContextWindowDataRpc>,
+  { agentId, selectedProvider, selectedAccountId, selectedModel }: RpcInput<typeof getContextWindowDataRpc>,
   { paseo }: PluginHandlerContext,
 ) {
   const [agent, entries, previousSessions] = await Promise.all([
@@ -2187,12 +2193,14 @@ export async function getContextWindowData(
   const segments = buildHarnessSegments(entries, agent, previousSessions);
   const logicalTurns = extractLogicalUserTurns(entries);
   const timelineTurns = buildTimelineTurnTargets(entries, logicalTurns, segments);
-  const { configuredAccountId } = resolveAgentAccountMeta(agent);
+  const trimmedSelectedProvider =
+    typeof selectedProvider === "string" && selectedProvider.trim() ? selectedProvider.trim() : null;
+  const effectiveProvider = trimmedSelectedProvider ?? agent.provider;
+  const isStagedSwitch = Boolean(trimmedSelectedProvider && trimmedSelectedProvider !== agent.provider);
+  const { configuredAccountId } = resolveAgentAccountMeta(agent, effectiveProvider);
   const effectiveModel =
     (typeof selectedModel === "string" && selectedModel.trim() ? selectedModel.trim() : null) ??
-    agent.model ??
-    agent.runtimeInfo?.model ??
-    null;
+    (!isStagedSwitch ? (agent.model ?? agent.runtimeInfo?.model ?? null) : null);
   const effectiveAccountId =
     (typeof selectedAccountId === "string" && selectedAccountId.trim()
       ? selectedAccountId.trim()
@@ -2200,6 +2208,7 @@ export async function getContextWindowData(
   return collectAgentContextWindowData({
     agentId,
     provider: agent.provider,
+    selectedProvider: effectiveProvider,
     model: effectiveModel,
     title: agent.title,
     cwd: agent.cwd,

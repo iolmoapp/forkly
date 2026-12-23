@@ -293,6 +293,7 @@ export const getContextWindowDataRpc = defineRpc({
   name: "fork.context_window",
   input: z.object({
     agentId: z.string().min(1),
+    selectedProvider: z.string().nullable().optional(),
     selectedAccountId: z.string().nullable().optional(),
     selectedModel: z.string().nullable().optional(),
   }),
@@ -366,5 +367,6 @@ export const getListingAssetsRpc = defineRpc({
     overview: z.string(),
     version: z.string(),
     description: z.string(),
+    hostAgyAccountLabel: z.string().nullable().optional(),
   }),
 });
