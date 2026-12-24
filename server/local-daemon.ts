@@ -6,6 +6,12 @@ import { createHostClient } from "@getpaseo/client/node";
 export type LocalDaemon = ReturnType<typeof createHostClient>;
 
 const CONNECT_TIMEOUT_MS = 4_000;
+const POOL_IDLE_TIMEOUT_MS = 5 * 60_000;
+
+let sharedDaemon: LocalDaemon | null = null;
+let connectingPromise: Promise<LocalDaemon> | null = null;
+let idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
+let activeBorrows = 0;
 
 function pickLocalEndpoint(rawListen: string): string {
   const entries = rawListen
@@ -70,8 +76,7 @@ async function tryConnect(
   }
 }
 
-// Connects directly to the local daemon because PluginServerContext.paseo omits importAgent, usage reports, and model/mode setters.
-export async function withLocalDaemon<T>(work: (daemon: LocalDaemon) => Promise<T>): Promise<T> {
+async function openFreshDaemon(): Promise<LocalDaemon> {
   const home = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
   const candidates: { endpoint: string; legacyLocalCredential?: string }[] = [];
   const seen = new Set<string>();
@@ -108,26 +113,109 @@ export async function withLocalDaemon<T>(work: (daemon: LocalDaemon) => Promise<
     throw new Error(`Could not resolve local Paseo daemon endpoint in ${home}`);
   }
 
-  let daemon: LocalDaemon | null = null;
   let lastError: unknown;
   for (const candidate of candidates) {
     try {
-      daemon = await tryConnect(candidate.endpoint, candidate.legacyLocalCredential);
-      break;
+      return await tryConnect(candidate.endpoint, candidate.legacyLocalCredential);
     } catch (err) {
       lastError = err;
     }
   }
 
-  if (!daemon) {
-    throw lastError instanceof Error
-      ? lastError
-      : new Error("Failed to connect to local Paseo daemon");
-  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Failed to connect to local Paseo daemon");
+}
 
+function clearIdleTimer(): void {
+  if (idleCloseTimer) {
+    clearTimeout(idleCloseTimer);
+    idleCloseTimer = null;
+  }
+}
+
+function scheduleIdleClose(): void {
+  clearIdleTimer();
+  if (activeBorrows > 0 || !sharedDaemon) return;
+  idleCloseTimer = setTimeout(() => {
+    idleCloseTimer = null;
+    if (activeBorrows === 0) {
+      void closeLocalDaemonPool();
+    }
+  }, POOL_IDLE_TIMEOUT_MS);
+  idleCloseTimer.unref?.();
+}
+
+function isTransportError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /(?:not connected|closed|disposed|socket|econnreset|epipe|broken pipe|eof|transport)/i.test(
+    msg,
+  );
+}
+
+async function getPooledDaemon(): Promise<LocalDaemon> {
+  clearIdleTimer();
+  if (sharedDaemon) return sharedDaemon;
+  if (connectingPromise) return connectingPromise;
+
+  const task = openFreshDaemon()
+    .then((daemon) => {
+      sharedDaemon = daemon;
+      return daemon;
+    })
+    .finally(() => {
+      if (connectingPromise === task) {
+        connectingPromise = null;
+      }
+    });
+  connectingPromise = task;
+  return task;
+}
+
+function dropPooledDaemon(target: LocalDaemon): void {
+  if (sharedDaemon === target) {
+    sharedDaemon = null;
+  }
+  clearIdleTimer();
+  void target.close().catch(() => {});
+}
+
+/** Closes the pooled local daemon client (called on plugin shutdown or idle timeout). */
+export async function closeLocalDaemonPool(): Promise<void> {
+  clearIdleTimer();
+  const target = sharedDaemon;
+  sharedDaemon = null;
+  if (target) {
+    await target.close().catch(() => {});
+  }
+}
+
+// Reuses a pooled local daemon client because PluginServerContext.paseo omits importAgent, usage reports, and model/mode setters.
+export async function withLocalDaemon<T>(work: (daemon: LocalDaemon) => Promise<T>): Promise<T> {
+  const hadWarm = Boolean(sharedDaemon);
+  const daemon = await getPooledDaemon();
+  activeBorrows += 1;
   try {
     return await work(daemon);
+  } catch (err) {
+    if (hadWarm && isTransportError(err)) {
+      dropPooledDaemon(daemon);
+      const fresh = await getPooledDaemon();
+      try {
+        return await work(fresh);
+      } catch (retryErr) {
+        if (isTransportError(retryErr)) {
+          dropPooledDaemon(fresh);
+        }
+        throw retryErr;
+      }
+    }
+    if (isTransportError(err)) {
+      dropPooledDaemon(daemon);
+    }
+    throw err;
   } finally {
-    await daemon.close();
+    activeBorrows = Math.max(0, activeBorrows - 1);
+    scheduleIdleClose();
   }
 }

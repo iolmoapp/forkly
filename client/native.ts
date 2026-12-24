@@ -2369,6 +2369,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const isReadOnly = props.readOnly === true;
     const isAgentRunning = props.isAgentRunning === true;
     const applyingRef = useRef(false);
+    const [isApplyingContext, setIsApplyingContext] = useState(false);
 
     const wrapDispatch = useCallback(
       (origFn: unknown, hideCountdownOnSend: boolean) => {
@@ -2382,6 +2383,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
             const handler = pickHandler(state.handlers, serverId);
             if (handler?.onApplyContextWindow) {
               applyingRef.current = true;
+              setIsApplyingContext(true);
               try {
                 await handler.onApplyContextWindow(
                   agentId,
@@ -2397,6 +2399,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
                 return;
               } finally {
                 applyingRef.current = false;
+                setIsApplyingContext(false);
               }
             }
           }
@@ -2486,6 +2489,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     return origJsx(OrigType, {
       ...props,
+      isSubmitLoading: Boolean(props.isSubmitLoading || isApplyingContext),
       beforeVoiceContent: resolvedBeforeVoiceContent,
       onSubmit: wrappedOnSubmit,
       ...(origOnQueue !== undefined ? { onQueue: wrappedOnQueue } : {}),

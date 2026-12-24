@@ -15,12 +15,14 @@ import {
   getContextWindowData,
   getDraftContextWindowData,
   getTurnMetrics,
+  invalidateContextPrewarm,
   listTurns,
   refreshUsageReport,
   rewindToMessage,
   setContextAnchor,
   syncSettings,
 } from "./server/handlers";
+import { closeLocalDaemonPool } from "./server/local-daemon";
 import { DEFAULT_FORKLY_SETTINGS, forklySettings } from "./shared/cacheAwareness";
 import {
   applyContextWindowRpc,
@@ -84,12 +86,19 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const stopTurnAfterHook = server.addHook("agent.turn.after", async ({ agent }) => {
+    invalidateContextPrewarm(agent.id);
     await cleanupPostSwitchHandoffIfNeeded(agent.id);
   });
 
-  return () => {
+  const stopArchiveAfterHook = server.addHook("agent.archive.after", async ({ agent }) => {
+    invalidateContextPrewarm(agent.id);
+  });
+
+  return async () => {
     stopSettingsSub();
     stopOpenHook();
     stopTurnAfterHook();
+    stopArchiveAfterHook();
+    await closeLocalDaemonPool();
   };
 }

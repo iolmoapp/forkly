@@ -601,13 +601,26 @@ export async function applyContextWindowForAgent(params: {
   agent: ContextAgentSnapshot;
   entries: readonly ContextTimelineEntry[];
   stagedProviderSwitch?: StagedProviderSwitch | null;
+  precomputedPrompt?: {
+    prompt: string;
+    includedItems: number;
+    maxSeq: number;
+  } | null;
+  preResolvedFilePath?: string | null;
 }): Promise<{
   applied: boolean;
   resetPerformed: boolean;
   includedItems: number;
   appliedAnchorKey: string | null;
 }> {
-  const { agentId, agent, entries, stagedProviderSwitch } = params;
+  const {
+    agentId,
+    agent,
+    entries,
+    stagedProviderSwitch,
+    precomputedPrompt,
+    preResolvedFilePath,
+  } = params;
   const inflight = applyInFlight.get(agentId);
   if (inflight) return inflight;
 
@@ -655,14 +668,15 @@ export async function applyContextWindowForAgent(params: {
       stagedProviderSwitch?.provider && stagedProviderSwitch.provider !== agent.provider,
     );
 
-    const promptMetaBySeq = readSourceTurnPromptMetadata(agentId);
-    const { prompt, includedItems, maxSeq } = buildContextPromptFromEntries({
-      entries,
-      anchor: selectedAnchor,
-      agent,
-      forProviderSwitch: isSwitchingProvider,
-      promptMetaBySeq,
-    });
+    const { prompt, includedItems, maxSeq } = precomputedPrompt
+      ? precomputedPrompt
+      : buildContextPromptFromEntries({
+          entries,
+          anchor: selectedAnchor,
+          agent,
+          forProviderSwitch: isSwitchingProvider,
+          promptMetaBySeq: readSourceTurnPromptMetadata(agentId),
+        });
 
     if (isSwitchingProvider) {
       // Paseo's switchAgentProvider will launch a brand-new session on the target provider
@@ -703,6 +717,7 @@ export async function applyContextWindowForAgent(params: {
         rawSessionId: rawSid,
         nativeHandle: agent.persistence?.nativeHandle ?? null,
         cwd: agent.cwd,
+        preResolvedFilePath,
       });
     }
 
@@ -718,9 +733,11 @@ export async function applyContextWindowForAgent(params: {
     map.set(agentId, next);
     persistStateMap();
 
-    // Reload the agent session so the provider opens the emptied session AND receives
-    // the exact sliced context via our `agent.open.before` hook.
-    await withLocalDaemon((d) => d.refreshAgent(agentId));
+    // Closed agents have no live runtime in memory; the imminent send opens them once via
+    // `agent.open.before` with our sliced context, avoiding a redundant spawn + reconcile cycle.
+    if (agent.status !== "closed") {
+      await withLocalDaemon((d) => d.refreshAgent(agentId));
+    }
 
     return {
       applied: true,

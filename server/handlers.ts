@@ -60,7 +60,9 @@ import {
   preserveTimelinePrefix,
   readSourceTurnPromptMetadata,
   readStoredAgentTurnIndex,
+  readTimelineNextSeq,
   renameOpenCodeSessionBestEffort,
+  resolveProviderSessionFilePath,
   resolveRemappedAnchorInStoredTimeline,
   restoreTimelineUserAttachments,
   splitFlattenedTextAttachments,
@@ -1907,6 +1909,7 @@ export async function finalizeRewind(
   pendingRewindDeletions.delete(sourceAgentId);
   await withLocalDaemon((daemon) => daemon.deleteAgent(sourceAgentId));
   deleteAgentContextState(sourceAgentId);
+  invalidateContextPrewarm(sourceAgentId);
   deleteAgentTurnMetricsArchive(sourceAgentId);
   clearAgentCacheAwarenessState(sourceAgentId);
   return { deleted: true };
@@ -1930,38 +1933,216 @@ export async function syncSettings(
   });
 }
 
+interface ContextPrewarmCore {
+  anchorKey: string | null;
+  nextSeq: number | null;
+  agent: AuthoritativeAgentLike;
+  entries: TimelineEntryLike[];
+  previousSessions: AgentPersistenceLike[];
+  sameProviderPrompt: { prompt: string; includedItems: number; maxSeq: number };
+  switchProviderPrompt: { prompt: string; includedItems: number; maxSeq: number };
+  preResolvedFilePath: string | null;
+  createdAt: number;
+}
+
+interface ContextPrewarmSlot {
+  anchorKey: string | null;
+  corePromise: Promise<ContextPrewarmCore | null>;
+  metricsDone: boolean;
+}
+
+const CONTEXT_PREWARM_TTL_MS = 10 * 60_000;
+const contextPrewarmMap = new Map<string, ContextPrewarmSlot>();
+
+export function invalidateContextPrewarm(agentId: string): void {
+  contextPrewarmMap.delete(agentId);
+}
+
+function scheduleMetricsSnapshot(params: {
+  agentId: string;
+  agent: AuthoritativeAgentLike;
+  entries: readonly TimelineEntryLike[];
+  previousSessions: readonly AgentPersistenceLike[];
+  onDone?: () => void;
+}): void {
+  const { agentId, agent, entries, previousSessions, onDone } = params;
+  const segments = buildHarnessSegments(entries, agent, previousSessions);
+  if (!segments.some((seg) => isSupportedProvider(seg.provider))) {
+    onDone?.();
+    return;
+  }
+  const logicalTurns = extractLogicalUserTurns(entries);
+  const timelineTurns = buildTimelineTurnTargets(entries, logicalTurns, segments);
+  void collectAgentTurnMetrics({
+    agentId,
+    cwd: agent.cwd,
+    segments,
+    timelineTurns,
+  })
+    .then(() => {
+      onDone?.();
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * Warms timeline, prompt payload, native session file path, and Turn stats archive in the
+ * background as soon as the user pins a Context Start anchor (zero session mutation).
+ */
+function startContextPrewarm(
+  agentId: string,
+  anchorKey: string | null,
+  paseo: PluginHandlerContext["paseo"],
+): void {
+  const slot: ContextPrewarmSlot = {
+    anchorKey,
+    metricsDone: false,
+    corePromise: (async (): Promise<ContextPrewarmCore | null> => {
+      try {
+        const nextSeqBefore = readTimelineNextSeq(agentId);
+        const [agent, entries, previousSessions] = await Promise.all([
+          fetchAuthoritativeAgent(agentId),
+          fetchCanonicalTimeline(paseo, agentId),
+          loadStoredAgentPreviousSessions(agentId),
+        ]);
+        const nextSeqAfter = readTimelineNextSeq(agentId);
+        // Bail cleanly if the anchor changed while we were fetching.
+        const stored = getStoredContextRecord(agentId);
+        if ((stored?.selectedAnchor?.anchorKey ?? null) !== anchorKey || !computeNeedsSync(stored)) {
+          return null;
+        }
+        const selectedAnchor = stored?.selectedAnchor ?? null;
+        const promptMetaBySeq = readSourceTurnPromptMetadata(agentId);
+        const sameProviderPrompt = buildContextPromptFromEntries({
+          entries,
+          anchor: selectedAnchor,
+          agent,
+          forProviderSwitch: false,
+          promptMetaBySeq,
+        });
+        const switchProviderPrompt = buildContextPromptFromEntries({
+          entries,
+          anchor: selectedAnchor,
+          agent,
+          forProviderSwitch: true,
+          promptMetaBySeq,
+        });
+        const rawSid =
+          extractRawSessionId(agent.provider, agent.persistence) ??
+          (agent.runtimeInfo?.sessionId
+            ? extractRawSessionId(agent.provider, { sessionId: agent.runtimeInfo.sessionId })
+            : null);
+        const preResolvedFilePath = rawSid
+          ? await resolveProviderSessionFilePath({
+              provider: agent.provider,
+              rawSessionId: rawSid,
+              nativeHandle: agent.persistence?.nativeHandle ?? null,
+              cwd: agent.cwd,
+            })
+          : null;
+
+        // Snapshot Turn stats asynchronously off the Send critical path while the user types.
+        scheduleMetricsSnapshot({
+          agentId,
+          agent,
+          entries,
+          previousSessions,
+          onDone: () => {
+            if (contextPrewarmMap.get(agentId) === slot) {
+              slot.metricsDone = true;
+            }
+          },
+        });
+
+        return {
+          anchorKey,
+          nextSeq: nextSeqBefore !== null && nextSeqBefore === nextSeqAfter ? nextSeqAfter : null,
+          agent,
+          entries,
+          previousSessions,
+          sameProviderPrompt,
+          switchProviderPrompt,
+          preResolvedFilePath,
+          createdAt: Date.now(),
+        };
+      } catch {
+        return null;
+      }
+    })(),
+  };
+
+  contextPrewarmMap.set(agentId, slot);
+}
+
 export async function getContextState({ agentId }: RpcInput<typeof getContextStateRpc>) {
   return getAgentContextState(agentId);
 }
 
-export async function setContextAnchor({ agentId, anchor }: RpcInput<typeof setContextAnchorRpc>) {
-  return setAgentContextAnchor(agentId, anchor);
+export async function setContextAnchor(
+  { agentId, anchor }: RpcInput<typeof setContextAnchorRpc>,
+  { paseo }: PluginHandlerContext,
+) {
+  const result = setAgentContextAnchor(agentId, anchor);
+  invalidateContextPrewarm(agentId);
+  if (result.needsSync) {
+    startContextPrewarm(agentId, result.anchor?.anchorKey ?? null, paseo);
+  }
+  return result;
 }
 
 export async function applyContextWindow(
   { agentId, stagedProviderSwitch }: RpcInput<typeof applyContextWindowRpc>,
   { paseo }: PluginHandlerContext,
 ) {
-  const [agent, entries, previousSessions] = await Promise.all([
-    fetchAuthoritativeAgent(agentId),
-    fetchCanonicalTimeline(paseo, agentId),
-    loadStoredAgentPreviousSessions(agentId),
-  ]);
-  // Snapshot rich Turn stats before resetting the live provider session so multi-reset chats never lose stats.
-  if (computeNeedsSync(getStoredContextRecord(agentId))) {
-    const segments = buildHarnessSegments(entries, agent, previousSessions);
-    if (segments.some((seg) => isSupportedProvider(seg.provider))) {
-      const logicalTurns = extractLogicalUserTurns(entries);
-      const timelineTurns = buildTimelineTurnTargets(entries, logicalTurns, segments);
-      await collectAgentTurnMetrics({
-        agentId,
-        cwd: agent.cwd,
-        segments,
-        timelineTurns,
-      }).catch(() => undefined);
-    }
-  }
   const priorState = getStoredContextRecord(agentId);
+  const selectedKey = priorState?.selectedAnchor?.anchorKey ?? null;
+  const needsSync = computeNeedsSync(priorState);
+  const prewarmSlot = contextPrewarmMap.get(agentId);
+  contextPrewarmMap.delete(agentId);
+
+  let agent: AuthoritativeAgentLike;
+  let entries: TimelineEntryLike[];
+  let previousSessions: AgentPersistenceLike[];
+  let precomputedPrompt: { prompt: string; includedItems: number; maxSeq: number } | null = null;
+  let preResolvedFilePath: string | null = null;
+  let metricsAlreadySnapshotted = false;
+
+  const prewarmCore =
+    needsSync && prewarmSlot && prewarmSlot.anchorKey === selectedKey
+      ? await prewarmSlot.corePromise.catch(() => null)
+      : null;
+  const currentNextSeq = prewarmCore ? readTimelineNextSeq(agentId) : null;
+  const prewarmValid = Boolean(
+    prewarmCore &&
+      Date.now() - prewarmCore.createdAt < CONTEXT_PREWARM_TTL_MS &&
+      prewarmCore.nextSeq !== null &&
+      currentNextSeq !== null &&
+      prewarmCore.nextSeq === currentNextSeq,
+  );
+
+  if (prewarmValid && prewarmCore) {
+    // Re-fetch only the lightweight agent snapshot on the warm pooled socket so status/persistence are exact.
+    agent = await fetchAuthoritativeAgent(agentId);
+    entries = prewarmCore.entries;
+    previousSessions = prewarmCore.previousSessions;
+    const isSwitching = Boolean(
+      stagedProviderSwitch?.provider && stagedProviderSwitch.provider !== agent.provider,
+    );
+    if (agent.provider === prewarmCore.agent.provider) {
+      precomputedPrompt = isSwitching
+        ? prewarmCore.switchProviderPrompt
+        : prewarmCore.sameProviderPrompt;
+      preResolvedFilePath = prewarmCore.preResolvedFilePath;
+    }
+    metricsAlreadySnapshotted = Boolean(prewarmSlot?.metricsDone);
+  } else {
+    [agent, entries, previousSessions] = await Promise.all([
+      fetchAuthoritativeAgent(agentId),
+      fetchCanonicalTimeline(paseo, agentId),
+      loadStoredAgentPreviousSessions(agentId),
+    ]);
+  }
+
   const hadSelectedAnchor = Boolean(priorState?.selectedAnchor);
   const hadAppliedAnchor = Boolean(priorState?.appliedAnchorKey);
   const res = await applyContextWindowForAgent({
@@ -1969,7 +2150,16 @@ export async function applyContextWindow(
     agent,
     entries,
     stagedProviderSwitch,
+    precomputedPrompt,
+    preResolvedFilePath,
   });
+
+  // Never stall Send on disk-heavy Turn stats parsing; resetProviderSessionToEmpty already saved
+  // a pre-reset backup via backupFileOnce, so archive metrics asynchronously after send unblocks.
+  if (needsSync && !metricsAlreadySnapshotted) {
+    scheduleMetricsSnapshot({ agentId, agent, entries, previousSessions });
+  }
+
   const isProviderSwitchSlice = Boolean(
     stagedProviderSwitch?.provider && stagedProviderSwitch.provider !== agent.provider,
   );

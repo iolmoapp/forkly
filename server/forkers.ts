@@ -1707,6 +1707,44 @@ export function splitFlattenedTextAttachments(rawText: string): {
 }
 
 /** Reads source `user_message` rows from `$PASEO_HOME/paseo.db` to recover `providerPromptText`. */
+/** O(1) timeline cursor check against paseo.db to validate prewarmed context state. */
+export function readTimelineNextSeq(agentId: string): number | null {
+  const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
+  const dbPath = path.join(paseoHome, "paseo.db");
+  if (!existsSync(dbPath)) return null;
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    try {
+      const row = db
+        .prepare("SELECT next_seq FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL")
+        .get(agentId) as { next_seq?: number } | undefined;
+      return typeof row?.next_seq === "number" ? row.next_seq : null;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** Pre-resolves the native session file path off the Send critical path (avoids dir scans at send). */
+export async function resolveProviderSessionFilePath(params: {
+  provider: string;
+  rawSessionId: string;
+  nativeHandle?: string | null;
+  cwd: string;
+}): Promise<string | null> {
+  const { provider, rawSessionId, nativeHandle, cwd } = params;
+  try {
+    if (provider === "pi") return await findPiSessionFile(rawSessionId, nativeHandle);
+    if (provider === "codex") return (await findCodexRollout(rawSessionId)).filePath;
+    if (provider === "claude") return await findClaudeTranscript(rawSessionId, cwd);
+  } catch {
+    // Fall back to fresh resolution at reset time.
+  }
+  return null;
+}
+
 export function readSourceTurnPromptMetadata(sourceAgentId: string): Map<number, SourceTurnPromptMeta> {
   const out = new Map<number, SourceTurnPromptMeta>();
   const paseoHome = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
@@ -2765,8 +2803,9 @@ export async function resetProviderSessionToEmpty(params: {
   rawSessionId: string;
   nativeHandle?: string | null;
   cwd: string;
+  preResolvedFilePath?: string | null;
 }): Promise<boolean> {
-  const { agentId, provider, rawSessionId, nativeHandle, cwd } = params;
+  const { agentId, provider, rawSessionId, nativeHandle, cwd, preResolvedFilePath } = params;
 
   if (provider === "antigravitly") {
     const filePath = getAntigravitlySessionPath(rawSessionId);
@@ -2797,29 +2836,30 @@ export async function resetProviderSessionToEmpty(params: {
     );
     if (!existsSync(dbPath)) return false;
 
+    const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
+    const needsBackup = !existsSync(bakPath);
+
+    // Use one SQLite connection instead of opening/checkpointing twice.
     const db = new DatabaseSync(dbPath, { timeout: 5000 });
     try {
-      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-    } finally {
-      db.close();
-    }
-
-    const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
-    await backupFileOnce(dbPath, bakPath);
-
-    const clearDb = new DatabaseSync(dbPath, { timeout: 5000 });
-    try {
-      clearDb.exec(
+      if (needsBackup) {
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        await backupFileOnce(dbPath, bakPath);
+      }
+      db.exec(
         "BEGIN IMMEDIATE; DELETE FROM steps; DELETE FROM gen_metadata; DELETE FROM executor_metadata; DELETE FROM parent_references; DELETE FROM battle_mode_infos; COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
       );
     } finally {
-      clearDb.close();
+      db.close();
     }
     return true;
   }
 
   if (provider === "pi") {
-    const filePath = await findPiSessionFile(rawSessionId, nativeHandle);
+    const filePath =
+      preResolvedFilePath && existsSync(preResolvedFilePath)
+        ? preResolvedFilePath
+        : await findPiSessionFile(rawSessionId, nativeHandle);
     const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
     await backupFileOnce(filePath, bakPath);
 
@@ -2843,7 +2883,10 @@ export async function resetProviderSessionToEmpty(params: {
   }
 
   if (provider === "codex") {
-    const { filePath } = await findCodexRollout(rawSessionId);
+    const filePath =
+      preResolvedFilePath && existsSync(preResolvedFilePath)
+        ? preResolvedFilePath
+        : (await findCodexRollout(rawSessionId)).filePath;
     const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
     await backupFileOnce(filePath, bakPath);
 
@@ -2856,7 +2899,10 @@ export async function resetProviderSessionToEmpty(params: {
   }
 
   if (provider === "claude") {
-    const filePath = await findClaudeTranscript(rawSessionId, cwd);
+    const filePath =
+      preResolvedFilePath && existsSync(preResolvedFilePath)
+        ? preResolvedFilePath
+        : await findClaudeTranscript(rawSessionId, cwd);
     const bakPath = getBackupFilePath(agentId, provider, rawSessionId);
     await backupFileOnce(filePath, bakPath);
     await writeFile(filePath, "", { mode: 0o600 });
