@@ -1,6 +1,6 @@
 {
   "name": "forkly",
-  "version": "1.5.6",
+  "version": "1.5.7",
   "private": true,
   "description": "Native chat forking, universal rewind & edit, pinned Context Start, warm-cache countdown & ROI guardrails, unified Context Window & quota, and Pi-style Turn stats across Antigravity, Gemini, Pi, Codex, Claude Code, and OpenCode.",
   "license": "MIT",

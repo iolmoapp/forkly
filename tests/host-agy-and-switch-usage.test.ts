@@ -6,13 +6,14 @@ import {
 } from "../shared/contracts.ts";
 import {
   canonicalizeGoogleEmailForMatch,
+  extractEmailOnlyLabel,
   findUnlabeledHostAgyPropKind,
   formatHostAntigravityAccountLabel,
   patchHostAgyLabelInProps,
 } from "../shared/host-agy-usage.ts";
 
-describe("Host Antigravity usage labeling & staged provider switch RPCs", () => {
-  it("formats host Antigravity account label using canonical Google email matching", () => {
+describe("Host Antigravity usage labeling, email-only normalization & Antigravitly ordering", () => {
+  it("formats host Antigravity account label as email-only and strips wrapped labels", () => {
     assert.equal(
       canonicalizeGoogleEmailForMatch("i.olmo.app+test@googlemail.com"),
       "iolmoapp@gmail.com",
@@ -22,17 +23,25 @@ describe("Host Antigravity usage labeling & staged provider switch RPCs", () => 
         { email: "info.adsvantedge@gmail.com", label: "info.adsvantedge" },
         { email: "i.olmoapp@gmail.com", label: "iolmoapp" },
       ]),
-      "iolmoapp (iolmoapp@gmail.com)",
+      "iolmoapp@gmail.com",
     );
     assert.equal(
-      formatHostAntigravityAccountLabel("alice.dev@example.com", []),
-      "alice.dev (alice.dev@example.com)",
+      formatHostAntigravityAccountLabel("Alice.Dev@Example.com", []),
+      "alice.dev@example.com",
     );
     assert.equal(formatHostAntigravityAccountLabel("not-an-email", []), null);
+    assert.equal(
+      extractEmailOnlyLabel("iolmoapp (iolmoapp@gmail.com)"),
+      "iolmoapp@gmail.com",
+    );
+    assert.equal(
+      extractEmailOnlyLabel("info.adsvantedge@gmail.com"),
+      "info.adsvantedge@gmail.com",
+    );
   });
 
-  it("injects host Antigravity label across top-level, nested, array, and flat card prop shapes", () => {
-    const label = "iolmoapp (iolmoapp@gmail.com)";
+  it("injects email-only host Antigravity label across top-level, nested, array, view, and flat card props", () => {
+    const label = "iolmoapp@gmail.com";
     const baseEntry = {
       id: "antigravity:d7ad856b4f46",
       sourceId: "antigravity",
@@ -55,22 +64,7 @@ describe("Host Antigravity usage labeling & staged provider switch RPCs", () => 
       label,
     );
 
-    // 3. Array of usage reports (e.g. UsageSection({ reports }))
-    const extraEntry = {
-      id: "antigravitly-agy-accounts:abc123",
-      sourceId: "antigravitly-agy-accounts",
-      sourceLabel: "Antigravity",
-      account: { label: "info.adsvantedge (info.adsvantedge@gmail.com)" },
-      report: { status: "available", windows: [] },
-    };
-    const arrayProps = { reports: [baseEntry, extraEntry] };
-    assert.deepEqual(findUnlabeledHostAgyPropKind(arrayProps), { kind: "array", key: "reports" });
-    const patchedArray = patchHostAgyLabelInProps(arrayProps, label);
-    const reports = patchedArray.reports as Array<{ account?: { label?: string } }>;
-    assert.equal(reports[0]?.account?.label, label);
-    assert.equal(reports[1]?.account?.label, "info.adsvantedge (info.adsvantedge@gmail.com)");
-
-    // 4. Flat destructured UsageCard props
+    // 3. Flat destructured UsageCard props
     const flatProps = {
       reportId: "antigravity:d7ad856b4f46",
       sourceLabel: "Antigravity",
@@ -80,14 +74,147 @@ describe("Host Antigravity usage labeling & staged provider switch RPCs", () => 
     const patchedFlat = patchHostAgyLabelInProps(flatProps, label);
     assert.equal(patchedFlat.accountLabel, label);
 
-    // 5. Already-labeled or non-antigravity entries are untouched
-    const alreadyLabeled = { ...baseEntry, account: { label: "Existing (a@b.com)" } };
-    assert.equal(findUnlabeledHostAgyPropKind(alreadyLabeled), null);
-    assert.equal(patchHostAgyLabelInProps(alreadyLabeled, label), alreadyLabeled);
-    assert.equal(findUnlabeledHostAgyPropKind(extraEntry), null);
+    // 4. Already email-only single card is untouched
+    const alreadyClean = { ...baseEntry, account: { label: "iolmoapp@gmail.com" } };
+    assert.equal(findUnlabeledHostAgyPropKind(alreadyClean), null);
+    assert.equal(patchHostAgyLabelInProps(alreadyClean, label), alreadyClean);
+
+    // 5. Legacy wrapped "name (email)" label on single card is normalized to email-only
+    const legacyWrapped = {
+      ...baseEntry,
+      account: { label: "iolmoapp (iolmoapp@gmail.com)" },
+    };
+    assert.deepEqual(findUnlabeledHostAgyPropKind(legacyWrapped), { kind: "top" });
+    const unwrapped = patchHostAgyLabelInProps(legacyWrapped, label);
+    assert.equal((unwrapped.account as { label?: string }).label, "iolmoapp@gmail.com");
   });
 
-  it("validates selectedProvider on getContextWindowDataRpc and hostAgyAccountLabel on getListingAssetsRpc", () => {
+  it("orders all Antigravity accounts first then all Gemini accounts matching Antigravitly account order", () => {
+    const accountOrder = [
+      "info.adsvantedge@gmail.com",
+      "iolmoapp@gmail.com",
+      "olmopallaroni@gmail.com",
+    ];
+    const claudeCard = {
+      id: "claude:1",
+      sourceId: "claude",
+      sourceLabel: "Claude",
+      account: { label: "user@anthropic.test" },
+      report: { status: "available", windows: [] },
+    };
+    const hostAgy = {
+      id: "antigravity:d7ad856b4f46",
+      sourceId: "antigravity",
+      sourceLabel: "Antigravity",
+      account: {},
+      report: { status: "available", windows: [] },
+    };
+    const agyInfo = {
+      id: "antigravitly-agy-accounts:info",
+      sourceId: "antigravitly-agy-accounts",
+      sourceLabel: "Antigravity",
+      account: { label: "info.adsvantedge (info.adsvantedge@gmail.com)" },
+      report: { status: "available", windows: [] },
+    };
+    const agyOlmo = {
+      id: "antigravitly-agy-accounts:olmo",
+      sourceId: "antigravitly-agy-accounts",
+      sourceLabel: "Antigravity",
+      account: { label: "olmopallaroni@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+    const gemOlmo = {
+      id: "antigravitly-gemini-web:olmo",
+      sourceId: "antigravitly-gemini-web",
+      sourceLabel: "Gemini",
+      account: { label: "olmopallaroni@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+    const gemIolmo = {
+      id: "antigravitly-gemini-web:iolmo",
+      sourceId: "antigravitly-gemini-web",
+      sourceLabel: "Gemini",
+      account: { label: "iolmoapp@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+    const gemInfo = {
+      id: "antigravitly-gemini-web:info",
+      sourceId: "antigravitly-gemini-web",
+      sourceLabel: "Gemini",
+      account: { label: "info.adsvantedge@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+
+    // Scrambled input (hostAgy unlabeled first, Gemini mixed before Antigravity, unrelated Claude preserved)
+    const arrayProps = {
+      reports: [hostAgy, gemOlmo, agyOlmo, claudeCard, gemInfo, agyInfo, gemIolmo],
+    };
+    assert.deepEqual(findUnlabeledHostAgyPropKind(arrayProps), { kind: "array", key: "reports" });
+    const patched = patchHostAgyLabelInProps(arrayProps, "iolmoapp@gmail.com", accountOrder);
+    const out = patched.reports as Array<{ sourceId: string; account?: { label?: string } }>;
+    assert.deepEqual(
+      out.map((r) => `${r.sourceId}:${r.account?.label}`),
+      [
+        "antigravitly-agy-accounts:info.adsvantedge@gmail.com",
+        "antigravity:iolmoapp@gmail.com",
+        "antigravitly-agy-accounts:olmopallaroni@gmail.com",
+        "antigravitly-gemini-web:info.adsvantedge@gmail.com",
+        "antigravitly-gemini-web:iolmoapp@gmail.com",
+        "antigravitly-gemini-web:olmopallaroni@gmail.com",
+        "claude:user@anthropic.test",
+      ],
+    );
+
+    // Calling again on already-ordered & normalized props preserves referential identity.
+    const secondPass = patchHostAgyLabelInProps(patched, "iolmoapp@gmail.com", accountOrder);
+    assert.equal(secondPass, patched);
+
+    // Works inside UsageBody/UsageSection `view: { kind: "ready", reports }` props too.
+    const viewProps = { view: { kind: "ready", reports: [hostAgy, agyInfo, gemIolmo, gemInfo] } };
+    assert.deepEqual(findUnlabeledHostAgyPropKind(viewProps), { kind: "view" });
+    const patchedView = patchHostAgyLabelInProps(viewProps, "iolmoapp@gmail.com", accountOrder);
+    const viewOut = (
+      patchedView.view as { reports: Array<{ sourceId: string; account?: { label?: string } }> }
+    ).reports;
+    assert.deepEqual(
+      viewOut.map((r) => `${r.sourceId}:${r.account?.label}`),
+      [
+        "antigravitly-agy-accounts:info.adsvantedge@gmail.com",
+        "antigravity:iolmoapp@gmail.com",
+        "antigravitly-gemini-web:info.adsvantedge@gmail.com",
+        "antigravitly-gemini-web:iolmoapp@gmail.com",
+      ],
+    );
+
+    // Respects non-alphabetical custom Antigravitly order (e.g. olmopallaroni first).
+    const customOrder = [
+      "olmopallaroni@gmail.com",
+      "info.adsvantedge@gmail.com",
+      "iolmoapp@gmail.com",
+    ];
+    const customPatched = patchHostAgyLabelInProps(
+      { reports: [hostAgy, agyInfo, agyOlmo, gemInfo, gemIolmo, gemOlmo] },
+      "iolmoapp@gmail.com",
+      customOrder,
+    );
+    const customOut = customPatched.reports as Array<{
+      sourceId: string;
+      account?: { label?: string };
+    }>;
+    assert.deepEqual(
+      customOut.map((r) => `${r.sourceId}:${r.account?.label}`),
+      [
+        "antigravitly-agy-accounts:olmopallaroni@gmail.com",
+        "antigravitly-agy-accounts:info.adsvantedge@gmail.com",
+        "antigravity:iolmoapp@gmail.com",
+        "antigravitly-gemini-web:olmopallaroni@gmail.com",
+        "antigravitly-gemini-web:info.adsvantedge@gmail.com",
+        "antigravitly-gemini-web:iolmoapp@gmail.com",
+      ],
+    );
+  });
+
+  it("validates selectedProvider on getContextWindowDataRpc and hostAgyAccountLabel/antigravitlyAccountOrder on getListingAssetsRpc", () => {
     const parsedInput = getContextWindowDataRpc.input.parse({
       agentId: "agent-123",
       selectedProvider: "antigravity",
@@ -100,10 +227,20 @@ describe("Host Antigravity usage labeling & staged provider switch RPCs", () => 
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.5.5",
+      version: "1.5.7",
       description: "Forkly",
-      hostAgyAccountLabel: "iolmoapp (iolmoapp@gmail.com)",
+      hostAgyAccountLabel: "iolmoapp@gmail.com",
+      antigravitlyAccountOrder: [
+        "info.adsvantedge@gmail.com",
+        "iolmoapp@gmail.com",
+        "olmopallaroni@gmail.com",
+      ],
     });
-    assert.equal(parsedAssets.hostAgyAccountLabel, "iolmoapp (iolmoapp@gmail.com)");
+    assert.equal(parsedAssets.hostAgyAccountLabel, "iolmoapp@gmail.com");
+    assert.deepEqual(parsedAssets.antigravitlyAccountOrder, [
+      "info.adsvantedge@gmail.com",
+      "iolmoapp@gmail.com",
+      "olmopallaroni@gmail.com",
+    ]);
   });
 });

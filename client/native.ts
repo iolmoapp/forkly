@@ -1204,15 +1204,32 @@ function getIconSnapshot(): string | null {
   return forklyIconUri;
 }
 
-// Shared reactive label ("<label> (<email>)") for Paseo's built-in host Antigravity usage card
-// so the main Antigravity card in Settings/Sidebar Usage shows name/email alongside extra accounts.
-let hostAgyAccountLabel: string | null = null;
+// Shared reactive host Antigravity email label and Antigravitly account order so Paseo's
+// Settings/Sidebar Usage renders email-only labels with Antigravity accounts first, then Gemini.
+interface HostAgyUsageMeta {
+  label: string | null;
+  accountOrder: readonly string[];
+}
+
+let hostAgyUsageMeta: HostAgyUsageMeta = { label: null, accountOrder: [] };
 const hostAgyLabelListeners = new Set<() => void>();
 
 export function setHostAgyAccountLabel(label: string | null): void {
   const clean = label?.trim() || null;
-  if (hostAgyAccountLabel === clean) return;
-  hostAgyAccountLabel = clean;
+  if (hostAgyUsageMeta.label === clean) return;
+  hostAgyUsageMeta = { ...hostAgyUsageMeta, label: clean };
+  for (const listener of hostAgyLabelListeners) listener();
+}
+
+export function setAntigravitlyAccountOrder(order: readonly string[]): void {
+  const clean = order.map((item) => item.trim().toLowerCase()).filter(Boolean);
+  if (
+    clean.length === hostAgyUsageMeta.accountOrder.length &&
+    clean.every((item, idx) => item === hostAgyUsageMeta.accountOrder[idx])
+  ) {
+    return;
+  }
+  hostAgyUsageMeta = { ...hostAgyUsageMeta, accountOrder: clean };
   for (const listener of hostAgyLabelListeners) listener();
 }
 
@@ -1221,8 +1238,8 @@ function subscribeHostAgyLabel(listener: () => void): () => void {
   return () => hostAgyLabelListeners.delete(listener);
 }
 
-function getHostAgyLabelSnapshot(): string | null {
-  return hostAgyAccountLabel;
+function getHostAgyUsageMetaSnapshot(): HostAgyUsageMeta {
+  return hostAgyUsageMeta;
 }
 
 function unwrapAssistantReply(raw: unknown): Record<string, unknown> | null {
@@ -2995,12 +3012,12 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
   function ForklyHostAgyUsageLabelWrapper(rawProps: Record<string, unknown>) {
     const { __forklyOrigType: OrigType, ...props } = rawProps;
-    const label = useSyncExternalStore(
+    const meta = useSyncExternalStore(
       subscribeHostAgyLabel,
-      getHostAgyLabelSnapshot,
-      getHostAgyLabelSnapshot,
+      getHostAgyUsageMetaSnapshot,
+      getHostAgyUsageMetaSnapshot,
     );
-    const patched = label ? patchHostAgyLabelInProps(props, label) : props;
+    const patched = patchHostAgyLabelInProps(props, meta.label, meta.accountOrder);
     return origJsx(OrigType, patched);
   }
 

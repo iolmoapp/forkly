@@ -3178,8 +3178,8 @@ let hostAgyLabelCache: { value: string | null; expiresAt: number } | null = null
 let hostAgyLabelInFlight: Promise<string | null> | null = null;
 
 /**
- * Formats the main host Antigravity (`agy`) account as `"<label> (<email>)"` to match
- * Antigravitly's isolated account usage cards (strictly read-only, 5-minute TTL cache).
+ * Resolves the main host Antigravity (`agy`) account email to label Paseo's built-in
+ * `antigravity` usage card cleanly (strictly read-only, 5-minute TTL cache).
  */
 export async function resolveHostAntigravityAccountLabel(options?: {
   force?: boolean;
@@ -3215,39 +3215,7 @@ export async function resolveHostAntigravityAccountLabel(options?: {
       }
     }
     if (!signedInEmail || !signedInEmail.includes("@")) return null;
-
-    const canonicalTarget = canonicalizeGoogleEmailForMatch(signedInEmail);
-    const paseoHome =
-      options?.paseoHomeOverride || process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
-    const accountsDir = path.join(paseoHome, "plugin-data", "antigravitly", "accounts");
-
-    let friendlyLabel: string | null = null;
-    try {
-      const entries = await readdir(accountsDir);
-      for (const dirName of entries) {
-        const accPath = path.join(accountsDir, dirName, "account.json");
-        try {
-          const raw = await readFile(accPath, "utf8");
-          const parsed = JSON.parse(raw) as { email?: unknown; label?: unknown };
-          if (
-            typeof parsed.email === "string" &&
-            canonicalizeGoogleEmailForMatch(parsed.email) === canonicalTarget &&
-            typeof parsed.label === "string" &&
-            parsed.label.trim()
-          ) {
-            friendlyLabel = parsed.label.trim();
-            break;
-          }
-        } catch {
-          // Skip unreadable entry.
-        }
-      }
-    } catch {
-      // Antigravitly accounts dir absent; fall back to email local-part.
-    }
-
-    const label = friendlyLabel || signedInEmail.split("@")[0] || signedInEmail;
-    return `${label} (${signedInEmail})`;
+    return signedInEmail;
   })();
 
   if (options?.emailOverride !== undefined || options?.paseoHomeOverride) {
@@ -3263,6 +3231,40 @@ export async function resolveHostAntigravityAccountLabel(options?: {
       if (hostAgyLabelInFlight === job) hostAgyLabelInFlight = null;
     });
   return hostAgyLabelInFlight;
+}
+
+/**
+ * Reads Antigravitly's saved accounts in the exact same order shown in Antigravitly Settings
+ * (`label.localeCompare`) and returns their lowercase email addresses.
+ */
+export async function resolveAntigravitlyAccountOrder(options?: {
+  paseoHomeOverride?: string;
+}): Promise<string[]> {
+  const paseoHome =
+    options?.paseoHomeOverride || process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+  const accountsDir = path.join(paseoHome, "plugin-data", "antigravitly", "accounts");
+  const loaded: Array<{ label: string; email: string }> = [];
+  try {
+    const entries = await readdir(accountsDir);
+    for (const dirName of entries) {
+      const accPath = path.join(accountsDir, dirName, "account.json");
+      try {
+        const raw = await readFile(accPath, "utf8");
+        const parsed = JSON.parse(raw) as { email?: unknown; label?: unknown };
+        if (typeof parsed.email !== "string" || !parsed.email.includes("@")) continue;
+        const email = parsed.email.trim().toLowerCase();
+        const label =
+          typeof parsed.label === "string" && parsed.label.trim() ? parsed.label.trim() : email;
+        loaded.push({ label, email });
+      } catch {
+        // Skip unreadable entry.
+      }
+    }
+  } catch {
+    return [];
+  }
+  loaded.sort((a, b) => a.label.localeCompare(b.label) || a.email.localeCompare(b.email));
+  return loaded.map((item) => item.email);
 }
 
 async function readAntigravitlyPluginAccountDefaults(): Promise<{

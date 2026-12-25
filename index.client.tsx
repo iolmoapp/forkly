@@ -12,6 +12,7 @@ import {
   mergeComposerAttachments,
   preseedLiveSelectedConfig,
   restoreAgentComposerState,
+  setAntigravitlyAccountOrder,
   setCachedCacheAwareness,
   setCachedContextState,
   setForklyIconUri,
@@ -69,12 +70,15 @@ export default function contribute(client: PluginClientContext) {
     })
     .catch(() => undefined);
 
-  // Preload Forkly's icon and host Antigravity account label ("name (email)") on boot.
+  // Preload Forkly's icon, host Antigravity email, and Antigravitly account order on boot.
   void client
     .rpc(getListingAssetsRpc, {})
     .then((assets) => {
       if (assets.iconUri) setForklyIconUri(assets.iconUri);
       if (assets.hostAgyAccountLabel) setHostAgyAccountLabel(assets.hostAgyAccountLabel);
+      if (assets.antigravitlyAccountOrder?.length) {
+        setAntigravitlyAccountOrder(assets.antigravitlyAccountOrder);
+      }
     })
     .catch(() => undefined);
 

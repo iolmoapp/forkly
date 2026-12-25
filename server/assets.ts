@@ -3,7 +3,10 @@ import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveHostAntigravityAccountLabel } from "./turn-metrics";
+import {
+  resolveAntigravitlyAccountOrder,
+  resolveHostAntigravityAccountLabel,
+} from "./turn-metrics";
 
 interface ListingAssetsPayload {
   iconUri: string | null;
@@ -12,6 +15,7 @@ interface ListingAssetsPayload {
   version: string;
   description: string;
   hostAgyAccountLabel: string | null;
+  antigravitlyAccountOrder: string[];
 }
 
 let cachedAssets: ListingAssetsPayload | null = null;
@@ -73,9 +77,12 @@ async function readPngDataUri(filePath: string): Promise<string | null> {
 }
 
 export async function getListingAssets(): Promise<ListingAssetsPayload> {
-  const hostAgyAccountLabel = await resolveHostAntigravityAccountLabel().catch(() => null);
+  const [hostAgyAccountLabel, antigravitlyAccountOrder] = await Promise.all([
+    resolveHostAntigravityAccountLabel().catch(() => null),
+    resolveAntigravitlyAccountOrder().catch(() => []),
+  ]);
   if (cachedAssets) {
-    return { ...cachedAssets, hostAgyAccountLabel };
+    return { ...cachedAssets, hostAgyAccountLabel, antigravitlyAccountOrder };
   }
 
   const root = await findPluginRoot();
@@ -84,10 +91,11 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.5.5",
+      version: "1.5.7",
       description:
         "Native chat forking, universal rewind & edit, pinned Context Start, warm-cache countdown & ROI guardrails, unified Context Window & quota, and Pi-style Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
       hostAgyAccountLabel,
+      antigravitlyAccountOrder,
     };
   }
 
@@ -179,6 +187,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
     version: pkg.version ?? "1.0.0",
     description: manifest.description ?? pkg.description ?? "",
     hostAgyAccountLabel,
+    antigravitlyAccountOrder,
   };
   return cachedAssets;
 }

@@ -368,5 +368,6 @@ export const getListingAssetsRpc = defineRpc({
     version: z.string(),
     description: z.string(),
     hostAgyAccountLabel: z.string().nullable().optional(),
+    antigravitlyAccountOrder: z.array(z.string()).optional(),
   }),
 });
