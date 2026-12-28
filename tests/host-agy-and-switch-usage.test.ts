@@ -9,6 +9,7 @@ import {
   extractEmailOnlyLabel,
   findUnlabeledHostAgyPropKind,
   formatHostAntigravityAccountLabel,
+  isSafeUsageWrapperTarget,
   patchHostAgyLabelInProps,
 } from "../shared/host-agy-usage.ts";
 
@@ -214,6 +215,43 @@ describe("Host Antigravity usage labeling, email-only normalization & Antigravit
     );
   });
 
+  it("never wraps ScrollView, FlatList, DraggableList, forwardRef, or ref-bearing elements inside Gesture Handler", () => {
+    const hostAgy = {
+      id: "antigravity:host",
+      sourceId: "antigravity",
+      sourceLabel: "Antigravity",
+      account: {},
+      report: { status: "available", windows: [] },
+    };
+    const agyInfo = {
+      id: "antigravitly-agy-accounts:info",
+      sourceId: "antigravitly-agy-accounts",
+      sourceLabel: "Antigravity",
+      account: { label: "info.adsvantedge@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+    const reports = [hostAgy, agyInfo];
+
+    // FlatList/DraggableList `data` and CellRenderer `item` are excluded.
+    assert.equal(findUnlabeledHostAgyPropKind({ data: reports, testID: "usage-list" }), null);
+    assert.equal(findUnlabeledHostAgyPropKind({ item: hostAgy, index: 0 }), null);
+
+    class FakeScrollView {}
+    (FakeScrollView.prototype as { isReactComponent?: object }).isReactComponent = {};
+    const FakeForwardRef = { $$typeof: Symbol.for("react.forward_ref"), render: () => null };
+    const FakeMemoFn = { $$typeof: Symbol.for("react.memo"), type: () => null };
+    const PlainUsageList = () => null;
+
+    assert.equal(isSafeUsageWrapperTarget(FakeScrollView, { reports }), false);
+    assert.equal(isSafeUsageWrapperTarget(FakeForwardRef, { reports }), false);
+    assert.equal(isSafeUsageWrapperTarget(PlainUsageList, { reports, ref: { current: null } }), false);
+    assert.equal(isSafeUsageWrapperTarget(PlainUsageList, { reports, onScroll: () => {} }), false);
+    assert.equal(isSafeUsageWrapperTarget(PlainUsageList, { reports, renderItem: () => null }), false);
+    assert.equal(isSafeUsageWrapperTarget(PlainUsageList, { reports, collapsable: false }), false);
+    assert.equal(isSafeUsageWrapperTarget(PlainUsageList, { serverId: "srv_1", reports }), true);
+    assert.equal(isSafeUsageWrapperTarget(FakeMemoFn, { serverId: "srv_1", entry: hostAgy }), true);
+  });
+
   it("validates selectedProvider on getContextWindowDataRpc and hostAgyAccountLabel/antigravitlyAccountOrder on getListingAssetsRpc", () => {
     const parsedInput = getContextWindowDataRpc.input.parse({
       agentId: "agent-123",
@@ -227,7 +265,7 @@ describe("Host Antigravity usage labeling, email-only normalization & Antigravit
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.5.7",
+      version: "1.5.8",
       description: "Forkly",
       hostAgyAccountLabel: "iolmoapp@gmail.com",
       antigravitlyAccountOrder: [

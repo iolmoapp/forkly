@@ -1,5 +1,12 @@
+import { readlink } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import {
+  extractAgyAccountIdFromSessionLink,
+  resolveAgentAccountIds,
+} from "../shared/antigravitly-account";
 import { doesSessionIdChangeInvalidateCache } from "../shared/cacheAwareness";
 import {
   isSupportedProvider,
@@ -2341,34 +2348,47 @@ export async function getTurnMetrics(
   return { turns };
 }
 
-function resolveAgentAccountMeta(
+async function detectLiveAgySessionAccountId(
+  agent: Pick<AuthoritativeAgentLike, "id" | "provider" | "status">,
+): Promise<string | null> {
+  if (agent.provider !== "antigravity") return null;
+  if (agent.status !== "running" && agent.status !== "idle") return null;
+  const paseoHome = process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+  const safeAgentId = agent.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const cliLink = path.join(
+    paseoHome,
+    "plugin-data",
+    "antigravitly",
+    "agy-sessions",
+    safeAgentId,
+    "gemini",
+    "antigravity-cli",
+  );
+  try {
+    const target = await readlink(cliLink);
+    return extractAgyAccountIdFromSessionLink(target);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveAgentAccountMeta(
   agent: AuthoritativeAgentLike,
   providerOverride?: string | null,
-): {
-  configuredAccountId: string | null;
-  activeAccountId: string | null;
-} {
-  const meta = agent.metadata ?? {};
-  const readStr = (val: unknown): string | null =>
-    typeof val === "string" && val.trim() ? val.trim() : null;
+) {
   const effectiveProvider = providerOverride?.trim() || agent.provider;
-  const sameAsAgentProvider = effectiveProvider === agent.provider;
-
-  const configuredAccountId =
+  const liveDetectedAgyAccountId =
     effectiveProvider === "antigravity"
-      ? readStr(meta["antigravitly.agyAccountId"])
-      : effectiveProvider === "antigravitly" ||
-          effectiveProvider === "pi" ||
-          effectiveProvider === "opencode" ||
-          effectiveProvider === "codex"
-        ? readStr(meta["antigravitly.webAccountId"]) ??
-          (sameAsAgentProvider ? readStr(agent.options?.accountId) : null)
-        : null;
-  const lastTurnAccountId = readStr(meta["antigravitly.lastTurnAccountId"]);
-  return {
-    configuredAccountId,
-    activeAccountId: lastTurnAccountId ?? configuredAccountId,
-  };
+      ? await detectLiveAgySessionAccountId(agent)
+      : null;
+  return resolveAgentAccountIds({
+    agentProvider: agent.provider,
+    effectiveProvider,
+    metadata: agent.metadata,
+    optionAccountId:
+      typeof agent.options?.accountId === "string" ? agent.options.accountId : null,
+    liveDetectedAgyAccountId,
+  });
 }
 
 export async function getContextWindowData(
@@ -2387,14 +2407,14 @@ export async function getContextWindowData(
     typeof selectedProvider === "string" && selectedProvider.trim() ? selectedProvider.trim() : null;
   const effectiveProvider = trimmedSelectedProvider ?? agent.provider;
   const isStagedSwitch = Boolean(trimmedSelectedProvider && trimmedSelectedProvider !== agent.provider);
-  const { configuredAccountId } = resolveAgentAccountMeta(agent, effectiveProvider);
+  const { quotaAccountId } = await resolveAgentAccountMeta(agent, effectiveProvider);
   const effectiveModel =
     (typeof selectedModel === "string" && selectedModel.trim() ? selectedModel.trim() : null) ??
     (!isStagedSwitch ? (agent.model ?? agent.runtimeInfo?.model ?? null) : null);
   const effectiveAccountId =
     (typeof selectedAccountId === "string" && selectedAccountId.trim()
       ? selectedAccountId.trim()
-      : null) ?? configuredAccountId;
+      : null) ?? quotaAccountId;
   return collectAgentContextWindowData({
     agentId,
     provider: agent.provider,
@@ -2453,7 +2473,7 @@ export async function getCacheAwareness(
       ? Date.parse(setupCompletedIso)
       : Number.NaN;
 
-  const { configuredAccountId, activeAccountId } = resolveAgentAccountMeta(agent);
+  const { configuredAccountId, activeAccountId } = await resolveAgentAccountMeta(agent);
 
   return collectAgentCacheAwarenessSnapshot({
     agentId,

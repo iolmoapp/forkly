@@ -91,7 +91,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.5.7",
+      version: "1.5.8",
       description:
         "Native chat forking, universal rewind & edit, pinned Context Start, warm-cache countdown & ROI guardrails, unified Context Window & quota, and Pi-style Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
       hostAgyAccountLabel,

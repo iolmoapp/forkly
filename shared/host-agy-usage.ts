@@ -51,18 +51,73 @@ export function formatHostAntigravityAccountLabel(
 const SINGLE_REPORT_KEYS = [
   "report",
   "entry",
-  "item",
   "usage",
   "usageReport",
   "usageEntry",
   "reportEntry",
   "card",
-  "data",
   "row",
   "record",
 ] as const;
 
-const ARRAY_REPORT_KEYS = ["reports", "entries", "items", "rows", "cards", "data"] as const;
+const ARRAY_REPORT_KEYS = ["reports", "entries", "rows", "cards"] as const;
+
+const REACT_MEMO_TYPE = Symbol.for("react.memo");
+const REACT_FORWARD_REF_TYPE = Symbol.for("react.forward_ref");
+
+const UNSAFE_LIST_SCROLL_GESTURE_PROPS = [
+  "renderItem",
+  "renderScrollComponent",
+  "getItem",
+  "getItemCount",
+  "keyExtractor",
+  "CellRendererComponent",
+  "onScroll",
+  "onContentSizeChange",
+  "onLayout",
+  "onGestureHandlerEvent",
+  "onGestureHandlerStateChange",
+  "collapsable",
+  "scrollEnabled",
+  "showsVerticalScrollIndicator",
+  "showsHorizontalScrollIndicator",
+  "contentContainerStyle",
+  "keyboardShouldPersistTaps",
+  "viewabilityConfig",
+  "nestedScrollEnabled",
+] as const;
+
+function isPlainFunctionComponent(type: unknown): boolean {
+  if (typeof type !== "function") return false;
+  const proto = (type as { prototype?: { isReactComponent?: unknown } }).prototype;
+  return !(proto && proto.isReactComponent);
+}
+
+/**
+ * Only allow wrapping plain function components (or React.memo of one) without refs or
+ * ScrollView/FlatList/GestureHandler props so native mobile GestureHandler ref attachment
+ * (e.g. NativeViewGestureHandler wrapping RN.ScrollView in UsageList's DraggableList) is untouched.
+ */
+export function isSafeUsageWrapperTarget(
+  type: unknown,
+  props: Record<string, unknown>,
+): boolean {
+  if ("ref" in props && props.ref != null) return false;
+  for (const key of UNSAFE_LIST_SCROLL_GESTURE_PROPS) {
+    if (key in props) return false;
+  }
+  if (typeof type === "function") {
+    return isPlainFunctionComponent(type);
+  }
+  if (typeof type === "object" && type !== null) {
+    const tagged = type as { $$typeof?: unknown; type?: unknown };
+    if (tagged.$$typeof === REACT_FORWARD_REF_TYPE) return false;
+    if (tagged.$$typeof === REACT_MEMO_TYPE) {
+      return isPlainFunctionComponent(tagged.type);
+    }
+  }
+  return false;
+}
 
 const ANTIGRAVITY_SOURCE_IDS = new Set(["antigravity", "antigravitly-agy-accounts"]);
 const GEMINI_SOURCE_ID = "antigravitly-gemini-web";

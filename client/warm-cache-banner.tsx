@@ -10,6 +10,16 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import {
+  AGY_ACCOUNT_META_KEY,
+  LAST_TURN_ACCOUNT_META_KEY,
+  LAST_TURN_AGY_ACCOUNT_META_KEY,
+  LAST_TURN_WEB_ACCOUNT_META_KEY,
+  resolveAgentAccountIds,
+  RUNNING_AGY_ACCOUNT_META_KEY,
+  RUNNING_WEB_ACCOUNT_META_KEY,
+  WEB_ACCOUNT_META_KEY,
+} from "../shared/antigravitly-account";
+import {
   DEFAULT_FORKLY_SETTINGS,
   evaluateWarmCacheSnapshot,
   forklySettings,
@@ -74,12 +84,16 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
   const composerThinking = liveComposer?.agent.thinking ?? undefined;
   const composerOptions = liveComposer?.agent.options;
   const composerMetaAgyId =
-    typeof liveComposer?.agent.metadata?.["antigravitly.agyAccountId"] === "string"
-      ? (liveComposer.agent.metadata["antigravitly.agyAccountId"] as string).trim()
+    typeof liveComposer?.agent.metadata?.[AGY_ACCOUNT_META_KEY] === "string"
+      ? (liveComposer.agent.metadata[AGY_ACCOUNT_META_KEY] as string).trim()
       : "";
   const composerMetaWebId =
-    typeof liveComposer?.agent.metadata?.["antigravitly.webAccountId"] === "string"
-      ? (liveComposer.agent.metadata["antigravitly.webAccountId"] as string).trim()
+    typeof liveComposer?.agent.metadata?.[WEB_ACCOUNT_META_KEY] === "string"
+      ? (liveComposer.agent.metadata[WEB_ACCOUNT_META_KEY] as string).trim()
+      : "";
+  const composerOptionAccountId =
+    typeof liveComposer?.agent.options?.accountId === "string"
+      ? (liveComposer.agent.options.accountId as string).trim()
       : "";
 
   useEffect(() => {
@@ -93,65 +107,83 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     });
   }, [agentId, composerProvider, composerModel, composerMode, composerThinking, composerOptions]);
 
-  // Bridge live Antigravity / Gemini account selection metadata to Forkly's composer countdown
-  // and Context Window popover (storing both agyAccountId and webAccountId so staged switches
-  // between Antigravity and Gemini immediately resolve the right account).
+  // Bridge live Antigravity / Gemini account selection, running, and latest-used metadata
+  // to Forkly's composer countdown and Context Window popover.
   const liveAccountSig = useAgent(agentId, (agent) => {
     const meta = agent.metadata ?? {};
-    const agyId =
-      typeof meta["antigravitly.agyAccountId"] === "string"
-        ? meta["antigravitly.agyAccountId"].trim()
-        : "";
-    const webId =
-      typeof meta["antigravitly.webAccountId"] === "string"
-        ? meta["antigravitly.webAccountId"].trim()
-        : "";
-    const selected =
-      agent.provider === "antigravity"
-        ? agyId
-        : agent.provider === "antigravitly" ||
-            agent.provider === "pi" ||
-            agent.provider === "opencode" ||
-            agent.provider === "codex"
-          ? webId
-          : "";
-    const lastTurn =
-      typeof meta["antigravitly.lastTurnAccountId"] === "string"
-        ? meta["antigravitly.lastTurnAccountId"].trim()
-        : "";
+    const read = (key: string) =>
+      typeof meta[key] === "string" ? (meta[key] as string).trim() : "";
+    const agyId = read(AGY_ACCOUNT_META_KEY);
+    const webId = read(WEB_ACCOUNT_META_KEY);
+    const runAgyId = read(RUNNING_AGY_ACCOUNT_META_KEY);
+    const runWebId = read(RUNNING_WEB_ACCOUNT_META_KEY);
+    const lastAgyId = read(LAST_TURN_AGY_ACCOUNT_META_KEY);
+    const lastWebId = read(LAST_TURN_WEB_ACCOUNT_META_KEY);
+    const lastTurn = read(LAST_TURN_ACCOUNT_META_KEY);
     const prov = typeof agent.provider === "string" ? agent.provider.trim() : "";
     const model = typeof agent.model === "string" ? agent.model.trim() : "";
     const running = agent.status === "running" ? "1" : "0";
-    return `${selected}|${lastTurn}|${prov}|${model}|${running}|${agyId}|${webId}`;
+    return [
+      agyId,
+      webId,
+      runAgyId,
+      runWebId,
+      lastAgyId,
+      lastWebId,
+      lastTurn,
+      prov,
+      model,
+      running,
+    ].join("|");
   });
 
   useEffect(() => {
     if (!agentId || liveAccountSig === null) return;
-    const [selected = "", lastTurn = "", prov = "", model = "", running = "0", agyId = "", webId = ""] =
-      liveAccountSig.split("|");
-    const mergedAgyId = composerMetaAgyId || agyId;
-    const mergedWebId = composerMetaWebId || webId;
+    const [
+      agyId = "",
+      webId = "",
+      runAgyId = "",
+      runWebId = "",
+      lastAgyId = "",
+      lastWebId = "",
+      lastTurn = "",
+      prov = "",
+      model = "",
+      running = "0",
+    ] = liveAccountSig.split("|");
     const effectiveProv = composerProvider || prov;
-    const mergedSelected =
-      effectiveProv === "antigravity"
-        ? mergedAgyId
-        : effectiveProv === "antigravitly" ||
-            effectiveProv === "pi" ||
-            effectiveProv === "opencode" ||
-            effectiveProv === "codex"
-          ? mergedWebId
-          : selected;
+    const resolved = resolveAgentAccountIds({
+      agentProvider: prov,
+      effectiveProvider: effectiveProv,
+      metadata: {
+        [AGY_ACCOUNT_META_KEY]: composerMetaAgyId || agyId,
+        [WEB_ACCOUNT_META_KEY]: composerMetaWebId || webId,
+        [RUNNING_AGY_ACCOUNT_META_KEY]: runAgyId,
+        [RUNNING_WEB_ACCOUNT_META_KEY]: runWebId,
+        [LAST_TURN_AGY_ACCOUNT_META_KEY]: lastAgyId,
+        [LAST_TURN_WEB_ACCOUNT_META_KEY]: lastWebId,
+        [LAST_TURN_ACCOUNT_META_KEY]: lastTurn,
+      },
+      optionAccountId: composerOptionAccountId || null,
+    });
     setLiveAgentAccounts(
       agentId,
-      mergedSelected || null,
-      lastTurn || null,
+      resolved.quotaAccountId,
+      resolved.lastTurnAccountId,
       prov || null,
       model || null,
-      mergedAgyId || null,
-      mergedWebId || null,
+      resolved.agyAccountId,
+      resolved.webAccountId,
     );
     syncAgentRunSource(agentId, "footer", running === "1");
-  }, [agentId, liveAccountSig, composerProvider, composerMetaAgyId, composerMetaWebId]);
+  }, [
+    agentId,
+    liveAccountSig,
+    composerProvider,
+    composerMetaAgyId,
+    composerMetaWebId,
+    composerOptionAccountId,
+  ]);
 
   useEffect(
     () => () => {
@@ -385,48 +417,58 @@ export function ForklyWarmCacheTailTag(props: {
   const settings = useLiveForklySettings();
   const fetchCacheAwareness = useRpc(getCacheAwarenessRpc);
 
-  // Bridge live Antigravity / Gemini account selection metadata to Forkly's composer countdown
+  // Bridge live Antigravity / Gemini account selection, running, and latest-used metadata
   // so switching accounts invalidates (or restores) the warm-cache timer immediately.
   const liveAccountSig = useAgent(agentId, (agent) => {
     const meta = agent.metadata ?? {};
-    const agyId =
-      typeof meta["antigravitly.agyAccountId"] === "string"
-        ? meta["antigravitly.agyAccountId"].trim()
-        : "";
-    const webId =
-      typeof meta["antigravitly.webAccountId"] === "string"
-        ? meta["antigravitly.webAccountId"].trim()
-        : "";
-    const selected =
-      agent.provider === "antigravity"
-        ? agyId
-        : agent.provider === "antigravitly" ||
-            agent.provider === "pi" ||
-            agent.provider === "opencode" ||
-            agent.provider === "codex"
-          ? webId
-          : "";
-    const lastTurn =
-      typeof meta["antigravitly.lastTurnAccountId"] === "string"
-        ? meta["antigravitly.lastTurnAccountId"].trim()
-        : "";
+    const read = (key: string) =>
+      typeof meta[key] === "string" ? (meta[key] as string).trim() : "";
+    const agyId = read(AGY_ACCOUNT_META_KEY);
+    const webId = read(WEB_ACCOUNT_META_KEY);
+    const runAgyId = read(RUNNING_AGY_ACCOUNT_META_KEY);
+    const runWebId = read(RUNNING_WEB_ACCOUNT_META_KEY);
+    const lastAgyId = read(LAST_TURN_AGY_ACCOUNT_META_KEY);
+    const lastWebId = read(LAST_TURN_WEB_ACCOUNT_META_KEY);
+    const lastTurn = read(LAST_TURN_ACCOUNT_META_KEY);
     const prov = typeof agent.provider === "string" ? agent.provider.trim() : "";
     const model = typeof agent.model === "string" ? agent.model.trim() : "";
-    return `${selected}|${lastTurn}|${prov}|${model}|${agyId}|${webId}`;
+    return [agyId, webId, runAgyId, runWebId, lastAgyId, lastWebId, lastTurn, prov, model].join("|");
   });
 
   useEffect(() => {
     if (!agentId || liveAccountSig === null) return;
-    const [selected = "", lastTurn = "", prov = "", model = "", agyId = "", webId = ""] =
-      liveAccountSig.split("|");
+    const [
+      agyId = "",
+      webId = "",
+      runAgyId = "",
+      runWebId = "",
+      lastAgyId = "",
+      lastWebId = "",
+      lastTurn = "",
+      prov = "",
+      model = "",
+    ] = liveAccountSig.split("|");
+    const resolved = resolveAgentAccountIds({
+      agentProvider: prov,
+      effectiveProvider: prov,
+      metadata: {
+        [AGY_ACCOUNT_META_KEY]: agyId,
+        [WEB_ACCOUNT_META_KEY]: webId,
+        [RUNNING_AGY_ACCOUNT_META_KEY]: runAgyId,
+        [RUNNING_WEB_ACCOUNT_META_KEY]: runWebId,
+        [LAST_TURN_AGY_ACCOUNT_META_KEY]: lastAgyId,
+        [LAST_TURN_WEB_ACCOUNT_META_KEY]: lastWebId,
+        [LAST_TURN_ACCOUNT_META_KEY]: lastTurn,
+      },
+    });
     setLiveAgentAccounts(
       agentId,
-      selected || null,
-      lastTurn || null,
+      resolved.quotaAccountId,
+      resolved.lastTurnAccountId,
       prov || null,
       model || null,
-      agyId || null,
-      webId || null,
+      resolved.agyAccountId,
+      resolved.webAccountId,
     );
   }, [agentId, liveAccountSig]);
 

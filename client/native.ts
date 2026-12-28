@@ -31,6 +31,7 @@ import {
 export { buildComposerAttachments, mergeComposerAttachments };
 import {
   findUnlabeledHostAgyPropKind,
+  isSafeUsageWrapperTarget,
   patchHostAgyLabelInProps,
 } from "../shared/host-agy-usage";
 export { patchHostAgyLabelInProps };
@@ -170,6 +171,8 @@ interface RegisteredForkHandler {
 interface PatchedRuntimeState {
   origJsx: JsxFn;
   origJsxs: JsxFn;
+  wrappedJsx?: JsxFn;
+  wrappedJsxs?: JsxFn;
   handlers: Set<RegisteredForkHandler>;
 }
 
@@ -1516,7 +1519,7 @@ function isForklyLocalPluginTileProps(props: Record<string, unknown>): boolean {
 }
 
 function createForklyRuntimeComponents(state: PatchedRuntimeState) {
-  const { origJsx } = state;
+  const { origJsx, origJsxs } = state;
 
   function ForklyAgentProvider(props: {
     agentId: string;
@@ -3011,14 +3014,25 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
   }
 
   function ForklyHostAgyUsageLabelWrapper(rawProps: Record<string, unknown>) {
-    const { __forklyOrigType: OrigType, ...props } = rawProps;
+    const {
+      __forklyOrigType: OrigType,
+      __forklyProps: storedProps,
+      ...clonedProps
+    } = rawProps;
+    const baseProps = (storedProps ?? clonedProps) as Record<string, unknown>;
+    const mergedProps =
+      storedProps && Object.keys(clonedProps).length > 0
+        ? { ...baseProps, ...clonedProps }
+        : baseProps;
     const meta = useSyncExternalStore(
       subscribeHostAgyLabel,
       getHostAgyUsageMetaSnapshot,
       getHostAgyUsageMetaSnapshot,
     );
-    const patched = patchHostAgyLabelInProps(props, meta.label, meta.accountOrder);
-    return origJsx(OrigType, patched);
+    const patched = patchHostAgyLabelInProps(mergedProps, meta.label, meta.accountOrder);
+    return Array.isArray(patched.children)
+      ? origJsxs(OrigType, patched)
+      : origJsx(OrigType, patched);
   }
 
   return {
@@ -3442,15 +3456,15 @@ export function installNativeReactOverrides(
             );
           }
 
-          // 8. Label Paseo's built-in host Antigravity usage card with "name (email)" in Sidebar / Settings Usage.
+          // 8. Label Paseo's built-in host Antigravity usage card with email-only label in Sidebar / Settings Usage.
           if (
             type !== ForklyHostAgyUsageLabelWrapper &&
-            (typeof type === "function" || (typeof type === "object" && type !== null)) &&
+            isSafeUsageWrapperTarget(type, props) &&
             findUnlabeledHostAgyPropKind(props) !== null
           ) {
             return origJsx(
               ForklyHostAgyUsageLabelWrapper,
-              { ...props, __forklyOrigType: type },
+              { __forklyOrigType: type, __forklyProps: props },
               resolvedKey,
             );
           }
@@ -3458,9 +3472,14 @@ export function installNativeReactOverrides(
         return orig(type, props, key);
       };
 
+    const wrappedJsx = wrapCall(origJsx);
+    const wrappedJsxs = wrapCall(origJsxs);
+    state.wrappedJsx = wrappedJsx;
+    state.wrappedJsxs = wrappedJsxs;
+
     try {
-      runtime.jsx = wrapCall(origJsx);
-      runtime.jsxs = wrapCall(origJsxs);
+      runtime.jsx = wrappedJsx;
+      runtime.jsxs = wrappedJsxs;
       runtime[PATCH_STATE_KEY] = state;
     } catch {
       runtime.jsx = origJsx;
@@ -3473,8 +3492,12 @@ export function installNativeReactOverrides(
   return () => {
     state!.handlers.delete(options);
     if (state!.handlers.size === 0 && runtime[PATCH_STATE_KEY] === state) {
-      runtime.jsx = state!.origJsx;
-      runtime.jsxs = state!.origJsxs;
+      if (runtime.jsx === state!.wrappedJsx) {
+        runtime.jsx = state!.origJsx;
+      }
+      if (runtime.jsxs === state!.wrappedJsxs) {
+        runtime.jsxs = state!.origJsxs;
+      }
       delete runtime[PATCH_STATE_KEY];
     }
   };
