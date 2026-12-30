@@ -55,6 +55,9 @@ import {
 } from "../shared/turn-metrics";
 import { ForklyComposerCacheCountdown } from "./cache-countdown";
 import {
+  installForklyChatNav,
+} from "./chat-nav";
+import {
   ForklyColdDraftContextMeter,
   ForklyFallbackUsageSection,
   useLivePluginTheme,
@@ -3489,7 +3492,9 @@ export function installNativeReactOverrides(
   }
 
   state.handlers.add(options);
+  const stopChatNav = installForklyChatNav();
   return () => {
+    stopChatNav();
     state!.handlers.delete(options);
     if (state!.handlers.size === 0 && runtime[PATCH_STATE_KEY] === state) {
       if (runtime.jsx === state!.wrappedJsx) {

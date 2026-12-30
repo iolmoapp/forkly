@@ -17,6 +17,12 @@ import {
   type UsageWindowCard,
 } from "../shared/contracts";
 import {
+  computeStagedCutUsedTokens,
+  estimateBaseOverheadTokens,
+  estimateTextTokens,
+  estimateTimelineConversationTokens,
+} from "../shared/context-window-estimate";
+import {
   buildPiTurnMetrics,
   cacheHitTone,
   computeCacheHitPercent,
@@ -2058,6 +2064,7 @@ export async function readNativeSegmentSplitTurns(params: {
         if (elapsedMs === null && Number.isFinite(startedAtMs) && Number.isFinite(endedAtMs) && endedAtMs >= startedAtMs) {
           elapsedMs = endedAtMs - startedAtMs;
         }
+        const hasRealInputTokens = inputTokens > 0;
         const approxContextTokens = Math.max(1, Math.ceil(runningContextChars / 4));
         if (inputTokens <= 0) inputTokens = approxContextTokens;
         if (outputTokens <= 0 && turnOutChars > 0) outputTokens = Math.max(1, Math.ceil(turnOutChars / 4));
@@ -2071,8 +2078,8 @@ export async function readNativeSegmentSplitTurns(params: {
           hasOutput,
           configuredModel: parsed.modelId ?? null,
           sessionProvider: "antigravitly",
-          lastStepContextTokens: approxContextTokens,
-          firstStepPromptTokens: inputTokens,
+          lastStepContextTokens: hasRealInputTokens ? inputTokens + outputTokens : approxContextTokens,
+          firstStepPromptTokens: hasRealInputTokens ? inputTokens : null,
           modelContextWindow: 1_000_000,
           data: {
             model: modelLabel,
@@ -2100,7 +2107,33 @@ export async function readNativeSegmentSplitTurns(params: {
   }
 
   if (provider === "antigravity") {
-    const dbPath = path.join(homedir(), ".gemini", "antigravity-cli", "conversations", `${rawSessionId}.db`);
+    const paseoHome = process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+    const candidates = [
+      path.join(homedir(), ".gemini", "antigravity-cli", "conversations", `${rawSessionId}.db`),
+      path.join(
+        paseoHome,
+        "plugin-data",
+        "skillsly",
+        "sessions",
+        agentId,
+        "gemini",
+        "antigravity-cli",
+        "conversations",
+        `${rawSessionId}.db`,
+      ),
+      path.join(
+        paseoHome,
+        "plugin-data",
+        "antigravitly",
+        "agy-sessions",
+        agentId,
+        "gemini",
+        "antigravity-cli",
+        "conversations",
+        `${rawSessionId}.db`,
+      ),
+    ];
+    const dbPath = candidates.find((p) => existsSync(p)) ?? candidates[0]!;
     const live = readAntigravityDbTurns(dbPath);
     const backup = backupFile ? readAntigravityDbTurns(backupFile) : [];
     return { merged: mergeWithBackup(live, backup), live, backup };
@@ -3705,38 +3738,12 @@ function buildOpenCodeSessionMetrics(params: {
   return rows;
 }
 
-function estimateBaseOverheadTokens(
-  turns: readonly NativeTurnStats[],
-  fullUsedTokens: number | null,
-): number {
-  const firstTurn = turns.find(
-    (t) => typeof t.firstStepPromptTokens === "number" && t.firstStepPromptTokens > 0,
-  );
-  if (firstTurn?.firstStepPromptTokens) {
-    const userApprox = Math.ceil((firstTurn.userText?.length ?? 0) / 4);
-    const measured = firstTurn.firstStepPromptTokens - userApprox;
-    if (measured >= 500 && measured <= 35_000) {
-      return measured;
-    }
-  }
-  if (typeof fullUsedTokens === "number" && fullUsedTokens > 0) {
-    return Math.min(8_000, Math.max(500, Math.round(fullUsedTokens * 0.4)));
-  }
-  return 4_000;
-}
-
-function estimateTimelineChars(entries: readonly ContextTimelineEntry[]): number {
-  let chars = 0;
-  for (const e of entries) {
-    if (e.rejected) continue;
-    if (e.item.type === "user_message" || e.item.type === "assistant_message") {
-      chars += (e.item.text ?? "").length;
-    } else if (e.item.type === "tool_call") {
-      chars += 64;
-    }
-  }
-  return chars;
-}
+export {
+  computeStagedCutUsedTokens,
+  estimateBaseOverheadTokens,
+  estimateTextTokens,
+  estimateTimelineConversationTokens,
+};
 
 export async function collectAgentContextWindowData(params: {
   agentId: string;
@@ -3898,7 +3905,18 @@ export async function collectAgentContextWindowData(params: {
   const appliedAnchorKey = ctxRecord?.appliedAnchorKey ?? null;
   const needsSync = computeNeedsSync(ctxRecord);
   const anchorActive = selectedAnchor !== null;
-  const baseOverheadTokens = estimateBaseOverheadTokens(split.merged, fullUsedTokens);
+  const originalFirstTurn = split.backup[0] ?? split.merged[0];
+  const previousAppliedPromptChars =
+    split.backup.length === 0 && appliedAnchorKey && ctxRecord?.baseContextPrompt
+      ? ctxRecord.baseContextPrompt.length
+      : 0;
+  const baseOverheadTokens = estimateBaseOverheadTokens({
+    originalFirstTurn,
+    entries,
+    fullUsedTokens,
+    maxTokens,
+    previousAppliedPromptChars,
+  });
 
   const isBrandNewFreshAgent = timelineTurns.length === 0 && fullUsedTokens === null && maxTokens !== null;
 
@@ -3930,22 +3948,16 @@ export async function collectAgentContextWindowData(params: {
         anchor: selectedAnchor,
         agent: { title, cwd },
       });
-      const slicedPromptTokens = Math.max(1, Math.ceil(prompt.length / 4));
-      let adjustedUsed = baseOverheadTokens + slicedPromptTokens;
-
-      if (!appliedAnchorKey && fullUsedTokens !== null && fullUsedTokens > 0) {
-        if (adjustedUsed >= fullUsedTokens && startIndex > Math.max(0, firstUserIndex)) {
-          const fullChars = Math.max(1, estimateTimelineChars(entries));
-          const slicedChars = estimateTimelineChars(entries.slice(startIndex));
-          const ratio = Math.max(0.05, Math.min(0.95, slicedChars / fullChars));
-          const scaled = Math.round(
-            baseOverheadTokens + Math.max(0, fullUsedTokens - baseOverheadTokens) * ratio,
-          );
-          adjustedUsed = Math.min(fullUsedTokens - 1, Math.max(slicedPromptTokens, scaled));
-        } else {
-          adjustedUsed = Math.min(adjustedUsed, fullUsedTokens);
-        }
-      }
+      const slicedPromptTokens = Math.max(1, estimateTextTokens(prompt));
+      const adjustedUsed = computeStagedCutUsedTokens({
+        baseOverheadTokens,
+        slicedPromptTokens,
+        fullUsedTokens,
+        appliedAnchorKey,
+        entries,
+        startIndex,
+        firstUserIndex,
+      });
 
       // Compute token totals for turns at/after the selected anchor.
       const anchorEntry = entries[startIndex];
@@ -4011,7 +4023,7 @@ export async function collectAgentContextWindowData(params: {
         costUsd: totalCostUsd,
       });
     } else {
-      const basePromptTokens = Math.max(1, Math.ceil(ctxRecord.baseContextPrompt.length / 4));
+      const basePromptTokens = Math.max(1, estimateTextTokens(ctxRecord.baseContextPrompt));
       usedTokens = baseOverheadTokens + basePromptTokens;
       totalCostUsd = null;
       sessionMetrics = buildOpenCodeSessionMetrics({
@@ -4028,7 +4040,7 @@ export async function collectAgentContextWindowData(params: {
       anchor: null,
       agent: { title, cwd },
     });
-    const fullPromptTokens = Math.max(1, Math.ceil(prompt.length / 4));
+    const fullPromptTokens = Math.max(1, estimateTextTokens(prompt));
     usedTokens = baseOverheadTokens + fullPromptTokens;
     totalCostUsd = mergedSummary.costUsd > 0 ? mergedSummary.costUsd : null;
     sessionMetrics = buildOpenCodeSessionMetrics({

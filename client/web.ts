@@ -5,6 +5,15 @@ import { isSupportedProvider } from "../shared/contracts";
 
 interface DomElementLike {
   closest?(selector: string): DomElementLike | null;
+  querySelector?(selector: string): DomElementLike | null;
+  querySelectorAll?(selector: string): Iterable<DomElementLike>;
+  getBoundingClientRect?(): { top: number; bottom: number; height: number; width: number };
+  addEventListener?(type: string, fn: () => void, options?: { passive?: boolean }): void;
+  removeEventListener?(type: string, fn: () => void): void;
+  scrollTop?: number;
+  scrollHeight?: number;
+  clientHeight?: number;
+  firstElementChild?: DomElementLike | null;
   dataset: Record<string, string | undefined>;
   style: { opacity?: string; pointerEvents?: string };
   [key: string]: unknown;
@@ -273,4 +282,151 @@ export function installNativeForkOverride({
     document.removeEventListener("click", handleClick, true);
     document.removeEventListener("keydown", handleKeyDown, true);
   };
+}
+
+// ---------- Chat timeline scroll helpers (Web / Electron only; safe no-ops on native) ----------
+
+export interface WebScrollMetrics {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  canScroll: boolean;
+  isNearBottom: boolean;
+}
+
+export interface WebMountedRowInfo {
+  messageId: string;
+  relTop: number;
+  height: number;
+}
+
+interface GlobalWebScrollApi {
+  ResizeObserver?: new (cb: () => void) => {
+    observe(target: unknown): void;
+    disconnect(): void;
+  };
+  requestAnimationFrame?: (cb: () => void) => number;
+  cancelAnimationFrame?: (id: number) => void;
+  CSS?: { escape?: (s: string) => string };
+}
+
+function escapeAttrValue(value: string): string {
+  const esc = (globalThis as unknown as GlobalWebScrollApi).CSS?.escape;
+  if (typeof esc === "function") return esc(value);
+  return value.replace(/["\\]/g, "\\$&");
+}
+
+export function readWebScrollMetrics(el: unknown): WebScrollMetrics | null {
+  if (Platform.OS !== "web" || !el || typeof el !== "object") return null;
+  const dom = el as DomElementLike;
+  const scrollTop = typeof dom.scrollTop === "number" ? dom.scrollTop : 0;
+  const scrollHeight = typeof dom.scrollHeight === "number" ? dom.scrollHeight : 0;
+  const clientHeight = typeof dom.clientHeight === "number" ? dom.clientHeight : 0;
+  const canScroll = scrollHeight > clientHeight + 24;
+  const distanceFromBottom = Math.max(0, scrollHeight - (scrollTop + clientHeight));
+  return {
+    scrollTop,
+    scrollHeight,
+    clientHeight,
+    canScroll,
+    isNearBottom: distanceFromBottom <= 40,
+  };
+}
+
+export function observeWebScrollContainer(
+  el: unknown,
+  onChange: (metrics: WebScrollMetrics) => void,
+): () => void {
+  if (Platform.OS !== "web" || !el || typeof el !== "object") return () => undefined;
+  const dom = el as DomElementLike;
+  const notify = () => {
+    const m = readWebScrollMetrics(dom);
+    if (m) onChange(m);
+  };
+  notify();
+  dom.addEventListener?.("scroll", notify, { passive: true });
+  const RO = (globalThis as unknown as GlobalWebScrollApi).ResizeObserver;
+  const observer = typeof RO === "function" ? new RO(notify) : null;
+  if (observer) {
+    observer.observe(dom);
+    if (dom.firstElementChild) observer.observe(dom.firstElementChild);
+  }
+  return () => {
+    dom.removeEventListener?.("scroll", notify);
+    observer?.disconnect();
+  };
+}
+
+export function readWebMountedRows(el: unknown): WebMountedRowInfo[] {
+  if (Platform.OS !== "web" || !el || typeof el !== "object") return [];
+  const dom = el as DomElementLike;
+  const containerRect = dom.getBoundingClientRect?.();
+  if (!containerRect || containerRect.height <= 0) return [];
+  const nodes = dom.querySelectorAll?.("[data-message-id]");
+  if (!nodes) return [];
+  const out: WebMountedRowInfo[] = [];
+  for (const node of nodes) {
+    const id = node.dataset?.messageId;
+    if (!id) continue;
+    const rect = node.getBoundingClientRect?.();
+    if (!rect || rect.height <= 0) continue;
+    out.push({
+      messageId: id,
+      relTop: rect.top - containerRect.top,
+      height: rect.height,
+    });
+  }
+  return out;
+}
+
+export function alignWebElementMessageCenter(el: unknown, messageId: string): boolean {
+  if (Platform.OS !== "web" || !el || typeof el !== "object") return false;
+  const dom = el as DomElementLike;
+  const containerRect = dom.getBoundingClientRect?.();
+  if (!containerRect || containerRect.height <= 0) return false;
+  const target = dom.querySelector?.(`[data-message-id="${escapeAttrValue(messageId)}"]`);
+  if (!target) return false;
+  const rect = target.getBoundingClientRect?.();
+  if (!rect || rect.height <= 0) return false;
+  // Center normal messages in the middle of the viewport; keep tall messages starting near middle-upper.
+  const desiredTop =
+    rect.height > containerRect.height * 0.6
+      ? containerRect.top + containerRect.height * 0.25
+      : containerRect.top + (containerRect.height - rect.height) / 2;
+  const delta = rect.top - desiredTop;
+  if (Math.abs(delta) > 2 && typeof dom.scrollTop === "number") {
+    const maxTop = Math.max(0, (dom.scrollHeight ?? 0) - (dom.clientHeight ?? 0));
+    dom.scrollTop = Math.max(0, Math.min(maxTop, dom.scrollTop + delta));
+  }
+  return true;
+}
+
+export function forceWebScrollContainerToBottom(el: unknown): boolean {
+  if (Platform.OS !== "web" || !el || typeof el !== "object") return false;
+  const dom = el as DomElementLike;
+  if (typeof dom.scrollTop !== "number" || typeof dom.scrollHeight !== "number") return false;
+  const jump = () => {
+    const maxTop = Math.max(0, (dom.scrollHeight ?? 0) - (dom.clientHeight ?? 0));
+    dom.scrollTop = maxTop;
+  };
+  jump();
+  const raf = (globalThis as unknown as GlobalWebScrollApi).requestAnimationFrame;
+  if (typeof raf === "function") {
+    raf(() => {
+      jump();
+      raf(jump);
+    });
+  }
+  return true;
+}
+
+export function scheduleWebRaf(cb: () => void): () => void {
+  if (Platform.OS !== "web") return () => undefined;
+  const api = globalThis as unknown as GlobalWebScrollApi;
+  if (typeof api.requestAnimationFrame !== "function") {
+    const t = setTimeout(cb, 16);
+    return () => clearTimeout(t);
+  }
+  const id = api.requestAnimationFrame(cb);
+  return () => api.cancelAnimationFrame?.(id);
 }

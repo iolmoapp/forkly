@@ -1316,14 +1316,16 @@ function resolveMeasuredContextTokensPure(
     (liveSum > 0 ? Math.round(liveSum) : null);
 
   let baseOverheadTokens = 0;
+  const overheadUpperBound =
+    fullUsedTokens !== null && fullUsedTokens > 0 ? fullUsedTokens : 500_000;
   if (firstStepPrompt !== null) {
-    const approx = firstStepPrompt - Math.ceil(firstUserChars / 4);
-    if (approx >= 500 && approx <= 35_000) {
-      baseOverheadTokens = approx;
+    const approx = firstStepPrompt - Math.ceil(firstUserChars / 3.5);
+    if (approx >= 500) {
+      baseOverheadTokens = Math.min(overheadUpperBound, Math.round(approx));
     }
   }
   if (baseOverheadTokens === 0 && fullUsedTokens !== null && fullUsedTokens > 0) {
-    baseOverheadTokens = Math.min(8_000, Math.max(500, Math.round(fullUsedTokens * 0.25)));
+    baseOverheadTokens = Math.min(overheadUpperBound, Math.max(1_500, Math.round(fullUsedTokens * 0.25)));
   }
 
   return { fullUsedTokens, baseOverheadTokens };
