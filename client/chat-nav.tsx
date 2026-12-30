@@ -1197,6 +1197,45 @@ export function installForklyChatNav(): () => void {
       );
     }
 
+    // 4. Swap Paseo's turn-footer timing labels so the timestamp (e.g. "30/12/2026 17:46") shows
+    //    by default and the duration ("Worked for 10m 55s") shows on hover / tap.
+    if (
+      typeof props.onHoverIn === "function" &&
+      typeof props.onHoverOut === "function" &&
+      Array.isArray(props.children) &&
+      props.children.length === 2
+    ) {
+      const c0 = props.children[0] as { type?: unknown; props?: Record<string, unknown>; key?: unknown } | null;
+      const c1 = props.children[1] as { type?: unknown; props?: Record<string, unknown>; key?: unknown } | null;
+      if (
+        c0 &&
+        c1 &&
+        typeof c0 === "object" &&
+        typeof c1 === "object" &&
+        c0.props &&
+        c1.props &&
+        typeof c0.props.children === "string" &&
+        typeof c1.props.children === "string" &&
+        (c0.props.testID === "turn-footer-timing-label" ||
+          c1.props.testID === "turn-footer-timing-label") &&
+        typeof c0.props["aria-hidden"] === "boolean" &&
+        typeof c1.props["aria-hidden"] === "boolean" &&
+        c0.props["aria-hidden"] === !c1.props["aria-hidden"]
+      ) {
+        const swapped0 = origJsx(
+          c0.type,
+          { ...c0.props, children: c1.props.children },
+          c0.key ?? undefined,
+        );
+        const swapped1 = origJsx(
+          c1.type,
+          { ...c1.props, children: c0.props.children },
+          c1.key ?? undefined,
+        );
+        return orig(type, { ...props, children: [swapped0, swapped1] }, key);
+      }
+    }
+
     return orig(type, props, key);
   };
 
