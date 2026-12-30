@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   getContextWindowDataRpc,
   getListingAssetsRpc,
+  shouldAttemptNativeRewind,
 } from "../shared/contracts.ts";
 import {
   canonicalizeGoogleEmailForMatch,
@@ -280,5 +281,54 @@ describe("Host Antigravity usage labeling, email-only normalization & Antigravit
       "iolmoapp@gmail.com",
       "olmopallaroni@gmail.com",
     ]);
+  });
+
+  it("routes Antigravity, Gemini, Codex, Claude Code, pre-switch, and closed chats directly to Forkly rewind (preventing native error toast)", () => {
+    for (const provider of ["antigravity", "antigravitly", "codex", "claude"]) {
+      assert.equal(
+        shouldAttemptNativeRewind({
+          provider,
+          supportsRewindConversation: true,
+          hasNativeMessageId: true,
+        }),
+        false,
+      );
+    }
+    // Active Pi and OpenCode chats with native rewind capability use native-first rewind.
+    assert.equal(
+      shouldAttemptNativeRewind({
+        provider: "pi",
+        supportsRewindConversation: true,
+        hasNativeMessageId: true,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldAttemptNativeRewind({
+        provider: "opencode",
+        supportsRewindConversation: true,
+        hasNativeMessageId: true,
+      }),
+      true,
+    );
+    // Hibernated/closed or pre-switch Pi/OpenCode messages also route straight to Forkly.
+    assert.equal(
+      shouldAttemptNativeRewind({
+        provider: "pi",
+        isClosed: true,
+        supportsRewindConversation: true,
+        hasNativeMessageId: true,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAttemptNativeRewind({
+        provider: "opencode",
+        isPreSwitch: true,
+        supportsRewindConversation: true,
+        hasNativeMessageId: true,
+      }),
+      false,
+    );
   });
 });

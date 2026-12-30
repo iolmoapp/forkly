@@ -38,6 +38,7 @@ import {
 export { patchHostAgyLabelInProps };
 import {
   isSupportedProvider,
+  shouldAttemptNativeRewind,
   type ContextAnchor,
   type ContextWindowData,
   type FallbackUsageReport,
@@ -87,6 +88,7 @@ interface AgentContextValue {
   serverId?: string;
   workspaceId?: string;
   provider: string;
+  isClosed: boolean;
   hasSupportedSegment: boolean;
   preSwitchItemIds: ReadonlySet<string>;
   userSeqByItemId: ReadonlyMap<string, number>;
@@ -225,8 +227,9 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v16");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v17");
 const PREV_PATCH_STATE_KEYS = [
+  Symbol.for("forkly.jsxRuntimePatch.v16"),
   Symbol.for("forkly.jsxRuntimePatch.v15"),
   Symbol.for("forkly.jsxRuntimePatch.v14"),
   Symbol.for("forkly.jsxRuntimePatch.v13"),
@@ -1687,6 +1690,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     serverId?: string;
     workspaceId?: string;
     provider: string;
+    isClosed: boolean;
     hasSupportedSegment: boolean;
     preSwitchItemIds: ReadonlySet<string>;
     userSeqByItemId: ReadonlyMap<string, number>;
@@ -1700,6 +1704,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       serverId,
       workspaceId,
       provider,
+      isClosed,
       hasSupportedSegment,
       preSwitchItemIds,
       userSeqByItemId,
@@ -1807,12 +1812,13 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         serverId,
         workspaceId,
         provider,
+        isClosed,
         hasSupportedSegment,
         preSwitchItemIds,
         userSeqByItemId,
         toast,
       }),
-      [agentId, serverId, workspaceId, provider, hasSupportedSegment, preSwitchItemIds, userSeqByItemId, toast],
+      [agentId, serverId, workspaceId, provider, isClosed, hasSupportedSegment, preSwitchItemIds, userSeqByItemId, toast],
     );
     return origJsx(AgentCtx.Provider, { value, children });
   }
@@ -3142,6 +3148,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
   function ForklyUserMessageWrapper(rawProps: Record<string, unknown>) {
     const { __forklyOrigType: OrigType, ...props } = rawProps;
     const agent = useContext(AgentCtx);
+    const parentUserMsg = useContext(UserMsgCtx);
 
     const origCaps =
       props.capabilities && typeof props.capabilities === "object"
@@ -3162,8 +3169,13 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
         (agent.preSwitchItemIds.has(itemId) ||
           (rawMessageId !== undefined && agent.preSwitchItemIds.has(rawMessageId))),
     );
-    const hasNativeRewind =
-      !isPreSwitch && Boolean(origCaps?.supportsRewindConversation) && Boolean(rawMessageId);
+    const hasNativeRewind = shouldAttemptNativeRewind({
+      provider: agent?.provider,
+      isPreSwitch,
+      isClosed: agent?.isClosed,
+      supportsRewindConversation: Boolean(origCaps?.supportsRewindConversation),
+      hasNativeMessageId: Boolean(rawMessageId),
+    });
 
     const handler =
       agent && agent.hasSupportedSegment && props.isPending !== true && hasContent
@@ -3201,6 +3213,11 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       typeof props.timestamp === "number" && Number.isFinite(props.timestamp) && props.timestamp > 0
         ? props.timestamp
         : null;
+
+    // Never re-wrap an inner UserMessage sub-component (e.g. te -> ee) and overwrite injected: true.
+    if (parentUserMsg && parentUserMsg.itemId === itemId) {
+      return origJsx(OrigType, props);
+    }
 
     if (!handler || !userMsgValue) {
       const inner = origJsx(OrigType, props);
@@ -3261,7 +3278,15 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
             toast: agent.toast,
           });
 
-        if (userMsg.injected || typeof origOnRewind !== "function") {
+        const allowNativeFirst =
+          !userMsg.injected &&
+          shouldAttemptNativeRewind({
+            provider: agent.provider,
+            isClosed: agent.isClosed,
+            supportsRewindConversation: true,
+            hasNativeMessageId: Boolean(userMsg.messageId),
+          });
+        if (!allowNativeFirst || typeof origOnRewind !== "function") {
           await runForklyRewind();
           return;
         }
@@ -3963,7 +3988,8 @@ export function installNativeReactOverrides(
             );
           }
 
-          // 3. UserMessage rendered inside AgentStreamView (all platforms).
+          // 3. UserMessage outer component rendered inside AgentStreamView (skip inner `ee` layout
+          // component which receives `attachmentRoom`/`attachmentRulerRef` after capabilities injection).
           if (
             typeof props.itemId === "string" &&
             typeof props.agentId === "string" &&
@@ -3971,6 +3997,8 @@ export function installNativeReactOverrides(
             typeof props.timestamp === "number" &&
             typeof props.isFirstInGroup === "boolean" &&
             typeof props.isLastInGroup === "boolean" &&
+            !("attachmentRoom" in props) &&
+            !("attachmentRulerRef" in props) &&
             type !== ForklyUserMessageWrapper
           ) {
             return origJsx(
@@ -4061,6 +4089,7 @@ export function installNativeReactOverrides(
                   serverId,
                   workspaceId,
                   provider: ctx.provider,
+                  isClosed: agentStatus === "closed",
                   hasSupportedSegment,
                   preSwitchItemIds,
                   userSeqByItemId,

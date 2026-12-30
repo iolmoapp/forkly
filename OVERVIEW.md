@@ -1,4 +1,4 @@
-Forkly brings true native chat forking, universal Pi-style message rewind and editing, pinned Context Start with warm-cache awareness and live composer countdown, unified Context Window and quota tracking, and Pi-style Turn stats to Antigravity, Gemini (`antigravitly`), Codex, Claude Code, OpenCode, and Pi in Paseo.
+Forkly brings true native chat forking, universal Pi-style message rewind and editing, pinned Context Start, scheduled send with frozen account and execution settings, warm-cache awareness and live composer countdown, unified Context Window and quota tracking, and Pi-style Turn stats to Antigravity, Gemini (`antigravitly`), Codex, Claude Code, OpenCode, and Pi in Paseo.
 
 Instead of creating an empty draft chat with a Chat history attachment card, Forkly clones and truncates the underlying provider session up to any message, imports it into the same workspace, preserves attachments on all previous messages in the conversation, and keeps your currently selected harness, model, permissions mode, thinking level, and provider options.
 

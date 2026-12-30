@@ -91,9 +91,9 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.5.8",
+      version: "1.5.13",
       description:
-        "Native chat forking, universal rewind & edit, pinned Context Start, warm-cache countdown & ROI guardrails, unified Context Window & quota, and Pi-style Turn stats across Antigravity, Pi, Codex, Claude Code, and OpenCode.",
+        "Native chat forking, universal rewind & edit, pinned Context Start, scheduled send with frozen account/settings, warm-cache countdown & ROI guardrails, unified Context Window & quota, and Pi-style Turn stats across Antigravity, Gemini, Pi, Codex, Claude Code, and OpenCode.",
       hostAgyAccountLabel,
       antigravitlyAccountOrder,
     };
@@ -104,6 +104,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
     heroUri,
     rewindUri,
     contextUri,
+    scheduledSendUri,
     cacheUri,
     metricsUri,
     beforeAfterUri,
@@ -115,6 +116,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
     readPngDataUri(path.join(root, "assets", "hero.png")),
     readPngDataUri(path.join(root, "assets", "rewind.png")),
     readPngDataUri(path.join(root, "assets", "context.png")),
+    readPngDataUri(path.join(root, "assets", "scheduled-send.png")),
     readPngDataUri(path.join(root, "assets", "cache.png")),
     readPngDataUri(path.join(root, "assets", "metrics.png")),
     readPngDataUri(path.join(root, "assets", "before-after.png")),
@@ -151,6 +153,15 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       caption:
         "Toggle Context Start beside Rewind or Fork to keep model context only from that point onwards while keeping your full visible timeline intact, including across multi-harness sessions.",
       uri: contextUri,
+    });
+  }
+  if (scheduledSendUri) {
+    media.push({
+      id: "scheduled-send",
+      title: "Scheduled Send",
+      caption:
+        "Hold Send or press Cmd/Ctrl+Enter to schedule any prompt with exact frozen harness, model, thinking level, access mode, and pinned Antigravitly account — immune to later starred account switches.",
+      uri: scheduledSendUri,
     });
   }
   if (cacheUri) {

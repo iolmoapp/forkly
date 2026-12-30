@@ -16,6 +16,26 @@ export function isSupportedProvider(provider: string | null | undefined): boolea
   return (SUPPORTED_PROVIDERS as readonly string[]).includes(provider);
 }
 
+const NATIVE_REWIND_FIRST_PROVIDERS = new Set(["pi", "opencode"]);
+
+/**
+ * Only active Pi and OpenCode sessions attempt Paseo's built-in in-place rewind first;
+ * Antigravity, Gemini (`antigravitly`), Codex, Claude Code, pre-switch messages, and closed
+ * sessions route straight to Forkly so Paseo's `useRewindAgentMutation` never fires a spurious
+ * "Provider does not support rewinding conversation" error toast.
+ */
+export function shouldAttemptNativeRewind(input: {
+  provider: string | null | undefined;
+  isPreSwitch?: boolean;
+  isClosed?: boolean;
+  supportsRewindConversation?: boolean;
+  hasNativeMessageId?: boolean;
+}): boolean {
+  if (!input.provider || !NATIVE_REWIND_FIRST_PROVIDERS.has(input.provider)) return false;
+  if (input.isPreSwitch || input.isClosed) return false;
+  return Boolean(input.supportsRewindConversation && input.hasNativeMessageId);
+}
+
 export const selectedAgentConfigSchema = z.object({
   provider: z.string().min(1).optional(),
   model: z.string().nullable().optional(),
