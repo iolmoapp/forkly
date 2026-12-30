@@ -174,9 +174,12 @@ interface RegisteredForkHandler {
 interface PatchedRuntimeState {
   origJsx: JsxFn;
   origJsxs: JsxFn;
+  restoreJsx?: JsxFn;
+  restoreJsxs?: JsxFn;
   wrappedJsx?: JsxFn;
   wrappedJsxs?: JsxFn;
   handlers: Set<RegisteredForkHandler>;
+  prevStates?: PatchedRuntimeState[];
 }
 
 interface ComposerRestorePayload {
@@ -188,7 +191,11 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v13");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v15");
+const PREV_PATCH_STATE_KEYS = [
+  Symbol.for("forkly.jsxRuntimePatch.v14"),
+  Symbol.for("forkly.jsxRuntimePatch.v13"),
+];
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -1500,14 +1507,23 @@ function resolveMutableJsxRuntime(): MutableJsxRuntime | null {
 }
 
 function pickHandler(
-  handlers: Set<RegisteredForkHandler>,
+  state: PatchedRuntimeState,
   serverId: string | undefined,
 ): RegisteredForkHandler | null {
   let fallback: RegisteredForkHandler | null = null;
-  for (const h of handlers) {
+  for (const h of state.handlers) {
     const own = h.getOwnServerId();
     if (own && serverId && own === serverId) return h;
     if (!own || !serverId) fallback = h;
+  }
+  if (state.prevStates) {
+    for (const prev of state.prevStates) {
+      for (const h of prev.handlers) {
+        const own = h.getOwnServerId();
+        if (own && serverId && own === serverId) return h;
+        if (!fallback && (!own || !serverId)) fallback = h;
+      }
+    }
   }
   return fallback;
 }
@@ -1555,7 +1571,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       setBoundedMap(liveProviderByAgent, agentId, provider);
       if (toast) setBoundedMap(liveToastByAgent, agentId, toast);
       if (!hasSupportedSegment || contextHydratedAgents.has(agentId)) return;
-      const handler = pickHandler(state.handlers, serverId);
+      const handler = pickHandler(state, serverId);
       if (!handler?.onLoadContextState) return;
       contextHydratedAgents.add(agentId);
       void handler
@@ -1569,7 +1585,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     useEffect(() => {
       if (!hasSupportedSegment) return;
       bumpContextWindowRevision(agentId);
-      const handler = pickHandler(state.handlers, serverId);
+      const handler = pickHandler(state, serverId);
       if (!handler?.onLoadTurnMetrics) return;
       let cancelled = false;
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1619,7 +1635,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       prevMetricsKeyRef.current = metricsRefreshKey;
 
       if (!hasSupportedSegment) return;
-      const handler = pickHandler(state.handlers, serverId);
+      const handler = pickHandler(state, serverId);
       if (isRunning) {
         if (getCachedCacheAwareness(agentId) === null) {
           requestCacheAwarenessRefresh(agentId, handler, { allowWhileRunning: true });
@@ -1731,7 +1747,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     const handler =
       agent && agent.hasSupportedSegment && anchor
-        ? pickHandler(state.handlers, agent.serverId)
+        ? pickHandler(state, agent.serverId)
         : null;
 
     const isSelected = contextAnchorsMatch(anchor, ctxState.anchor);
@@ -1809,7 +1825,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     const handler =
       agent && agent.hasSupportedSegment && userMsg
-        ? pickHandler(state.handlers, agent.serverId)
+        ? pickHandler(state, agent.serverId)
         : null;
 
     const handlePress = useCallback(() => {
@@ -1940,7 +1956,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     }
 
     const activeHandler =
-      agent && agent.hasSupportedSegment ? pickHandler(state.handlers, agent.serverId) : null;
+      agent && agent.hasSupportedSegment ? pickHandler(state, agent.serverId) : null;
     const willRenderForkBtn = Boolean(activeHandler?.onForkUserMessage && userMsg);
     const willRenderContextBtn = Boolean(activeHandler && anchor);
     const hasTrailingButtonsAfterCopy =
@@ -2071,20 +2087,34 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     if (Array.isArray(children) && children.length === 2) {
       const [first, second] = children;
-      if (formattedTs) {
-        if (isValidElement(second)) {
-          // Hoverable "Worked for ..." label: child 0 is duration, child 1 is the hovered completion timestamp.
-          const nextSecond = replaceTextElementContent(second, formattedTs);
+      if (isValidElement(first) && isValidElement(second)) {
+        // Paseo puts duration ("Worked for ...") in child 0 (default) and completion timestamp in
+        // child 1 (hover/tap); swap them so timestamp shows by default and duration shows on hover/tap.
+        const firstProps = first.props as { children?: unknown } | null | undefined;
+        const secondProps = second.props as { children?: unknown } | null | undefined;
+        const durationLabel = typeof firstProps?.children === "string" ? firstProps.children : null;
+        const fallbackTs =
+          typeof secondProps?.children === "string"
+            ? padZeroHourInTimeString(secondProps.children)
+            : null;
+        const timestampLabel = formattedTs ?? fallbackTs;
+        if (durationLabel !== null && timestampLabel !== null) {
+          const nextFirst = replaceTextElementContent(first, timestampLabel);
+          const nextSecond = replaceTextElementContent(second, durationLabel);
           const nextA11y =
             typeof accessibilityLabel === "string"
-              ? accessibilityLabel.replace(/, ended .*$/, `, ended ${formattedTs}`)
+              ? formattedTs
+                ? accessibilityLabel.replace(/, ended .*$/, `, ended ${formattedTs}`)
+                : padZeroHourInTimeString(accessibilityLabel)
               : accessibilityLabel;
           return origJsx(OrigType, {
             ...rest,
             accessibilityLabel: nextA11y,
-            children: [first, nextSecond],
+            children: [nextFirst, nextSecond],
           });
         }
+      }
+      if (formattedTs) {
         // Timestamp-only footer (no duration): child 0 is the completion timestamp.
         const nextFirst = replaceTextElementContent(first, formattedTs);
         return origJsx(OrigType, {
@@ -2168,7 +2198,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       if (memoHit) {
         setCachedContextWindow(draftId, memoHit);
       }
-      const handler = pickHandler(state.handlers, serverId);
+      const handler = pickHandler(state, serverId);
       if (!handler?.onLoadDraftContextWindow) return;
       let cancelled = false;
       void handler
@@ -2191,7 +2221,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     const handleRefresh = useCallback(
       async (reportId: string, reportProvider: string) => {
-        const handler = pickHandler(state.handlers, serverId);
+        const handler = pickHandler(state, serverId);
         if (!handler?.onRefreshUsageReport) return;
         const res = await handler.onRefreshUsageReport(reportId, reportProvider);
         if (res?.report) {
@@ -2315,7 +2345,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     // and fetch the authoritative post-turn snapshot as soon as all run sources go idle.
     useEffect(() => {
       if (!agentId || !settings.warmCacheAwarenessEnabled) return;
-      const handler = pickHandler(state.handlers, serverId);
+      const handler = pickHandler(state, serverId);
       if (busy) {
         if (getCachedCacheAwareness(agentId) === null) {
           requestCacheAwarenessRefresh(agentId, handler, { allowWhileRunning: true });
@@ -2403,7 +2433,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
           const ctxState = getCachedContextState(agentId);
           if (ctxState.needsSync) {
             if (applyingRef.current) return;
-            const handler = pickHandler(state.handlers, serverId);
+            const handler = pickHandler(state, serverId);
             if (handler?.onApplyContextWindow) {
               applyingRef.current = true;
               setIsApplyingContext(true);
@@ -2534,7 +2564,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     const handler =
       agent && agent.hasSupportedSegment
-        ? pickHandler(state.handlers, agent.serverId)
+        ? pickHandler(state, agent.serverId)
         : null;
 
     const handlePress = useCallback(
@@ -2626,7 +2656,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     const handler =
       agent && agent.hasSupportedSegment && props.isPending !== true && hasContent
-        ? pickHandler(state.handlers, agent.serverId)
+        ? pickHandler(state, agent.serverId)
         : null;
 
     const shouldInject = Boolean(handler && !hasNativeRewind);
@@ -2688,7 +2718,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const userMsg = useContext(UserMsgCtx);
     const handler =
       userMsg && agent && agent.hasSupportedSegment
-        ? pickHandler(state.handlers, agent.serverId)
+        ? pickHandler(state, agent.serverId)
         : null;
 
     const handleRewind = useCallback(
@@ -2825,7 +2855,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     useEffect(() => {
       if (!id) return;
-      const handler = pickHandler(state.handlers, sid);
+      const handler = pickHandler(state, sid);
       if (!handler?.onLoadContextWindow) return;
       let cancelled = false;
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2964,7 +2994,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
 
     const handleRefresh = useCallback(
       async (reportId: string, reportProvider: string) => {
-        const handler = pickHandler(state.handlers, sid);
+        const handler = pickHandler(state, sid);
         if (!handler?.onRefreshUsageReport) return;
         const res = await handler.onRefreshUsageReport(reportId, reportProvider);
         if (res?.report && id) {
@@ -3074,12 +3104,28 @@ export function installNativeReactOverrides(
 
   let state = runtime[PATCH_STATE_KEY] as PatchedRuntimeState | undefined;
   if (!state) {
-    const origJsx = runtime.jsx;
-    const origJsxs = runtime.jsxs;
+    const restoreJsx = runtime.jsx;
+    const restoreJsxs = runtime.jsxs;
+    // Supersede any older in-memory Forkly jsx-runtime wrapper (e.g. an un-updated remote host)
+    // so wrappers never double-wrap or collide on __forklyOrigType while still serving all hosts.
+    const prevStates: PatchedRuntimeState[] = [];
+    let origJsx = restoreJsx;
+    let origJsxs = restoreJsxs;
+    for (const prevKey of PREV_PATCH_STATE_KEYS) {
+      const prev = runtime[prevKey] as PatchedRuntimeState | undefined;
+      if (prev && typeof prev.origJsx === "function" && typeof prev.origJsxs === "function") {
+        prevStates.push(prev);
+        origJsx = prev.origJsx;
+        origJsxs = prev.origJsxs;
+      }
+    }
     state = {
       origJsx,
       origJsxs,
+      restoreJsx,
+      restoreJsxs,
       handlers: new Set(),
+      prevStates,
     };
     const {
       ForklyAgentProvider,
@@ -3101,9 +3147,12 @@ export function installNativeReactOverrides(
 
     const isNativeMobile = Platform.OS !== "web";
 
-    const wrapCall = (orig: JsxFn): JsxFn =>
+    const wrapCall = (orig: JsxFn, passthrough: JsxFn): JsxFn =>
       function forklyJsx(type: unknown, props: Record<string, unknown>, key?: unknown): unknown {
-        if (props && typeof props === "object" && state!.handlers.size > 0) {
+        if (state!.handlers.size === 0) {
+          return passthrough(type, props, key);
+        }
+        if (props && typeof props === "object") {
           const resolvedKey = key !== undefined ? key : props.key;
 
           // 0a. Observe live AgentControls snapshot (captures live + staged provider/model/mode/thinking/options).
@@ -3266,7 +3315,8 @@ export function installNativeReactOverrides(
           }
 
           // 1d. Format AssistantTurnFooter timing hover/fallback timestamp as "DD/MM/YYYY HH:MM",
-          // and zero-pad single-digit 24h hours on standalone labels & UsageCard reset/runs-out lines.
+          // swap default (timestamp) and hover/tap ("Worked for ...") labels, and zero-pad
+          // single-digit 24h hours on standalone labels & UsageCard reset/runs-out lines.
           if (
             typeof props.onHoverIn === "function" &&
             Array.isArray(props.children) &&
@@ -3475,8 +3525,8 @@ export function installNativeReactOverrides(
         return orig(type, props, key);
       };
 
-    const wrappedJsx = wrapCall(origJsx);
-    const wrappedJsxs = wrapCall(origJsxs);
+    const wrappedJsx = wrapCall(origJsx, restoreJsx);
+    const wrappedJsxs = wrapCall(origJsxs, restoreJsxs);
     state.wrappedJsx = wrappedJsx;
     state.wrappedJsxs = wrappedJsxs;
 
@@ -3485,8 +3535,8 @@ export function installNativeReactOverrides(
       runtime.jsxs = wrappedJsxs;
       runtime[PATCH_STATE_KEY] = state;
     } catch {
-      runtime.jsx = origJsx;
-      runtime.jsxs = origJsxs;
+      runtime.jsx = restoreJsx;
+      runtime.jsxs = restoreJsxs;
       return null;
     }
   }
@@ -3497,11 +3547,14 @@ export function installNativeReactOverrides(
     stopChatNav();
     state!.handlers.delete(options);
     if (state!.handlers.size === 0 && runtime[PATCH_STATE_KEY] === state) {
+      const hasActivePrev = Boolean(state!.prevStates?.some((p) => p.handlers.size > 0));
+      const targetJsx = hasActivePrev ? (state!.restoreJsx ?? state!.origJsx) : state!.origJsx;
+      const targetJsxs = hasActivePrev ? (state!.restoreJsxs ?? state!.origJsxs) : state!.origJsxs;
       if (runtime.jsx === state!.wrappedJsx) {
-        runtime.jsx = state!.origJsx;
+        runtime.jsx = targetJsx;
       }
       if (runtime.jsxs === state!.wrappedJsxs) {
-        runtime.jsxs = state!.origJsxs;
+        runtime.jsxs = targetJsxs;
       }
       delete runtime[PATCH_STATE_KEY];
     }
