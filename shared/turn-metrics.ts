@@ -655,3 +655,52 @@ export function resolveEffectiveTurnTiming(params: {
     corrected: true,
   };
 }
+
+/**
+ * Pure helper for swapping Paseo's AssistantTurnFooter timing labels so the completion timestamp
+ * ("DD/MM/YYYY HH:MM") renders by default (slot 0) and the turn duration ("Worked for ...")
+ * renders on hover/tap (slot 1).
+ */
+export function resolveSwappedTurnTimingLabels(params: {
+  firstText: string | null;
+  secondText: string | null;
+  formattedTimestamp: string | null;
+  accessibilityLabel: unknown;
+  padZeroHour: (value: string) => string;
+}): {
+  firstLabel: string;
+  secondLabel: string;
+  accessibilityLabel: unknown;
+} | null {
+  const { firstText, secondText, formattedTimestamp, accessibilityLabel, padZeroHour } = params;
+  const fallbackTs = secondText !== null ? padZeroHour(secondText) : null;
+  const timestampLabel = formattedTimestamp ?? fallbackTs;
+  if (firstText === null || timestampLabel === null) return null;
+  const nextA11y =
+    typeof accessibilityLabel === "string"
+      ? formattedTimestamp
+        ? accessibilityLabel.replace(/, ended .*$/, `, ended ${formattedTimestamp}`)
+        : padZeroHour(accessibilityLabel)
+      : accessibilityLabel;
+  return {
+    firstLabel: timestampLabel,
+    secondLabel: firstText,
+    accessibilityLabel: nextA11y,
+  };
+}
+
+/**
+ * Guard preventing Forkly from re-wrapping the inner Pressable rendered by Unistyles.Pressable
+ * (which forwards onHoverIn + already-swapped children back through react/jsx-runtime).
+ */
+export function shouldInterceptTurnTimingPressable(params: {
+  hasOnHoverIn: boolean;
+  children: unknown;
+  isTimingLabel: (node: unknown) => boolean;
+  isAlreadySwapped: (node: unknown) => boolean;
+}): boolean {
+  const { hasOnHoverIn, children, isTimingLabel, isAlreadySwapped } = params;
+  if (!hasOnHoverIn || !Array.isArray(children) || children.length !== 2) return false;
+  if (children.some(isAlreadySwapped)) return false;
+  return children.some(isTimingLabel);
+}

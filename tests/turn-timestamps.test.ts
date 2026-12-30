@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   computeRestoredTurnTimestamps,
+  padZeroHourInTimeString,
   resolveEffectiveTurnTiming,
+  resolveSwappedTurnTimingLabels,
+  shouldInterceptTurnTimingPressable,
 } from "../shared/turn-metrics.ts";
 
 describe("Worked-for Turn Timestamp Restoration on Fork & Rewind", () => {
@@ -88,5 +91,103 @@ describe("Worked-for Turn Timestamp Restoration on Fork & Rewind", () => {
     });
     assert.equal(healthy.corrected, false);
     assert.equal(healthy.durationMs, nativeElapsedMs + 2_000);
+  });
+
+  it("swaps default timestamp and hovered Worked-for labels exactly once across Unistyles -> RNW Pressable forwarding", () => {
+    const marked = new WeakSet<object>();
+    const isTimingLabel = (node: unknown): boolean =>
+      Boolean(
+        node &&
+          typeof node === "object" &&
+          (node as { props?: { testID?: string } }).props?.testID === "turn-footer-timing-label",
+      );
+    const isAlreadySwapped = (node: unknown): boolean =>
+      typeof node === "object" && node !== null && marked.has(node);
+
+    function simulateRender(hovered: boolean, formattedTimestamp: string | null) {
+      // Paseo AssistantTurnFooter constructs [defaultChild, hoverChild] with hidden/visible toggled by `hovered`.
+      const rawChildren = [
+        {
+          props: {
+            testID: hovered ? undefined : "turn-footer-timing-label",
+            "aria-hidden": hovered,
+            children: "Worked for 10m 55s",
+          },
+        },
+        {
+          props: {
+            testID: hovered ? "turn-footer-timing-label" : undefined,
+            "aria-hidden": !hovered,
+            children: "5:46",
+          },
+        },
+      ];
+
+      // Pass 1: outer Unistyles.Pressable MUST be intercepted and swapped.
+      assert.equal(
+        shouldInterceptTurnTimingPressable({
+          hasOnHoverIn: true,
+          children: rawChildren,
+          isTimingLabel,
+          isAlreadySwapped,
+        }),
+        true,
+      );
+
+      const swapped = resolveSwappedTurnTimingLabels({
+        firstText: rawChildren[0]!.props.children,
+        secondText: rawChildren[1]!.props.children,
+        formattedTimestamp,
+        accessibilityLabel: "Worked for 10m 55s, ended 5:46",
+        padZeroHour: padZeroHourInTimeString,
+      });
+      assert.ok(swapped);
+
+      const nextFirst = { props: { ...rawChildren[0]!.props, children: swapped.firstLabel } };
+      const nextSecond = { props: { ...rawChildren[1]!.props, children: swapped.secondLabel } };
+      marked.add(nextFirst);
+      marked.add(nextSecond);
+      const forwardedChildren = [nextFirst, nextSecond];
+
+      // Pass 2: Unistyles.Pressable forwards { ...t, children: forwardedChildren } into RNW.Pressable.
+      // MUST NOT be intercepted a second time (which previously overwrote both slots with the timestamp).
+      assert.equal(
+        shouldInterceptTurnTimingPressable({
+          hasOnHoverIn: true,
+          children: forwardedChildren,
+          isTimingLabel,
+          isAlreadySwapped,
+        }),
+        false,
+      );
+
+      const visibleChild = forwardedChildren.find((c) => c.props["aria-hidden"] === false)!;
+      const hiddenChild = forwardedChildren.find((c) => c.props["aria-hidden"] === true)!;
+      return {
+        visibleText: visibleChild.props.children,
+        hiddenText: hiddenChild.props.children,
+        accessibilityLabel: swapped.accessibilityLabel,
+      };
+    }
+
+    // With formatted DD/MM/YYYY HH:MM timestamp from FooterTimestampCtx:
+    const unhovered = simulateRender(false, "30/12/2026 17:46");
+    assert.equal(unhovered.visibleText, "30/12/2026 17:46");
+    assert.equal(unhovered.hiddenText, "Worked for 10m 55s");
+    assert.equal(unhovered.accessibilityLabel, "Worked for 10m 55s, ended 30/12/2026 17:46");
+
+    const hovered = simulateRender(true, "30/12/2026 17:46");
+    assert.equal(hovered.visibleText, "Worked for 10m 55s");
+    assert.equal(hovered.hiddenText, "30/12/2026 17:46");
+
+    // Without FooterTimestampCtx (fallback zero-padded timestamp):
+    const fallbackUnhovered = simulateRender(false, null);
+    assert.equal(fallbackUnhovered.visibleText, "05:46");
+    assert.equal(fallbackUnhovered.hiddenText, "Worked for 10m 55s");
+    assert.equal(fallbackUnhovered.accessibilityLabel, "Worked for 10m 55s, ended 05:46");
+
+    const fallbackHovered = simulateRender(true, null);
+    assert.equal(fallbackHovered.visibleText, "Worked for 10m 55s");
+    assert.equal(fallbackHovered.hiddenText, "05:46");
   });
 });

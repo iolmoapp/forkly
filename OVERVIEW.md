@@ -47,7 +47,7 @@ Forkly standardizes Turn stats popovers across Antigravity, Codex, Claude Code, 
 - Claude Code: enriches Paseo's live turn metrics with effort level, token generation speed, and tool execution time from `~/.claude/projects/*/<sessionId>.jsonl`, and reconstructs full Turn stats on replayed or forked sessions.
 - OpenCode: aligns model labels (omitting provider prefixes and redundant default tags) and combines speed into Pi's single `Speed` row, with direct SQLite fallback for `~/.local/share/opencode/opencode.db`.
 - Pi: preserves live Paseo Turn stats as-is and fills in native JSONL metrics if a forked or imported turn lacks persisted stats.
-- Timeline action bar refinements: places the Copy button first to the left beside the timestamp beneath user prompts (followed by Rewind, Fork, and Context Start), formats timestamps as `DD/MM/YYYY HH:MM` (for example `18/12/2026 00:08`) both beneath user messages and when hovering on "Worked for ..." under assistant replies, and restores exact assistant completion timestamps on forked and rewound chats (plus live footer duration repair) so "Worked for ..." never drifts to import time.
+- Timeline action bar refinements: places the Copy button first to the left beside the timestamp beneath user prompts (followed by Rewind, Fork, and Context Start), formats timestamps as `DD/MM/YYYY HH:MM` (for example `18/12/2026 00:08`) beneath user messages and by default under assistant replies (revealing "Worked for ..." while hovering on desktop or tapping on mobile), and restores exact assistant completion timestamps on forked and rewound chats (plus live footer duration repair) so "Worked for ..." never drifts to import time.
 
 ## Unified Context Window display
 

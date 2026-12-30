@@ -59,6 +59,8 @@ import {
   padZeroHourInTimeString,
   parseDurationLabelMs,
   resolveEffectiveTurnTiming,
+  resolveSwappedTurnTimingLabels,
+  shouldInterceptTurnTimingPressable,
 } from "../shared/turn-metrics";
 import { ForklyComposerCacheCountdown } from "./cache-countdown";
 import {
@@ -227,13 +229,15 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v17");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v18");
 const PREV_PATCH_STATE_KEYS = [
+  Symbol.for("forkly.jsxRuntimePatch.v17"),
   Symbol.for("forkly.jsxRuntimePatch.v16"),
   Symbol.for("forkly.jsxRuntimePatch.v15"),
   Symbol.for("forkly.jsxRuntimePatch.v14"),
   Symbol.for("forkly.jsxRuntimePatch.v13"),
 ];
+const SWAPPED_TIMING_ELEMENTS_KEY = Symbol.for("forkly.swappedTimingElements.v1");
 const MAX_CACHED_AGENTS = 100;
 
 // Clean Lucide-style "context starts from here onwards" icon (top cutoff bar + downward context arrow + lines).
@@ -1138,6 +1142,34 @@ function padTextElementHours(node: unknown): unknown {
     return changed ? cloneElement(el, { children: mapped }) : node;
   }
   return node;
+}
+
+function getSwappedTimingElements(): WeakSet<object> {
+  const host = globalThis as Record<symbol, WeakSet<object> | undefined>;
+  let existing = host[SWAPPED_TIMING_ELEMENTS_KEY];
+  if (!existing) {
+    existing = new WeakSet<object>();
+    host[SWAPPED_TIMING_ELEMENTS_KEY] = existing;
+  }
+  return existing;
+}
+
+function markSwappedTimingElement(node: unknown): void {
+  if (typeof node === "object" && node !== null) {
+    getSwappedTimingElements().add(node);
+  }
+}
+
+function isSwappedTimingElement(node: unknown): boolean {
+  return typeof node === "object" && node !== null && getSwappedTimingElements().has(node);
+}
+
+function cloneMarkedTimingElement(node: unknown, text: string): unknown {
+  if (!isValidElement(node)) return node;
+  // Always clone into a distinct element so marking it never pollutes Paseo's input elements.
+  const cloned = cloneElement(node as ReactElement<{ children?: unknown }>, { children: text });
+  markSwappedTimingElement(cloned);
+  return cloned;
 }
 
 function replaceTextElementContent(node: unknown, text: string): unknown {
@@ -2234,50 +2266,54 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const formattedTs = useContext(FooterTimestampCtx);
 
     if (Array.isArray(children) && children.length === 2) {
+      if (children.some(isSwappedTimingElement)) {
+        return state.origJsxs(OrigType, { ...rest, accessibilityLabel, children });
+      }
       const [first, second] = children;
       if (isValidElement(first) && isValidElement(second)) {
         // Paseo puts duration ("Worked for ...") in child 0 (default) and completion timestamp in
-        // child 1 (hover/tap); swap them so timestamp shows by default and duration shows on hover/tap.
+        // child 1 (hover/tap); swap them once so timestamp shows by default and duration shows on hover/tap.
         const firstProps = first.props as { children?: unknown } | null | undefined;
         const secondProps = second.props as { children?: unknown } | null | undefined;
-        const durationLabel = typeof firstProps?.children === "string" ? firstProps.children : null;
-        const fallbackTs =
-          typeof secondProps?.children === "string"
-            ? padZeroHourInTimeString(secondProps.children)
-            : null;
-        const timestampLabel = formattedTs ?? fallbackTs;
-        if (durationLabel !== null && timestampLabel !== null) {
-          const nextFirst = replaceTextElementContent(first, timestampLabel);
-          const nextSecond = replaceTextElementContent(second, durationLabel);
-          const nextA11y =
-            typeof accessibilityLabel === "string"
-              ? formattedTs
-                ? accessibilityLabel.replace(/, ended .*$/, `, ended ${formattedTs}`)
-                : padZeroHourInTimeString(accessibilityLabel)
-              : accessibilityLabel;
-          return origJsx(OrigType, {
+        const swapped = resolveSwappedTurnTimingLabels({
+          firstText: typeof firstProps?.children === "string" ? firstProps.children : null,
+          secondText: typeof secondProps?.children === "string" ? secondProps.children : null,
+          formattedTimestamp: formattedTs,
+          accessibilityLabel,
+          padZeroHour: padZeroHourInTimeString,
+        });
+        if (swapped) {
+          const nextFirst = cloneMarkedTimingElement(first, swapped.firstLabel);
+          const nextSecond = cloneMarkedTimingElement(second, swapped.secondLabel);
+          return state.origJsxs(OrigType, {
             ...rest,
-            accessibilityLabel: nextA11y,
+            accessibilityLabel: swapped.accessibilityLabel,
             children: [nextFirst, nextSecond],
           });
         }
       }
       if (formattedTs) {
         // Timestamp-only footer (no duration): child 0 is the completion timestamp.
-        const nextFirst = replaceTextElementContent(first, formattedTs);
-        return origJsx(OrigType, {
+        const nextFirst = cloneMarkedTimingElement(first, formattedTs);
+        return state.origJsxs(OrigType, {
           ...rest,
           accessibilityLabel: formattedTs,
           children: [nextFirst, second],
         });
       }
 
-      const nextChildren = children.map((child) => padTextElementHours(child));
+      const nextChildren = children.map((child) => {
+        if (!isValidElement(child)) return child;
+        const padded = padTextElementHours(child);
+        const marked = padded === child ? cloneElement(child) : padded;
+        markSwappedTimingElement(marked);
+        return marked;
+      });
       const nextA11y =
         typeof accessibilityLabel === "string"
           ? padZeroHourInTimeString(accessibilityLabel)
           : accessibilityLabel;
-      return origJsx(OrigType, {
+      return state.origJsxs(OrigType, {
         ...rest,
         accessibilityLabel: nextA11y,
         children: nextChildren,
@@ -3917,14 +3953,16 @@ export function installNativeReactOverrides(
             );
           }
 
-          // 1d. Format AssistantTurnFooter timing hover/fallback timestamp as "DD/MM/YYYY HH:MM",
-          // swap default (timestamp) and hover/tap ("Worked for ...") labels, and zero-pad
-          // single-digit 24h hours on standalone labels & UsageCard reset/runs-out lines.
+          // 1d. Format AssistantTurnFooter timing timestamp as "DD/MM/YYYY HH:MM",
+          // swap default (timestamp) and hover/tap ("Worked for ...") labels once (never re-wrapping
+          // Unistyles.Pressable's inner Pressable), and zero-pad single-digit 24h hours on standalone labels.
           if (
-            typeof props.onHoverIn === "function" &&
-            Array.isArray(props.children) &&
-            props.children.length === 2 &&
-            props.children.some(isTimingLabelElement) &&
+            shouldInterceptTurnTimingPressable({
+              hasOnHoverIn: typeof props.onHoverIn === "function",
+              children: props.children,
+              isTimingLabel: isTimingLabelElement,
+              isAlreadySwapped: isSwappedTimingElement,
+            }) &&
             type !== ForklyTurnTimingPressableWrapper
           ) {
             return origJsx(
