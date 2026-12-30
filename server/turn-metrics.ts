@@ -3145,19 +3145,10 @@ function usageSourceMatchesProvider(sourceId: string, provider: string): boolean
   return src === prov;
 }
 
-const GEMINI_WEB_HARNESS_MODEL_RE =
-  /^(?:gemini|antigravitly)[/:](.+)$|^gemini-(?:neon|helium|carbon|hydrogen|auto|pro|flash|thinking|ultra)(?:$|[-_:@])/i;
-
-function isGeminiWebModelForHarness(
-  provider: string,
-  model?: string | null,
-): boolean {
-  const prov = provider.trim().toLowerCase();
-  if (prov === "antigravitly") return true;
-  if (prov !== "pi" && prov !== "opencode" && prov !== "codex") return false;
-  const raw = (model ?? "").trim();
-  return raw.length > 0 && GEMINI_WEB_HARNESS_MODEL_RE.test(raw);
-}
+import {
+  isGeminiWebModelForHarness,
+  selectExactAccountHostReports,
+} from "../shared/antigravitly-account";
 
 function hashAccountKeySha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -3300,81 +3291,241 @@ export async function resolveAntigravitlyAccountOrder(options?: {
   return loaded.map((item) => item.email);
 }
 
-async function readAntigravitlyPluginAccountDefaults(): Promise<{
+export interface AntigravitlyAccountInfo {
+  id: string;
+  label: string;
+  email: string;
+  connected: boolean;
+}
+
+export async function readAntigravitlyAccountInfo(
+  accountId: string,
+  options?: { paseoHomeOverride?: string },
+): Promise<AntigravitlyAccountInfo | null> {
+  const cleanId = accountId.trim();
+  if (!cleanId) return null;
+  const paseoHome =
+    options?.paseoHomeOverride || process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+  const accPath = path.join(paseoHome, "plugin-data", "antigravitly", "accounts", cleanId, "account.json");
+  try {
+    const raw = await readFile(accPath, "utf8");
+    const parsed = JSON.parse(raw) as {
+      id?: unknown;
+      label?: unknown;
+      email?: unknown;
+      health?: unknown;
+      sessionDir?: unknown;
+    };
+    const email = typeof parsed.email === "string" ? parsed.email.trim().toLowerCase() : "";
+    if (!email) return null;
+    const label =
+      typeof parsed.label === "string" && parsed.label.trim() ? parsed.label.trim() : email;
+    return {
+      id: typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : cleanId,
+      label,
+      email,
+      connected: Boolean(parsed.sessionDir) && parsed.health === "connected",
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function listAntigravitlySavedAccounts(options?: {
+  paseoHomeOverride?: string;
+}): Promise<AntigravitlyAccountInfo[]> {
+  const paseoHome =
+    options?.paseoHomeOverride || process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+  const accountsDir = path.join(paseoHome, "plugin-data", "antigravitly", "accounts");
+  const loaded: AntigravitlyAccountInfo[] = [];
+  try {
+    const entries = await readdir(accountsDir);
+    for (const dirName of entries) {
+      const info = await readAntigravitlyAccountInfo(dirName, options);
+      if (info) loaded.push(info);
+    }
+  } catch {
+    return [];
+  }
+  loaded.sort((a, b) => a.label.localeCompare(b.label) || a.email.localeCompare(b.email));
+  return loaded;
+}
+
+export interface AntigravitlyPluginAccountDefaults {
   defaultAccountId: string | null;
+  defaultAccountUpdatedAt: number;
   activeAgyAccountId: string | null;
-}> {
-  const paseoHome = process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+  activeAgyAccountUpdatedAt: number;
+}
+
+export async function readAntigravitlyPluginAccountDefaults(options?: {
+  paseoHomeOverride?: string;
+}): Promise<AntigravitlyPluginAccountDefaults> {
+  const paseoHome =
+    options?.paseoHomeOverride || process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
   const settingsPath = path.join(paseoHome, "plugin-data", "antigravitly", "settings.json");
   try {
     const raw = await readFile(settingsPath, "utf8");
     const parsed = JSON.parse(raw) as {
       defaultAccountId?: unknown;
+      defaultAccountUpdatedAt?: unknown;
       activeAgyAccountId?: unknown;
+      activeAgyAccountUpdatedAt?: unknown;
     };
+    const toEpoch = (v: unknown) =>
+      typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
     return {
       defaultAccountId:
         typeof parsed.defaultAccountId === "string" && parsed.defaultAccountId.trim()
           ? parsed.defaultAccountId.trim()
           : null,
+      defaultAccountUpdatedAt: toEpoch(parsed.defaultAccountUpdatedAt),
       activeAgyAccountId:
         typeof parsed.activeAgyAccountId === "string" && parsed.activeAgyAccountId.trim()
           ? parsed.activeAgyAccountId.trim()
           : null,
+      activeAgyAccountUpdatedAt: toEpoch(parsed.activeAgyAccountUpdatedAt),
     };
   } catch {
-    return { defaultAccountId: null, activeAgyAccountId: null };
+    return {
+      defaultAccountId: null,
+      defaultAccountUpdatedAt: 0,
+      activeAgyAccountId: null,
+      activeAgyAccountUpdatedAt: 0,
+    };
   }
 }
 
-async function selectSingleProviderHostReports(
+export interface SingleProviderSelectionResult {
+  reports: RawUsageReportEntryLike[];
+  targetAccountId: string | null;
+  targetAccountEmail: string | null;
+  expectedReportId: string | null;
+}
+
+export async function selectSingleProviderHostReports(
   hostReports: readonly RawUsageReportEntryLike[],
   provider: string,
   selectedAccountId?: string | null,
   model?: string | null,
-): Promise<RawUsageReportEntryLike[]> {
+  options?: {
+    defaultsOverride?: AntigravitlyPluginAccountDefaults;
+    targetAccountOverride?: AntigravitlyAccountInfo | null;
+    hostAgyEmailOverride?: string | null;
+  },
+): Promise<SingleProviderSelectionResult> {
   const prov = provider.toLowerCase();
   if (prov === "antigravity") {
-    const defaults = await readAntigravitlyPluginAccountDefaults();
+    const defaults =
+      options?.defaultsOverride ?? (await readAntigravitlyPluginAccountDefaults());
     const targetId = selectedAccountId?.trim() || defaults.activeAgyAccountId;
-    if (targetId) {
-      const isolatedReportId = `antigravitly-agy-accounts:${hashAccountKeySha256(`antigravitly:agy:${targetId}`)}`;
+    const isolatedReportId = targetId
+      ? `antigravitly-agy-accounts:${hashAccountKeySha256(`antigravitly:agy:${targetId}`)}`
+      : null;
+
+    // Fast path: exact isolated report already present in hostReports.
+    if (targetId && isolatedReportId) {
       const isolated = hostReports.find((r) => r.id === isolatedReportId);
-      if (isolated) return [isolated];
+      if (isolated) {
+        return {
+          reports: [isolated],
+          targetAccountId: targetId,
+          targetAccountEmail: isolated.account?.label?.trim() || null,
+          expectedReportId: isolatedReportId,
+        };
+      }
     }
-    const hostAgy = hostReports.find((r) => r.sourceId.toLowerCase() === "antigravity");
-    return hostAgy ? [hostAgy] : [];
+
+    const targetInfo =
+      targetId !== null
+        ? options?.targetAccountOverride !== undefined
+          ? options.targetAccountOverride
+          : await readAntigravitlyAccountInfo(targetId)
+        : null;
+    const targetEmail = targetInfo?.email ?? null;
+    const hostEmail =
+      options?.hostAgyEmailOverride !== undefined
+        ? options.hostAgyEmailOverride
+        : await resolveHostAntigravityAccountLabel().catch(() => null);
+
+    const matched = selectExactAccountHostReports({
+      hostReports,
+      provider: "antigravity",
+      targetAccountId: targetId,
+      expectedReportId: isolatedReportId,
+      targetAccountEmail: targetEmail,
+      hostAgyEmail: hostEmail,
+    });
+    return {
+      reports: matched,
+      targetAccountId: targetId,
+      targetAccountEmail: targetEmail ?? hostEmail ?? matched[0]?.account?.label?.trim() ?? null,
+      expectedReportId: matched[0]?.id ?? isolatedReportId,
+    };
   }
 
   if (isGeminiWebModelForHarness(prov, model)) {
-    const geminiReports = hostReports.filter(
-      (r) => r.sourceId.toLowerCase() === "antigravitly-gemini-web",
-    );
-    if (geminiReports.length === 0) return [];
-    const defaults = await readAntigravitlyPluginAccountDefaults();
+    const defaults =
+      options?.defaultsOverride ?? (await readAntigravitlyPluginAccountDefaults());
     const targetId = selectedAccountId?.trim() || defaults.defaultAccountId;
-    if (targetId) {
-      const exactId = `antigravitly-gemini-web:${hashAccountKeySha256(`antigravitly:gemini-web:${targetId}`)}`;
-      const exact = geminiReports.find((r) => r.id === exactId);
-      if (exact) return [exact];
+    const exactId = targetId
+      ? `antigravitly-gemini-web:${hashAccountKeySha256(`antigravitly:gemini-web:${targetId}`)}`
+      : null;
+    const matched = selectExactAccountHostReports({
+      hostReports,
+      provider: prov,
+      model,
+      targetAccountId: targetId,
+      expectedReportId: exactId,
+      targetAccountEmail: null,
+      hostAgyEmail: null,
+    });
+    if (matched.length > 0) {
+      return {
+        reports: matched,
+        targetAccountId: targetId,
+        targetAccountEmail: matched[0]?.account?.label?.trim() ?? null,
+        expectedReportId: matched[0]?.id ?? exactId,
+      };
     }
-    return [geminiReports[0]!];
+    const targetInfo =
+      targetId !== null
+        ? options?.targetAccountOverride !== undefined
+          ? options.targetAccountOverride
+          : await readAntigravitlyAccountInfo(targetId)
+        : null;
+    return {
+      reports: [],
+      targetAccountId: targetId,
+      targetAccountEmail: targetInfo?.email ?? null,
+      expectedReportId: exactId,
+    };
   }
 
-  return hostReports.filter((r) => usageSourceMatchesProvider(r.sourceId, provider));
+  return {
+    reports: hostReports.filter((r) => usageSourceMatchesProvider(r.sourceId, provider)),
+    targetAccountId: null,
+    targetAccountEmail: null,
+    expectedReportId: null,
+  };
 }
 
-function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUsageReport {
+function createUnavailableProviderUsagePlaceholder(
+  provider: string,
+  accountMeta?: { accountLabel?: string | null; reportId?: string | null },
+): FallbackUsageReport {
+  const accountLabel = accountMeta?.accountLabel?.trim() || null;
+  const customId = accountMeta?.reportId?.trim() || null;
   switch (provider) {
     case "claude":
       return {
-        id: "forkly-fallback:claude",
+        id: customId ?? "forkly-fallback:claude",
         sourceId: "claude",
         sourceLabel: "Claude",
         provider: "claude",
         icon: null,
         planLabel: null,
-        accountLabel: null,
+        accountLabel,
         status: "unavailable",
         message: "Sign in to Claude to view subscription limits",
         windows: [],
@@ -3385,13 +3536,13 @@ function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUs
       };
     case "codex":
       return {
-        id: "forkly-fallback:codex",
+        id: customId ?? "forkly-fallback:codex",
         sourceId: "codex",
         sourceLabel: "Codex",
         provider: "codex",
         icon: null,
         planLabel: null,
-        accountLabel: null,
+        accountLabel,
         status: "unavailable",
         message: "Sign in to Codex to view usage limits",
         windows: [],
@@ -3402,13 +3553,13 @@ function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUs
       };
     case "opencode":
       return {
-        id: "forkly-fallback:opencode",
+        id: customId ?? "forkly-fallback:opencode",
         sourceId: "opencode-go",
         sourceLabel: "OpenCode Go",
         provider: "opencode",
         icon: null,
         planLabel: null,
-        accountLabel: null,
+        accountLabel,
         status: "unavailable",
         message: "No active OpenCode Go subscription",
         windows: [],
@@ -3419,15 +3570,17 @@ function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUs
       };
     case "antigravitly":
       return {
-        id: "forkly-fallback:antigravitly",
+        id: customId ?? "forkly-fallback:antigravitly",
         sourceId: "antigravitly-gemini-web",
         sourceLabel: "Gemini",
         provider: "antigravitly",
         icon: null,
         planLabel: null,
-        accountLabel: null,
+        accountLabel,
         status: "unavailable",
-        message: "Refresh Gemini login in Antigravitly to view quota limits",
+        message: accountLabel
+          ? `Refresh quota or reconnect ${accountLabel} in Antigravitly`
+          : "Refresh Gemini login in Antigravitly to view quota limits",
         windows: [],
         balances: [],
         details: [],
@@ -3436,15 +3589,20 @@ function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUs
       };
     default:
       return {
-        id: `forkly-fallback:${provider}`,
-        sourceId: provider,
+        id: customId ?? `forkly-fallback:${provider}`,
+        sourceId: provider === "antigravity" && customId?.startsWith("antigravitly-agy-accounts:")
+          ? "antigravitly-agy-accounts"
+          : provider,
         sourceLabel: provider === "antigravity" ? "Antigravity" : provider,
         provider,
         icon: null,
         planLabel: null,
-        accountLabel: null,
+        accountLabel,
         status: "unavailable",
-        message: `Sign in to ${provider === "antigravity" ? "Antigravity" : provider} to view quota limits`,
+        message:
+          provider === "antigravity" && accountLabel
+            ? `Quota unavailable for ${accountLabel} — click refresh`
+            : `Sign in to ${provider === "antigravity" ? "Antigravity" : provider} to view quota limits`,
         windows: [],
         balances: [],
         details: [],
@@ -3457,7 +3615,7 @@ function createUnavailableProviderUsagePlaceholder(provider: string): FallbackUs
 const HOST_USAGE_CACHE_TTL_MS = 15_000;
 let hostUsageCache: { fetchedAt: number; reports: RawUsageReportEntryLike[] } | null = null;
 
-async function fetchHostFallbackUsageState(
+export async function fetchHostFallbackUsageState(
   provider: string,
   selectedAccountId?: string | null,
   model?: string | null,
@@ -3470,9 +3628,11 @@ async function fetchHostFallbackUsageState(
 
   return withLocalDaemon(async (daemon) => {
     const now = Date.now();
+    let usedCache = false;
     let hostReports: RawUsageReportEntryLike[];
     if (hostUsageCache && now - hostUsageCache.fetchedAt < HOST_USAGE_CACHE_TTL_MS) {
       hostReports = hostUsageCache.reports;
+      usedCache = true;
     } else {
       try {
         const res = await daemon.listUsageReports({ forceRefresh: false });
@@ -3483,14 +3643,32 @@ async function fetchHostFallbackUsageState(
       }
     }
 
-    const matched = await selectSingleProviderHostReports(
+    let selection = await selectSingleProviderHostReports(
       hostReports,
       provider,
       selectedAccountId,
       model,
     );
-    if (matched.length > 0) {
-      const needsHostAgyLabel = matched.some(
+
+    // On a cache miss for a specific account (e.g. just connected/reloaded), bypass the 15s cache once.
+    if (selection.reports.length === 0 && usedCache) {
+      try {
+        const freshRes = await daemon.listUsageReports({ forceRefresh: false });
+        hostReports = (freshRes?.reports ?? []) as unknown as RawUsageReportEntryLike[];
+        hostUsageCache = { fetchedAt: Date.now(), reports: hostReports };
+        selection = await selectSingleProviderHostReports(
+          hostReports,
+          provider,
+          selectedAccountId,
+          model,
+        );
+      } catch {
+        // Keep unavailable placeholder below.
+      }
+    }
+
+    if (selection.reports.length > 0) {
+      const needsHostAgyLabel = selection.reports.some(
         (r) => r.sourceId.toLowerCase() === "antigravity" && !r.account?.label?.trim(),
       );
       const hostAgyLabel = needsHostAgyLabel
@@ -3498,7 +3676,7 @@ async function fetchHostFallbackUsageState(
         : null;
       return {
         hasNativeAgentUsage: false,
-        fallbackUsageReports: matched.map((r) =>
+        fallbackUsageReports: selection.reports.map((r) =>
           normalizeUsageReportEntry(
             r,
             effectiveUsageProvider,
@@ -3510,7 +3688,12 @@ async function fetchHostFallbackUsageState(
 
     return {
       hasNativeAgentUsage: false,
-      fallbackUsageReports: [createUnavailableProviderUsagePlaceholder(effectiveUsageProvider)],
+      fallbackUsageReports: [
+        createUnavailableProviderUsagePlaceholder(effectiveUsageProvider, {
+          accountLabel: selection.targetAccountEmail,
+          reportId: selection.expectedReportId,
+        }),
+      ],
     };
   }).catch(() => ({
     hasNativeAgentUsage: false,

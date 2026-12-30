@@ -11,13 +11,16 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { StyleSheet, Text, View } from "react-native";
 import {
   AGY_ACCOUNT_META_KEY,
+  AGY_ACCOUNT_SELECTED_AT_META_KEY,
   LAST_TURN_ACCOUNT_META_KEY,
   LAST_TURN_AGY_ACCOUNT_META_KEY,
   LAST_TURN_WEB_ACCOUNT_META_KEY,
+  readEpochMs,
   resolveAgentAccountIds,
   RUNNING_AGY_ACCOUNT_META_KEY,
   RUNNING_WEB_ACCOUNT_META_KEY,
   WEB_ACCOUNT_META_KEY,
+  WEB_ACCOUNT_SELECTED_AT_META_KEY,
 } from "../shared/antigravitly-account";
 import {
   DEFAULT_FORKLY_SETTINGS,
@@ -26,15 +29,23 @@ import {
   type CacheAwarenessSnapshot,
   type ForklySettingsValues,
 } from "../shared/cacheAwareness";
-import { getCacheAwarenessRpc } from "../shared/contracts";
+import {
+  cancelScheduledSendRpc,
+  getCacheAwarenessRpc,
+  listScheduledSendsRpc,
+  runScheduledSendNowRpc,
+  type ScheduledSendRecord,
+} from "../shared/contracts";
 import { applyClientSettingsToSnapshot } from "./cache-countdown";
 import { setLivePluginTheme } from "./context-usage-card";
 import {
+  bumpScheduledSendsRevision,
   getCachedCacheAwareness,
   getCachedContextState,
   getCachedLiveAgentAccounts,
   getCachedLiveSelectedConfig,
   getContextWindowRevision,
+  getScheduledSendsRevision,
   isAgentBusy,
   setCachedCacheAwareness,
   setLiveAgentAccounts,
@@ -46,8 +57,10 @@ import {
   subscribeContextWindow,
   subscribeLiveAccount,
   subscribeLiveControls,
+  subscribeScheduledSends,
   syncAgentRunSource,
 } from "./native";
+import { ForklyScheduledSendsBanner } from "./scheduled-send";
 
 function useLiveForklySettings(): ForklySettingsValues {
   const settings = useSettings(forklySettings);
@@ -73,6 +86,64 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
 
   const settings = useLiveForklySettings();
   const fetchCacheAwareness = useRpc(getCacheAwarenessRpc);
+  const fetchScheduledSends = useRpc(listScheduledSendsRpc);
+  const cancelScheduledSend = useRpc(cancelScheduledSendRpc);
+  const runScheduledSendNow = useRpc(runScheduledSendNowRpc);
+  const scheduledRev = useSyncExternalStore(
+    subscribeScheduledSends,
+    getScheduledSendsRevision,
+    getScheduledSendsRevision,
+  );
+  const [scheduledItems, setScheduledItems] = useState<ScheduledSendRecord[]>([]);
+
+  useEffect(() => {
+    if (!agentId) {
+      setScheduledItems([]);
+      return;
+    }
+    let cancelled = false;
+    const load = () => {
+      void fetchScheduledSends({ agentId })
+        .then((res) => {
+          if (!cancelled) setScheduledItems(res.items);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [agentId, scheduledRev, fetchScheduledSends]);
+
+  const hasActiveScheduled = scheduledItems.some(
+    (item) => item.status === "pending" || item.status === "running",
+  );
+
+  useEffect(() => {
+    if (!agentId || !hasActiveScheduled) return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      void fetchScheduledSends({ agentId })
+        .then((res) => {
+          if (!cancelled) setScheduledItems(res.items);
+        })
+        .catch(() => undefined);
+    }, 5_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [agentId, hasActiveScheduled, fetchScheduledSends]);
+
+  const handleCancelScheduled = async (id: string) => {
+    await cancelScheduledSend({ id }).catch(() => undefined);
+    bumpScheduledSendsRevision();
+  };
+
+  const handleRunScheduledNow = async (id: string) => {
+    await runScheduledSendNow({ id }).catch(() => undefined);
+    bumpScheduledSendsRevision();
+  };
 
   // Sync staged composer provider/model/mode/thinking/options via the official SDK so staged
   // harness switches immediately drive Context Window usage and warm-cache checks.
@@ -87,10 +158,16 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     typeof liveComposer?.agent.metadata?.[AGY_ACCOUNT_META_KEY] === "string"
       ? (liveComposer.agent.metadata[AGY_ACCOUNT_META_KEY] as string).trim()
       : "";
+  const composerMetaAgySelectedAt = readEpochMs(
+    liveComposer?.agent.metadata?.[AGY_ACCOUNT_SELECTED_AT_META_KEY],
+  );
   const composerMetaWebId =
     typeof liveComposer?.agent.metadata?.[WEB_ACCOUNT_META_KEY] === "string"
       ? (liveComposer.agent.metadata[WEB_ACCOUNT_META_KEY] as string).trim()
       : "";
+  const composerMetaWebSelectedAt = readEpochMs(
+    liveComposer?.agent.metadata?.[WEB_ACCOUNT_SELECTED_AT_META_KEY],
+  );
   const composerOptionAccountId =
     typeof liveComposer?.agent.options?.accountId === "string"
       ? (liveComposer.agent.options.accountId as string).trim()
@@ -107,14 +184,16 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     });
   }, [agentId, composerProvider, composerModel, composerMode, composerThinking, composerOptions]);
 
-  // Bridge live Antigravity / Gemini account selection, running, and latest-used metadata
+  // Bridge live Antigravity / Gemini account selection, timestamps, running, and latest-used metadata
   // to Forkly's composer countdown and Context Window popover.
   const liveAccountSig = useAgent(agentId, (agent) => {
     const meta = agent.metadata ?? {};
     const read = (key: string) =>
       typeof meta[key] === "string" ? (meta[key] as string).trim() : "";
     const agyId = read(AGY_ACCOUNT_META_KEY);
+    const agySelAt = String(readEpochMs(meta[AGY_ACCOUNT_SELECTED_AT_META_KEY]));
     const webId = read(WEB_ACCOUNT_META_KEY);
+    const webSelAt = String(readEpochMs(meta[WEB_ACCOUNT_SELECTED_AT_META_KEY]));
     const runAgyId = read(RUNNING_AGY_ACCOUNT_META_KEY);
     const runWebId = read(RUNNING_WEB_ACCOUNT_META_KEY);
     const lastAgyId = read(LAST_TURN_AGY_ACCOUNT_META_KEY);
@@ -125,7 +204,9 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     const running = agent.status === "running" ? "1" : "0";
     return [
       agyId,
+      agySelAt,
       webId,
+      webSelAt,
       runAgyId,
       runWebId,
       lastAgyId,
@@ -141,7 +222,9 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     if (!agentId || liveAccountSig === null) return;
     const [
       agyId = "",
+      agySelAtRaw = "0",
       webId = "",
+      webSelAtRaw = "0",
       runAgyId = "",
       runWebId = "",
       lastAgyId = "",
@@ -151,13 +234,17 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
       model = "",
       running = "0",
     ] = liveAccountSig.split("|");
+    const agySelectedAt = Math.max(composerMetaAgySelectedAt, readEpochMs(agySelAtRaw));
+    const webSelectedAt = Math.max(composerMetaWebSelectedAt, readEpochMs(webSelAtRaw));
     const effectiveProv = composerProvider || prov;
     const resolved = resolveAgentAccountIds({
       agentProvider: prov,
       effectiveProvider: effectiveProv,
       metadata: {
         [AGY_ACCOUNT_META_KEY]: composerMetaAgyId || agyId,
+        [AGY_ACCOUNT_SELECTED_AT_META_KEY]: agySelectedAt,
         [WEB_ACCOUNT_META_KEY]: composerMetaWebId || webId,
+        [WEB_ACCOUNT_SELECTED_AT_META_KEY]: webSelectedAt,
         [RUNNING_AGY_ACCOUNT_META_KEY]: runAgyId,
         [RUNNING_WEB_ACCOUNT_META_KEY]: runWebId,
         [LAST_TURN_AGY_ACCOUNT_META_KEY]: lastAgyId,
@@ -174,6 +261,8 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
       model || null,
       resolved.agyAccountId,
       resolved.webAccountId,
+      agySelectedAt,
+      webSelectedAt,
     );
     syncAgentRunSource(agentId, "footer", running === "1");
   }, [
@@ -181,7 +270,9 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     liveAccountSig,
     composerProvider,
     composerMetaAgyId,
+    composerMetaAgySelectedAt,
     composerMetaWebId,
+    composerMetaWebSelectedAt,
     composerOptionAccountId,
   ]);
 
@@ -297,7 +388,17 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     return () => clearInterval(timer);
   }, [isWarm]);
 
-  if (!shouldInspect || !advisory) return null;
+  const scheduledBannerNode =
+    scheduledItems.length > 0 ? (
+      <ForklyScheduledSendsBanner
+        items={scheduledItems}
+        onCancel={handleCancelScheduled}
+        onRunNow={handleRunScheduledNow}
+        compact={layout.compact}
+      />
+    ) : null;
+
+  if (!shouldInspect || !advisory) return scheduledBannerNode;
 
   const currentSlotKey = activeSlotId ? `${agentId}:${activeSlotId}` : null;
   const expiredDueToTimer =
@@ -311,9 +412,9 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     currentSlotKey !== null &&
     sawWarmKeyRef.current === currentSlotKey;
 
-  // Strictly render nothing when cold/unavailable/switched-harness from the start (zero friction, zero warnings).
+  // Strictly render nothing for warm-cache when cold/unavailable/switched-harness from the start.
   if (!advisory.active && !justExpiredWhileOpen) {
-    return null;
+    return scheduledBannerNode;
   }
 
   const colors = theme.colors;
@@ -321,30 +422,33 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
 
   if (justExpiredWhileOpen) {
     return (
-      <View
-        testID="forkly-warm-cache-banner"
-        style={[
-          styles.banner,
-          {
-            paddingHorizontal: layout.compact ? 10 : 12,
-            paddingVertical: layout.compact ? 6 : 7,
-            backgroundColor: colors.surface1,
-            borderColor: colors.border,
-          },
-        ]}
-      >
-        <View style={styles.row}>
-          <Icon name="Check" size={13} color={colors.foregroundMuted} />
-          <Text
-            style={[
-              styles.headline,
-              { fontSize: fontSizeSm, color: colors.foregroundMuted },
-            ]}
-          >
-            Cache expired — 0 penalty
-          </Text>
+      <>
+        {scheduledBannerNode}
+        <View
+          testID="forkly-warm-cache-banner"
+          style={[
+            styles.banner,
+            {
+              paddingHorizontal: layout.compact ? 10 : 12,
+              paddingVertical: layout.compact ? 6 : 7,
+              backgroundColor: colors.surface1,
+              borderColor: colors.border,
+            },
+          ]}
+        >
+          <View style={styles.row}>
+            <Icon name="Check" size={13} color={colors.foregroundMuted} />
+            <Text
+              style={[
+                styles.headline,
+                { fontSize: fontSizeSm, color: colors.foregroundMuted },
+              ]}
+            >
+              Cache expired — 0 penalty
+            </Text>
+          </View>
         </View>
-      </View>
+      </>
     );
   }
 
@@ -363,44 +467,47 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
         : "Clock";
 
   return (
-    <View
-      testID="forkly-warm-cache-banner"
-      style={[
-        styles.banner,
-        {
-          paddingHorizontal: layout.compact ? 10 : 12,
-          paddingVertical: layout.compact ? 7 : 8,
-          backgroundColor: colors.surface1,
-          borderColor: advisory.tone === "warning" ? colors.statusWarning : colors.border,
-        },
-      ]}
-    >
-      <View style={styles.row}>
-        <Icon name={iconName} size={14} color={accentColor} />
-        <Text
-          style={[
-            styles.headline,
-            {
-              fontSize: fontSizeSm,
-              color: advisory.tone === "warning" ? colors.statusWarning : colors.foreground,
-            },
-          ]}
-        >
-          {advisory.headline}
-        </Text>
+    <>
+      {scheduledBannerNode}
+      <View
+        testID="forkly-warm-cache-banner"
+        style={[
+          styles.banner,
+          {
+            paddingHorizontal: layout.compact ? 10 : 12,
+            paddingVertical: layout.compact ? 7 : 8,
+            backgroundColor: colors.surface1,
+            borderColor: advisory.tone === "warning" ? colors.statusWarning : colors.border,
+          },
+        ]}
+      >
+        <View style={styles.row}>
+          <Icon name={iconName} size={14} color={accentColor} />
+          <Text
+            style={[
+              styles.headline,
+              {
+                fontSize: fontSizeSm,
+                color: advisory.tone === "warning" ? colors.statusWarning : colors.foreground,
+              },
+            ]}
+          >
+            {advisory.headline}
+          </Text>
+        </View>
+        {advisory.epochThrashingWarning ? (
+          <Text
+            testID="forkly-epoch-thrashing-note"
+            style={[
+              styles.subnote,
+              { fontSize: Math.max(11, fontSizeSm - 1), color: colors.foregroundMuted },
+            ]}
+          >
+            {advisory.epochThrashingWarning}
+          </Text>
+        ) : null}
       </View>
-      {advisory.epochThrashingWarning ? (
-        <Text
-          testID="forkly-epoch-thrashing-note"
-          style={[
-            styles.subnote,
-            { fontSize: Math.max(11, fontSizeSm - 1), color: colors.foregroundMuted },
-          ]}
-        >
-          {advisory.epochThrashingWarning}
-        </Text>
-      ) : null}
-    </View>
+    </>
   );
 }
 
@@ -416,6 +523,64 @@ export function ForklyWarmCacheTailTag(props: {
   const { agentId, theme } = props;
   const settings = useLiveForklySettings();
   const fetchCacheAwareness = useRpc(getCacheAwarenessRpc);
+  const fetchScheduledSends = useRpc(listScheduledSendsRpc);
+  const cancelScheduledSend = useRpc(cancelScheduledSendRpc);
+  const runScheduledSendNow = useRpc(runScheduledSendNowRpc);
+  const scheduledRev = useSyncExternalStore(
+    subscribeScheduledSends,
+    getScheduledSendsRevision,
+    getScheduledSendsRevision,
+  );
+  const [scheduledItems, setScheduledItems] = useState<ScheduledSendRecord[]>([]);
+
+  useEffect(() => {
+    if (!agentId) {
+      setScheduledItems([]);
+      return;
+    }
+    let cancelled = false;
+    const load = () => {
+      void fetchScheduledSends({ agentId })
+        .then((res) => {
+          if (!cancelled) setScheduledItems(res.items);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [agentId, scheduledRev, fetchScheduledSends]);
+
+  const hasActiveScheduled = scheduledItems.some(
+    (item) => item.status === "pending" || item.status === "running",
+  );
+
+  useEffect(() => {
+    if (!agentId || !hasActiveScheduled) return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      void fetchScheduledSends({ agentId })
+        .then((res) => {
+          if (!cancelled) setScheduledItems(res.items);
+        })
+        .catch(() => undefined);
+    }, 5_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [agentId, hasActiveScheduled, fetchScheduledSends]);
+
+  const handleCancelScheduled = async (id: string) => {
+    await cancelScheduledSend({ id }).catch(() => undefined);
+    bumpScheduledSendsRevision();
+  };
+
+  const handleRunScheduledNow = async (id: string) => {
+    await runScheduledSendNow({ id }).catch(() => undefined);
+    bumpScheduledSendsRevision();
+  };
 
   // Bridge live Antigravity / Gemini account selection, running, and latest-used metadata
   // so switching accounts invalidates (or restores) the warm-cache timer immediately.
@@ -424,7 +589,9 @@ export function ForklyWarmCacheTailTag(props: {
     const read = (key: string) =>
       typeof meta[key] === "string" ? (meta[key] as string).trim() : "";
     const agyId = read(AGY_ACCOUNT_META_KEY);
+    const agySelAt = String(readEpochMs(meta[AGY_ACCOUNT_SELECTED_AT_META_KEY]));
     const webId = read(WEB_ACCOUNT_META_KEY);
+    const webSelAt = String(readEpochMs(meta[WEB_ACCOUNT_SELECTED_AT_META_KEY]));
     const runAgyId = read(RUNNING_AGY_ACCOUNT_META_KEY);
     const runWebId = read(RUNNING_WEB_ACCOUNT_META_KEY);
     const lastAgyId = read(LAST_TURN_AGY_ACCOUNT_META_KEY);
@@ -432,14 +599,16 @@ export function ForklyWarmCacheTailTag(props: {
     const lastTurn = read(LAST_TURN_ACCOUNT_META_KEY);
     const prov = typeof agent.provider === "string" ? agent.provider.trim() : "";
     const model = typeof agent.model === "string" ? agent.model.trim() : "";
-    return [agyId, webId, runAgyId, runWebId, lastAgyId, lastWebId, lastTurn, prov, model].join("|");
+    return [agyId, agySelAt, webId, webSelAt, runAgyId, runWebId, lastAgyId, lastWebId, lastTurn, prov, model].join("|");
   });
 
   useEffect(() => {
     if (!agentId || liveAccountSig === null) return;
     const [
       agyId = "",
+      agySelAtRaw = "0",
       webId = "",
+      webSelAtRaw = "0",
       runAgyId = "",
       runWebId = "",
       lastAgyId = "",
@@ -448,12 +617,16 @@ export function ForklyWarmCacheTailTag(props: {
       prov = "",
       model = "",
     ] = liveAccountSig.split("|");
+    const agySelectedAt = readEpochMs(agySelAtRaw);
+    const webSelectedAt = readEpochMs(webSelAtRaw);
     const resolved = resolveAgentAccountIds({
       agentProvider: prov,
       effectiveProvider: prov,
       metadata: {
         [AGY_ACCOUNT_META_KEY]: agyId,
+        [AGY_ACCOUNT_SELECTED_AT_META_KEY]: agySelectedAt,
         [WEB_ACCOUNT_META_KEY]: webId,
+        [WEB_ACCOUNT_SELECTED_AT_META_KEY]: webSelectedAt,
         [RUNNING_AGY_ACCOUNT_META_KEY]: runAgyId,
         [RUNNING_WEB_ACCOUNT_META_KEY]: runWebId,
         [LAST_TURN_AGY_ACCOUNT_META_KEY]: lastAgyId,
@@ -469,6 +642,8 @@ export function ForklyWarmCacheTailTag(props: {
       model || null,
       resolved.agyAccountId,
       resolved.webAccountId,
+      agySelectedAt,
+      webSelectedAt,
     );
   }, [agentId, liveAccountSig]);
 

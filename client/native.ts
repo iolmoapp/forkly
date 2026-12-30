@@ -18,6 +18,7 @@ import {
 } from "react";
 import { Platform, Pressable, View } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
+import { isGeminiWebModelForHarness } from "../shared/antigravitly-account";
 import {
   DEFAULT_FORKLY_SETTINGS,
   type CacheAwarenessSnapshot,
@@ -40,10 +41,15 @@ import {
   type ContextAnchor,
   type ContextWindowData,
   type FallbackUsageReport,
+  type ScheduledSendRecord,
   type SelectedAgentConfig,
   type StagedProviderSwitch,
   type TurnMetricsEntry,
 } from "../shared/contracts";
+import {
+  formatLocalTimeInput,
+  shouldTriggerScheduleShortcut,
+} from "../shared/scheduled-send";
 import {
   formatDateTimeDdMmYyyyHhMm,
   mergePiTurnMetrics,
@@ -62,6 +68,10 @@ import {
   ForklyFallbackUsageSection,
   useLivePluginTheme,
 } from "./context-usage-card";
+import {
+  ForklyScheduledSendModal,
+  type ScheduleDefaultsSnapshot,
+} from "./scheduled-send";
 import type { HostToastLike, NativeForkClickTarget } from "./web";
 
 type JsxFn = (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
@@ -169,6 +179,30 @@ interface RegisteredForkHandler {
     reportId: string,
     provider: string,
   ) => Promise<{ report: FallbackUsageReport | null }>;
+  onGetScheduleDefaults?: (input: {
+    agentId?: string | null;
+    provider: string;
+    model?: string | null;
+    selectedAccountId?: string | null;
+  }) => Promise<ScheduleDefaultsSnapshot>;
+  onCreateScheduledSend?: (input: {
+    agentId?: string | null;
+    draftKey?: string | null;
+    workspaceId?: string | null;
+    cwd: string;
+    text: string;
+    images?: Array<{ data: string; mimeType: string }>;
+    attachments?: Array<Record<string, unknown>>;
+    scheduledForMs: number;
+    selectedConfig?: SelectedAgentConfig;
+    selectedAccountId?: string | null;
+  }) => Promise<{ item: ScheduledSendRecord }>;
+}
+
+interface ScheduledSendComposerContextValue {
+  sendShortcut: string;
+  clearNonce: number;
+  openModal: () => boolean;
 }
 
 interface PatchedRuntimeState {
@@ -191,8 +225,9 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v15");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v16");
 const PREV_PATCH_STATE_KEYS = [
+  Symbol.for("forkly.jsxRuntimePatch.v15"),
   Symbol.for("forkly.jsxRuntimePatch.v14"),
   Symbol.for("forkly.jsxRuntimePatch.v13"),
 ];
@@ -210,9 +245,10 @@ interface SharedForklyContexts {
   UserMsgCtx: ReturnType<typeof createContext<UserMessageContextValue | null>>;
   UserTimestampCtx: ReturnType<typeof createContext<number | null>>;
   FooterTimestampCtx: ReturnType<typeof createContext<string | null>>;
+  ScheduledSendCtx?: ReturnType<typeof createContext<ScheduledSendComposerContextValue | null>>;
 }
 
-function getSharedForklyContexts(): SharedForklyContexts {
+function getSharedForklyContexts(): Required<SharedForklyContexts> {
   const host = globalThis as Record<symbol, SharedForklyContexts | undefined>;
   let existing = host[SHARED_CONTEXTS_KEY];
   if (!existing) {
@@ -222,15 +258,24 @@ function getSharedForklyContexts(): SharedForklyContexts {
       UserMsgCtx: createContext<UserMessageContextValue | null>(null),
       UserTimestampCtx: createContext<number | null>(null),
       FooterTimestampCtx: createContext<string | null>(null),
+      ScheduledSendCtx: createContext<ScheduledSendComposerContextValue | null>(null),
     };
     host[SHARED_CONTEXTS_KEY] = existing;
+  } else if (!existing.ScheduledSendCtx) {
+    existing.ScheduledSendCtx = createContext<ScheduledSendComposerContextValue | null>(null);
   }
-  return existing;
+  return existing as Required<SharedForklyContexts>;
 }
 
 // Keep Context identities stable across hot plugin reloads so already-mounted tabs never lose Context Start or Turn stats.
-const { AgentCtx, BoundaryCtx, UserMsgCtx, UserTimestampCtx, FooterTimestampCtx } =
-  getSharedForklyContexts();
+const {
+  AgentCtx,
+  BoundaryCtx,
+  UserMsgCtx,
+  UserTimestampCtx,
+  FooterTimestampCtx,
+  ScheduledSendCtx,
+} = getSharedForklyContexts();
 
 // Live per-agent registries populated from Paseo's AgentControls and Composer props.
 const liveControlsByAgent = new Map<string, SelectedAgentConfig>();
@@ -315,6 +360,8 @@ const liveProviderByAgent = new Map<string, string>();
 const liveToastByAgent = new Map<string, HostToastLike>();
 const composerRestoreByAgent = new Map<string, ComposerRestoreFn>();
 const composerAttachmentsSetterByAgent = new Map<string, AttachmentsSetterFn>();
+const composerClearDraftByAgent = new Map<string, () => void>();
+const composerWorkspaceIdByAgent = new Map<string, string>();
 
 // Live per-agent Google account metadata (Antigravity / Gemini) bridged from Paseo's client state
 // so Forkly's warm-cache countdown invalidates immediately on account switches.
@@ -325,6 +372,8 @@ export interface LiveAgentAccountState {
   model?: string | null;
   agyAccountId?: string | null;
   webAccountId?: string | null;
+  agySelectedAt?: number;
+  webSelectedAt?: number;
 }
 const liveAccountByAgent = new Map<string, LiveAgentAccountState>();
 const liveAccountListeners = new Set<() => void>();
@@ -346,6 +395,8 @@ export function setLiveAgentAccounts(
   model?: string | null,
   agyAccountId?: string | null,
   webAccountId?: string | null,
+  agySelectedAt?: number,
+  webSelectedAt?: number,
 ): void {
   if (!agentId) return;
   const prev = liveAccountByAgent.get(agentId);
@@ -353,6 +404,8 @@ export function setLiveAgentAccounts(
   const nextModel = model !== undefined ? model : (prev?.model ?? null);
   const nextAgyAccountId = agyAccountId !== undefined ? agyAccountId : (prev?.agyAccountId ?? null);
   const nextWebAccountId = webAccountId !== undefined ? webAccountId : (prev?.webAccountId ?? null);
+  const nextAgySelectedAt = agySelectedAt !== undefined ? agySelectedAt : (prev?.agySelectedAt ?? 0);
+  const nextWebSelectedAt = webSelectedAt !== undefined ? webSelectedAt : (prev?.webSelectedAt ?? 0);
   if (
     prev &&
     prev.selectedAccountId === selectedAccountId &&
@@ -360,7 +413,9 @@ export function setLiveAgentAccounts(
     (prev.provider ?? null) === (nextProvider ?? null) &&
     (prev.model ?? null) === (nextModel ?? null) &&
     (prev.agyAccountId ?? null) === (nextAgyAccountId ?? null) &&
-    (prev.webAccountId ?? null) === (nextWebAccountId ?? null)
+    (prev.webAccountId ?? null) === (nextWebAccountId ?? null) &&
+    (prev.agySelectedAt ?? 0) === nextAgySelectedAt &&
+    (prev.webSelectedAt ?? 0) === nextWebSelectedAt
   ) {
     return;
   }
@@ -374,35 +429,62 @@ export function setLiveAgentAccounts(
     model: nextModel,
     agyAccountId: nextAgyAccountId,
     webAccountId: nextWebAccountId,
+    agySelectedAt: nextAgySelectedAt,
+    webSelectedAt: nextWebSelectedAt,
   });
   for (const listener of liveAccountListeners) listener();
 }
 
-// Tracks live composer account selection broadcasts from Antigravitly (works for both drafts and active chats).
+// Tracks live composer account selection broadcasts from Antigravitly across ALL platforms
+// (Desktop, Web, iOS, Android) via a shared globalThis pubsub bus plus window events on Web.
+interface CrossPluginAccountBus {
+  selectedByKind: Record<string, string>;
+  listeners: Set<() => void>;
+}
 interface ExternalAccountWindowLike {
   __antigravitlySelectedAccount?: Record<string, string>;
   addEventListener?: (type: string, listener: () => void) => void;
 }
+const ANTIGRAVITLY_ACCOUNT_BUS_KEY = Symbol.for("antigravitly.accountEvents.v1");
 let externalAccountSelectionVersion = 0;
 const externalAccountSelectionListeners = new Set<() => void>();
 let externalAccountSelectionAttached = false;
+
+function getCrossPluginAccountBus(): CrossPluginAccountBus {
+  const host = globalThis as Record<symbol, CrossPluginAccountBus | undefined>;
+  let bus = host[ANTIGRAVITLY_ACCOUNT_BUS_KEY];
+  if (!bus) {
+    bus = { selectedByKind: {}, listeners: new Set() };
+    host[ANTIGRAVITLY_ACCOUNT_BUS_KEY] = bus;
+  }
+  return bus;
+}
 
 function getExternalAccountWindow(): ExternalAccountWindowLike | null {
   const g = globalThis as unknown as { window?: ExternalAccountWindowLike };
   return g.window ?? null;
 }
 
+function onExternalAccountSelectionChanged(): void {
+  externalAccountSelectionVersion += 1;
+  // Clear cached draft reports so starring a new default never flashes the previous default's quota.
+  draftContextCache.clear();
+  for (const listener of externalAccountSelectionListeners) listener();
+}
+
 function ensureExternalAccountSelectionListener(): void {
-  const win = getExternalAccountWindow();
-  if (externalAccountSelectionAttached || !win?.addEventListener) return;
+  if (externalAccountSelectionAttached) return;
   externalAccountSelectionAttached = true;
-  try {
-    win.addEventListener("antigravitly:account-selected", () => {
-      externalAccountSelectionVersion += 1;
-      for (const listener of externalAccountSelectionListeners) listener();
-    });
-  } catch {
-    // Ignore non-DOM environments.
+  const bus = getCrossPluginAccountBus();
+  bus.listeners.add(onExternalAccountSelectionChanged);
+
+  const win = getExternalAccountWindow();
+  if (win?.addEventListener) {
+    try {
+      win.addEventListener("antigravitly:account-selected", onExternalAccountSelectionChanged);
+    } catch {
+      // Ignore non-DOM environments.
+    }
   }
 }
 
@@ -418,12 +500,14 @@ function getExternalAccountSelectionVersion(): number {
 }
 
 function readExternalSelectedAccountId(provider: string): string | null {
+  const key = provider === "antigravity" ? "antigravity" : "gemini-web";
+  const busVal = getCrossPluginAccountBus().selectedByKind[key];
+  if (typeof busVal === "string" && busVal.trim()) return busVal.trim();
   const win = getExternalAccountWindow();
   if (!win) return null;
   try {
     const map = win.__antigravitlySelectedAccount;
     if (!map) return null;
-    const key = provider === "antigravity" ? "antigravity" : "gemini-web";
     const val = map[key];
     return typeof val === "string" && val.trim() ? val.trim() : null;
   } catch {
@@ -724,6 +808,7 @@ export function setLiveForklySettings(next: ForklySettingsValues): void {
   const prev = liveForklySettings;
   if (
     prev.warmCacheAwarenessEnabled === next.warmCacheAwarenessEnabled &&
+    prev.scheduledSendEnabled === next.scheduledSendEnabled &&
     prev.anthropicTtlMinutes === next.anthropicTtlMinutes &&
     prev.openaiTtlMinutes === next.openaiTtlMinutes &&
     prev.googleTtlMinutes === next.googleTtlMinutes &&
@@ -733,6 +818,24 @@ export function setLiveForklySettings(next: ForklySettingsValues): void {
   }
   liveForklySettings = next;
   for (const listener of liveSettingsListeners) listener();
+}
+
+// Reactive revision counter for scheduled sends so chat footers & Settings update immediately.
+let scheduledSendsRevision = 0;
+const scheduledSendsListeners = new Set<() => void>();
+
+export function subscribeScheduledSends(listener: () => void): () => void {
+  scheduledSendsListeners.add(listener);
+  return () => scheduledSendsListeners.delete(listener);
+}
+
+export function getScheduledSendsRevision(): number {
+  return scheduledSendsRevision;
+}
+
+export function bumpScheduledSendsRevision(): void {
+  scheduledSendsRevision += 1;
+  for (const listener of scheduledSendsListeners) listener();
 }
 
 // Reactive per-agent Context Start anchor state (shared across UserMessage, TurnFooter, and MessageInput).
@@ -843,6 +946,10 @@ interface DraftSelectionSnapshot {
   serverId: string;
   provider: string;
   model: string | null;
+  modeId: string | null;
+  thinkingOptionId: string | null;
+  options: Record<string, unknown> | null;
+  workspaceId: string | null;
   contextWindowMaxTokens: number | null;
   isCompactLayout: boolean;
 }
@@ -881,6 +988,22 @@ function captureDraftControlsSnapshot(props: Record<string, unknown>): void {
     (typeof props.effectiveModelId === "string" && props.effectiveModelId.trim()) ||
     (typeof props.selectedModel === "string" && props.selectedModel.trim()) ||
     null;
+  const modeId =
+    typeof props.selectedMode === "string" && props.selectedMode.trim()
+      ? props.selectedMode.trim()
+      : null;
+  const thinkingOptionId =
+    typeof props.selectedThinkingOptionId === "string" && props.selectedThinkingOptionId.trim()
+      ? props.selectedThinkingOptionId.trim()
+      : null;
+  const options =
+    props.options && typeof props.options === "object" && !Array.isArray(props.options)
+      ? { ...(props.options as Record<string, unknown>) }
+      : null;
+  const workspaceId =
+    typeof props.workspaceId === "string" && props.workspaceId.trim()
+      ? props.workspaceId.trim()
+      : null;
 
   let contextWindowMaxTokens: number | null = null;
   if (model && Array.isArray(props.models)) {
@@ -916,8 +1039,12 @@ function captureDraftControlsSnapshot(props: Record<string, unknown>): void {
     prev.serverId === serverId &&
     prev.provider === provider &&
     prev.model === model &&
+    prev.modeId === modeId &&
+    prev.thinkingOptionId === thinkingOptionId &&
+    prev.workspaceId === workspaceId &&
     prev.contextWindowMaxTokens === contextWindowMaxTokens &&
-    prev.isCompactLayout === isCompactLayout
+    prev.isCompactLayout === isCompactLayout &&
+    JSON.stringify(prev.options ?? null) === JSON.stringify(options ?? null)
   ) {
     return;
   }
@@ -926,6 +1053,10 @@ function captureDraftControlsSnapshot(props: Record<string, unknown>): void {
     serverId,
     provider,
     model,
+    modeId,
+    thinkingOptionId,
+    options,
+    workspaceId,
     contextWindowMaxTokens,
     isCompactLayout,
   });
@@ -1504,6 +1635,17 @@ function resolveMutableJsxRuntime(): MutableJsxRuntime | null {
     }
   }
   return null;
+}
+
+function hasOwnServerHandler(
+  state: PatchedRuntimeState,
+  serverId: string | undefined,
+): boolean {
+  if (!serverId) return false;
+  for (const h of state.handlers) {
+    if (h.getOwnServerId() === serverId) return true;
+  }
+  return false;
 }
 
 function pickHandler(
@@ -2413,6 +2555,7 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       __forklyOrigType: OrigType,
       onSubmit: origOnSubmit,
       onQueue: origOnQueue,
+      onChangeText: origOnChangeText,
       beforeVoiceContent: origBeforeVoiceContent,
       ...props
     } = rawProps;
@@ -2421,8 +2564,148 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const inputMode = typeof props.inputMode === "string" ? props.inputMode : "chat";
     const isReadOnly = props.readOnly === true;
     const isAgentRunning = props.isAgentRunning === true;
+    const sendShortcut = typeof props.sendShortcut === "string" ? props.sendShortcut : "enter";
+    const cwd = typeof props.cwd === "string" && props.cwd.trim() ? props.cwd.trim() : "/";
+    const propValue = typeof props.value === "string" ? props.value : "";
+    const propAttachments = Array.isArray(props.attachments) ? props.attachments : [];
+
+    const agentCtx = useContext(AgentCtx);
     const applyingRef = useRef(false);
     const [isApplyingContext, setIsApplyingContext] = useState(false);
+
+    // Track live composer text so long-hold Send or Cmd+Enter captures the latest keystroke immediately.
+    const liveTextRef = useRef(propValue);
+    liveTextRef.current = propValue;
+    const liveAttachmentsRef = useRef<readonly unknown[]>(propAttachments);
+    liveAttachmentsRef.current = propAttachments;
+
+    const [scheduleModalState, setScheduleModalState] = useState<{
+      text: string;
+      attachments: unknown[];
+      selectedConfig: SelectedAgentConfig;
+      selectedAccountId: string | null;
+      isDraft: boolean;
+      workspaceId: string | null;
+      cwd: string;
+    } | null>(null);
+    const [clearNonce, setClearNonce] = useState(0);
+
+    const wrappedOnChangeText = useCallback(
+      (nextText: string) => {
+        liveTextRef.current = nextText;
+        if (typeof origOnChangeText === "function") {
+          (origOnChangeText as (t: string) => void)(nextText);
+        }
+      },
+      [origOnChangeText],
+    );
+
+    const openScheduleModal = useCallback((): boolean => {
+      if (isReadOnly || inputMode !== "chat" || !agentId) return false;
+      const settings = getLiveForklySettings();
+      if (!settings.scheduledSendEnabled) return false;
+      const handler = pickHandler(state, serverId);
+      if (!handler?.onCreateScheduledSend || !handler?.onGetScheduleDefaults) return false;
+
+      const text = liveTextRef.current;
+      const atts = [...liveAttachmentsRef.current];
+      if (!text.trim() && atts.length === 0) {
+        liveToastByAgent.get(agentId)?.show?.("Type a message first to schedule a send.", {
+          variant: "info",
+        });
+        return true;
+      }
+
+      const draftSel = getDraftSelection(agentId);
+      const isDraft = Boolean(draftSel);
+      const liveControls = getLiveSelectedConfig(agentId);
+      const liveAccount = getCachedLiveAgentAccounts(agentId);
+
+      const selectedConfig: SelectedAgentConfig = isDraft && draftSel
+        ? {
+            provider: draftSel.provider || "antigravity",
+            model: draftSel.model,
+            modeId: draftSel.modeId,
+            thinkingOptionId: draftSel.thinkingOptionId,
+            options: draftSel.options,
+          }
+        : {
+            provider:
+              liveControls?.provider ??
+              liveAccount?.provider ??
+              liveProviderByAgent.get(agentId) ??
+              agentCtx?.provider ??
+              "antigravity",
+            ...(liveControls?.model !== undefined ? { model: liveControls.model } : {}),
+            ...(liveControls?.modeId !== undefined ? { modeId: liveControls.modeId } : {}),
+            ...(liveControls?.thinkingOptionId !== undefined
+              ? { thinkingOptionId: liveControls.thinkingOptionId }
+              : {}),
+            ...(liveControls?.options !== undefined ? { options: liveControls.options } : {}),
+          };
+
+      const selectedAccountId = isDraft
+        ? readExternalSelectedAccountId(selectedConfig.provider || "antigravity")
+        : null;
+
+      setScheduleModalState({
+        text,
+        attachments: atts,
+        selectedConfig,
+        selectedAccountId,
+        isDraft,
+        workspaceId:
+          agentCtx?.workspaceId ??
+          draftSel?.workspaceId ??
+          composerWorkspaceIdByAgent.get(agentId) ??
+          null,
+        cwd,
+      });
+      return true;
+    }, [isReadOnly, inputMode, agentId, serverId, agentCtx?.provider, agentCtx?.workspaceId, cwd]);
+
+    const scheduleCtxValue = useMemo<ScheduledSendComposerContextValue | null>(
+      () =>
+        !isReadOnly && inputMode === "chat" && agentId.length > 0
+          ? { sendShortcut, clearNonce, openModal: openScheduleModal }
+          : null,
+      [isReadOnly, inputMode, agentId, sendShortcut, clearNonce, openScheduleModal],
+    );
+
+    const handleScheduledSuccess = useCallback(
+      (item: ScheduledSendRecord) => {
+        liveTextRef.current = "";
+        liveAttachmentsRef.current = [];
+        const clearDraftFn = composerClearDraftByAgent.get(agentId);
+        const restorer = composerRestoreByAgent.get(agentId);
+        if (restorer) {
+          restorer({ text: "", attachments: [] });
+        }
+        if (clearDraftFn) {
+          try {
+            clearDraftFn();
+          } catch {
+            // Best-effort draft store reset.
+          }
+        }
+        if (typeof origOnChangeText === "function") {
+          (origOnChangeText as (t: string) => void)("");
+        }
+        composerAttachmentsSetterByAgent.get(agentId)?.([]);
+        // Bump PromptEditor resetKey so native Android/iOS/Web TextInput clears immediately.
+        setClearNonce((n) => n + 1);
+        bumpScheduledSendsRevision();
+        const timeStr = formatLocalTimeInput(item.scheduledForMs);
+        const accSuffix = item.config.antigravitlyAccountLabel
+          ? ` (${item.config.antigravitlyAccountLabel})`
+          : "";
+        liveToastByAgent.get(agentId)?.show?.(
+          `Scheduled send for ${timeStr}${accSuffix}`,
+          { variant: "success" },
+        );
+      },
+      [agentId, origOnChangeText],
+    );
 
     const wrapDispatch = useCallback(
       (origFn: unknown, hideCountdownOnSend: boolean) => {
@@ -2482,16 +2765,68 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       [wrapDispatch, origOnQueue],
     );
 
+    // When an older Forkly bundle from another connected host wrapped MessageInput first,
+    // replace its injected draft/cache slot whenever this bundle owns serverId.
+    const ownsServer = hasOwnServerHandler(state, serverId);
+    const { strippedBeforeVoiceContent, alreadyInjectedBeforeVoice } = useMemo(() => {
+      const isForklySlotKey = (node: unknown): boolean => {
+        if (!isValidElement(node)) return false;
+        const k = typeof node.key === "string" ? node.key : "";
+        return k.includes("forkly-draft-context") || k.includes("forkly-composer-cache");
+      };
+      const hasForklySlot = (node: unknown): boolean => {
+        if (!isValidElement(node)) return false;
+        if (isForklySlotKey(node)) return true;
+        const ch = (node.props as { children?: unknown } | null)?.children;
+        if (Array.isArray(ch)) return ch.some(hasForklySlot);
+        return false;
+      };
+      if (!hasForklySlot(origBeforeVoiceContent)) {
+        return {
+          strippedBeforeVoiceContent: origBeforeVoiceContent,
+          alreadyInjectedBeforeVoice: false,
+        };
+      }
+      if (!ownsServer) {
+        return {
+          strippedBeforeVoiceContent: origBeforeVoiceContent,
+          alreadyInjectedBeforeVoice: true,
+        };
+      }
+      if (isForklySlotKey(origBeforeVoiceContent)) {
+        return { strippedBeforeVoiceContent: null, alreadyInjectedBeforeVoice: false };
+      }
+      if (isValidElement(origBeforeVoiceContent)) {
+        const ch = (origBeforeVoiceContent.props as { children?: unknown } | null)?.children;
+        if (Array.isArray(ch)) {
+          const remaining = ch.filter((c) => !hasForklySlot(c));
+          const unwrapped =
+            remaining.length === 0
+              ? null
+              : remaining.length === 1
+                ? remaining[0]
+                : state.origJsxs(Fragment, { children: remaining });
+          return { strippedBeforeVoiceContent: unwrapped, alreadyInjectedBeforeVoice: false };
+        }
+      }
+      return {
+        strippedBeforeVoiceContent: origBeforeVoiceContent,
+        alreadyInjectedBeforeVoice: true,
+      };
+    }, [origBeforeVoiceContent, ownsServer]);
+
     const shouldInjectDraftMeter =
-      origBeforeVoiceContent == null &&
+      !alreadyInjectedBeforeVoice &&
+      strippedBeforeVoiceContent == null &&
       inputMode === "chat" &&
       !isReadOnly &&
       agentId.length > 0 &&
       Boolean(serverId);
 
     const shouldInjectLiveCacheCountdown =
+      !alreadyInjectedBeforeVoice &&
       !shouldInjectDraftMeter &&
-      origBeforeVoiceContent != null &&
+      strippedBeforeVoiceContent != null &&
       inputMode === "chat" &&
       !isReadOnly &&
       agentId.length > 0;
@@ -2526,26 +2861,202 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
                     },
                     `forkly-composer-cache-boundary:${agentId}`,
                   ),
-                  origBeforeVoiceContent,
+                  strippedBeforeVoiceContent,
                 ],
               })
-            : origBeforeVoiceContent,
+            : strippedBeforeVoiceContent,
       [
         shouldInjectDraftMeter,
         shouldInjectLiveCacheCountdown,
         agentId,
         serverId,
         isAgentRunning,
-        origBeforeVoiceContent,
+        strippedBeforeVoiceContent,
       ],
     );
 
-    return origJsx(OrigType, {
+    const handler = pickHandler(state, serverId);
+    if (typeof OrigType !== "function" && (typeof OrigType !== "object" || OrigType === null)) {
+      return null;
+    }
+    const inputElement = origJsx(OrigType, {
       ...props,
+      onChangeText: wrappedOnChangeText,
       isSubmitLoading: Boolean(props.isSubmitLoading || isApplyingContext),
       beforeVoiceContent: resolvedBeforeVoiceContent,
       onSubmit: wrappedOnSubmit,
       ...(origOnQueue !== undefined ? { onQueue: wrappedOnQueue } : {}),
+    });
+
+    const modalNode =
+      scheduleModalState && handler?.onGetScheduleDefaults && handler?.onCreateScheduledSend
+        ? origJsx(
+            ForklySilentErrorBoundary,
+            {
+              resetKey: `sched:${agentId}`,
+              children: origJsx(ForklyScheduledSendModal, {
+                visible: true,
+                onClose: () => setScheduleModalState(null),
+                agentId: scheduleModalState.isDraft ? null : agentId,
+                draftKey: scheduleModalState.isDraft ? agentId : null,
+                workspaceId: scheduleModalState.workspaceId,
+                cwd: scheduleModalState.cwd,
+                text: scheduleModalState.text,
+                rawAttachments: scheduleModalState.attachments,
+                selectedConfig: scheduleModalState.selectedConfig,
+                selectedAccountId: scheduleModalState.selectedAccountId,
+                onLoadDefaults: handler.onGetScheduleDefaults,
+                onCreateSchedule: handler.onCreateScheduledSend,
+                onScheduled: handleScheduledSuccess,
+              }),
+            },
+            `forkly-schedule-modal:${agentId}`,
+          )
+        : null;
+
+    if (!scheduleCtxValue) {
+      return inputElement;
+    }
+
+    return origJsx(ScheduledSendCtx.Provider, {
+      value: scheduleCtxValue,
+      children: modalNode
+        ? state.origJsxs(Fragment, { children: [inputElement, modalNode] })
+        : inputElement,
+    });
+  }
+
+  function ForklySendButtonWrapper(rawProps: Record<string, unknown>) {
+    const {
+      __forklyOrigType: OrigType,
+      onDefaultSendAction: origOnDefaultSendAction,
+      onLongPressSend: origOnLongPressSend,
+      sendTooltipLabel: origTooltipLabel,
+      ...rest
+    } = rawProps;
+    const scheduleCtx = useContext(ScheduledSendCtx);
+    const settings = useSyncExternalStore(
+      subscribeLiveForklySettings,
+      getLiveForklySettings,
+      getLiveForklySettings,
+    );
+    const lastLongPressAtRef = useRef(0);
+    const enabled = Boolean(scheduleCtx && settings.scheduledSendEnabled);
+
+    const handleLongPress = useCallback(
+      (event?: unknown) => {
+        if (enabled && scheduleCtx) {
+          lastLongPressAtRef.current = Date.now();
+          if (scheduleCtx.openModal()) return;
+        }
+        if (typeof origOnLongPressSend === "function") {
+          (origOnLongPressSend as (ev?: unknown) => void)(event);
+        }
+      },
+      [enabled, scheduleCtx, origOnLongPressSend],
+    );
+
+    const handleDefaultSend = useCallback(
+      (event?: unknown) => {
+        // Guard against mouse-up / finger-lift accidentally triggering immediate send after long-hold.
+        if (Date.now() - lastLongPressAtRef.current < 450) return;
+        if (typeof origOnDefaultSendAction === "function") {
+          (origOnDefaultSendAction as (ev?: unknown) => void)(event);
+        }
+      },
+      [origOnDefaultSendAction],
+    );
+
+    const tooltipLabel = useMemo(() => {
+      if (!enabled || !scheduleCtx || typeof origTooltipLabel !== "string") {
+        return origTooltipLabel;
+      }
+      const keyHint = scheduleCtx.sendShortcut === "mod-enter" ? "⌘⇧↵" : "⌘↵";
+      return `${origTooltipLabel} · Hold or ${keyHint} to schedule`;
+    }, [enabled, scheduleCtx, origTooltipLabel]);
+
+    if (typeof OrigType !== "function" && (typeof OrigType !== "object" || OrigType === null)) {
+      return null;
+    }
+
+    return origJsx(OrigType, {
+      ...rest,
+      onDefaultSendAction: enabled ? handleDefaultSend : origOnDefaultSendAction,
+      onLongPressSend: enabled ? handleLongPress : origOnLongPressSend,
+      sendTooltipLabel: tooltipLabel,
+    });
+  }
+
+  function ForklyPromptEditorWrapper(rawProps: Record<string, unknown>) {
+    const {
+      __forklyOrigType: OrigType,
+      onKeyPress: origOnKeyPress,
+      ...rest
+    } = rawProps;
+    const scheduleCtx = useContext(ScheduledSendCtx);
+    const settings = useSyncExternalStore(
+      subscribeLiveForklySettings,
+      getLiveForklySettings,
+      getLiveForklySettings,
+    );
+    const enabled = Boolean(scheduleCtx && settings.scheduledSendEnabled);
+    const clearNonce = scheduleCtx?.clearNonce ?? 0;
+    const lastClearedNonceRef = useRef(clearNonce);
+
+    useEffect(() => {
+      if (clearNonce <= 0 || clearNonce === lastClearedNonceRef.current) return;
+      lastClearedNonceRef.current = clearNonce;
+      const edRef = rest.editorRef as
+        | {
+            current?: {
+              replaceText?: (text: string) => void;
+              clear?: () => void;
+              blur?: () => void;
+            } | null;
+          }
+        | undefined;
+      try {
+        edRef?.current?.replaceText?.("");
+        edRef?.current?.clear?.();
+        edRef?.current?.blur?.();
+      } catch {
+        // Best-effort native/web editor reset after scheduling.
+      }
+    }, [clearNonce, rest.editorRef]);
+
+    const handleKeyPress = useCallback(
+      (event: {
+        key?: string;
+        metaKey?: boolean;
+        ctrlKey?: boolean;
+        shiftKey?: boolean;
+        altKey?: boolean;
+        preventDefault?: () => void;
+      }) => {
+        if (
+          enabled &&
+          scheduleCtx &&
+          event &&
+          shouldTriggerScheduleShortcut(event, scheduleCtx.sendShortcut)
+        ) {
+          event.preventDefault?.();
+          scheduleCtx.openModal();
+          return;
+        }
+        if (typeof origOnKeyPress === "function") {
+          (origOnKeyPress as (ev: unknown) => void)(event);
+        }
+      },
+      [enabled, scheduleCtx, origOnKeyPress],
+    );
+
+    if (typeof OrigType !== "function" && (typeof OrigType !== "object" || OrigType === null)) {
+      return null;
+    }
+
+    return origJsx(OrigType, {
+      ...rest,
+      ...(enabled || typeof origOnKeyPress === "function" ? { onKeyPress: handleKeyPress } : {}),
     });
   }
 
@@ -2831,15 +3342,13 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     const selectedProvider = liveControls?.provider ?? null;
     const effectiveProvider =
       selectedProvider ?? liveAccount?.provider ?? (id ? liveProviderByAgent.get(id) : null) ?? null;
-    const selectedAccountId =
-      effectiveProvider === "antigravity"
-        ? (liveAccount?.agyAccountId ?? null)
-        : effectiveProvider === "antigravitly" ||
-            effectiveProvider === "pi" ||
-            effectiveProvider === "opencode" ||
-            effectiveProvider === "codex"
-          ? (liveAccount?.webAccountId ?? null)
-          : (liveAccount?.selectedAccountId ?? null);
+    const accountTriggerSig = [
+      liveAccount?.agyAccountId ?? "",
+      String(liveAccount?.agySelectedAt ?? 0),
+      liveAccount?.webAccountId ?? "",
+      String(liveAccount?.webSelectedAt ?? 0),
+      liveAccount?.selectedAccountId ?? "",
+    ].join("|");
     const selectedModel = liveControls?.model ?? null;
 
     const liveMetricsCount = Array.isArray(sessionMetrics) ? sessionMetrics.length : 0;
@@ -2860,11 +3369,12 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       let cancelled = false;
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
+      // Never pass a potentially stale client selectedAccountId for an existing agent; the daemon
+      // resolves the exact active account from fresh agent.metadata + Antigravitly settings.json.
       const load = (allowRetry: boolean) => {
         void handler
           .onLoadContextWindow!(id, {
             selectedProvider,
-            selectedAccountId,
             selectedModel,
           })
           .then((res) => {
@@ -2895,7 +3405,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       liveMetricsCount,
       liveMetricsSig,
       selectedProvider,
-      selectedAccountId,
+      effectiveProvider,
+      accountTriggerSig,
       selectedModel,
       extAccountVersion,
     ]);
@@ -3032,8 +3543,15 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       return null;
     }
 
-    // Never fall through to Paseo's AgentUsage on a draft chat (no daemon agent exists yet).
-    if (draftSelection) {
+    // Never fall through to Paseo's AgentUsage on a draft chat or on Antigravity / Gemini Web
+    // sessions (unpatched AgentUsage can show a stale session account instead of the selected one).
+    const activeModel = liveControls?.model ?? liveAccount?.model ?? draftSelection?.model ?? null;
+    if (
+      draftSelection ||
+      provider === "antigravity" ||
+      provider === "antigravitly" ||
+      isGeminiWebModelForHarness(provider, activeModel)
+    ) {
       return null;
     }
 
@@ -3078,6 +3596,8 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
     ForklyTurnTimingPressableWrapper,
     ForklyAssistantForkSlotWrapper,
     ForklyMessageInputWrapper,
+    ForklySendButtonWrapper,
+    ForklyPromptEditorWrapper,
     ForklyRewindMenuWrapper,
     ForklyContextWindowMeterWrapper,
     ForklyAgentUsageWrapper,
@@ -3137,6 +3657,8 @@ export function installNativeReactOverrides(
       ForklyTurnTimingPressableWrapper,
       ForklyAssistantForkSlotWrapper,
       ForklyMessageInputWrapper,
+      ForklySendButtonWrapper,
+      ForklyPromptEditorWrapper,
       ForklyRewindMenuWrapper,
       ForklyContextWindowMeterWrapper,
       ForklyAgentUsageWrapper,
@@ -3152,7 +3674,13 @@ export function installNativeReactOverrides(
         if (state!.handlers.size === 0) {
           return passthrough(type, props, key);
         }
-        if (props && typeof props === "object") {
+        // Never double-wrap an element already wrapped by another loaded Forkly bundle (multi-host version mix).
+        if (
+          props &&
+          typeof props === "object" &&
+          !("__forklyOrigType" in props) &&
+          !("__forklyProps" in props)
+        ) {
           const resolvedKey = key !== undefined ? key : props.key;
 
           // 0a. Observe live AgentControls snapshot (captures live + staged provider/model/mode/thinking/options).
@@ -3191,7 +3719,7 @@ export function installNativeReactOverrides(
             );
           }
 
-          // 0c. Observe Composer onChangeAttachments as fallback attachment restorer.
+          // 0c. Observe Composer onChangeAttachments, clearDraft, and workspaceId.
           if (
             typeof props.agentId === "string" &&
             typeof props.onChangeAttachments === "function" &&
@@ -3203,9 +3731,24 @@ export function installNativeReactOverrides(
               props.agentId,
               props.onChangeAttachments as AttachmentsSetterFn,
             );
+            if (typeof props.clearDraft === "function") {
+              setBoundedMap(
+                composerClearDraftByAgent,
+                props.agentId,
+                props.clearDraft as () => void,
+              );
+            }
+            if (typeof props.workspaceId === "string" && props.workspaceId.trim()) {
+              setBoundedMap(
+                composerWorkspaceIdByAgent,
+                props.agentId,
+                props.workspaceId.trim(),
+              );
+            }
           }
 
-          // 0d. Intercept MessageInput submit/queue so active Context Start windows sync before sending.
+          // 0d. Intercept MessageInput submit/queue so active Context Start windows sync before sending
+          // and provide ScheduledSendCtx for long-hold Send + Cmd/Ctrl+Enter scheduling.
           if (
             typeof props.onSubmit === "function" &&
             typeof props.voiceAgentId === "string" &&
@@ -3215,6 +3758,41 @@ export function installNativeReactOverrides(
           ) {
             return origJsx(
               ForklyMessageInputWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          // 0d-send. Intercept MessageInput's Send button (`V`) so long-hold opens Schedule Send.
+          if (
+            "onLongPressSend" in props &&
+            "onDefaultSendAction" in props &&
+            "isSendButtonDisabled" in props &&
+            !("isSend" in props) &&
+            typeof type === "function" &&
+            !("ref" in props) &&
+            type !== ForklySendButtonWrapper
+          ) {
+            return origJsx(
+              ForklySendButtonWrapper,
+              { ...props, __forklyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          // 0d-editor. Intercept MessageInput's PromptEditor (`j`) so Cmd/Ctrl+Enter opens Schedule Send
+          // and scheduled-send confirmation clears the native/web editor via editorRef.replaceText("").
+          if (
+            "editorRef" in props &&
+            "documentKey" in props &&
+            "reserveEnter" in props &&
+            typeof props.onChangeText === "function" &&
+            (typeof type === "function" || (typeof type === "object" && type !== null)) &&
+            !("ref" in props) &&
+            type !== ForklyPromptEditorWrapper
+          ) {
+            return origJsx(
+              ForklyPromptEditorWrapper,
               { ...props, __forklyOrigType: type },
               resolvedKey,
             );

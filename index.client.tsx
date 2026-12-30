@@ -25,6 +25,7 @@ import { ForklyChatFooter } from "./client/warm-cache-banner";
 import { installNativeForkOverride, type NativeForkClickTarget } from "./client/web";
 import {
   applyContextWindowRpc,
+  createScheduledSendRpc,
   finalizeRewindRpc,
   forkAtTurnRpc,
   forkFromUserMessageRpc,
@@ -33,6 +34,7 @@ import {
   getContextWindowDataRpc,
   getDraftContextWindowDataRpc,
   getListingAssetsRpc,
+  getScheduleDefaultsRpc,
   getTurnMetricsRpc,
   refreshUsageReportRpc,
   rewindToMessageRpc,
@@ -447,6 +449,36 @@ export default function contribute(client: PluginClientContext) {
     return client.rpc(refreshUsageReportRpc, { reportId, provider });
   };
 
+  const handleGetScheduleDefaults = async (input: {
+    agentId?: string | null;
+    provider: string;
+    model?: string | null;
+    selectedAccountId?: string | null;
+  }) => {
+    return client.rpc(getScheduleDefaultsRpc, input);
+  };
+
+  const handleCreateScheduledSend = async (input: {
+    agentId?: string | null;
+    draftKey?: string | null;
+    workspaceId?: string | null;
+    cwd: string;
+    text: string;
+    images?: Array<{ data: string; mimeType: string }>;
+    attachments?: Array<Record<string, unknown>>;
+    scheduledForMs: number;
+    selectedConfig?: {
+      provider?: string;
+      model?: string | null;
+      modeId?: string | null;
+      thinkingOptionId?: string | null;
+      options?: Record<string, unknown> | null;
+    };
+    selectedAccountId?: string | null;
+  }) => {
+    return client.rpc(createScheduledSendRpc, input);
+  };
+
   const handleSetContextAnchor = async (
     agentId: string,
     anchor: ContextAnchor | null,
@@ -526,6 +558,8 @@ export default function contribute(client: PluginClientContext) {
     onLoadCacheAwareness: handleLoadCacheAwareness,
     onLoadDraftContextWindow: handleLoadDraftContextWindow,
     onRefreshUsageReport: handleRefreshUsageReport,
+    onGetScheduleDefaults: handleGetScheduleDefaults,
+    onCreateScheduledSend: handleCreateScheduledSend,
   });
   if (stopReactOverrides) {
     cleanups.push(stopReactOverrides);

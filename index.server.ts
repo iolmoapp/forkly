@@ -23,9 +23,20 @@ import {
   syncSettings,
 } from "./server/handlers";
 import { closeLocalDaemonPool } from "./server/local-daemon";
+import {
+  cancelScheduledSend,
+  createScheduledSend,
+  getScheduleDefaults,
+  listScheduledSends,
+  runScheduledSendNow,
+  startScheduledSendRunner,
+  stopScheduledSendRunner,
+} from "./server/scheduled-sends";
 import { DEFAULT_FORKLY_SETTINGS, forklySettings } from "./shared/cacheAwareness";
 import {
   applyContextWindowRpc,
+  cancelScheduledSendRpc,
+  createScheduledSendRpc,
   finalizeRewindRpc,
   forkAtTurnRpc,
   forkFromUserMessageRpc,
@@ -34,10 +45,13 @@ import {
   getContextWindowDataRpc,
   getDraftContextWindowDataRpc,
   getListingAssetsRpc,
+  getScheduleDefaultsRpc,
   getTurnMetricsRpc,
+  listScheduledSendsRpc,
   listTurnsRpc,
   refreshUsageReportRpc,
   rewindToMessageRpc,
+  runScheduledSendNowRpc,
   setContextAnchorRpc,
   syncSettingsRpc,
 } from "./shared/contracts";
@@ -69,6 +83,13 @@ export default function contribute(server: PluginServerContext) {
   server.handle(refreshUsageReportRpc, refreshUsageReport);
   server.handle(getCacheAwarenessRpc, getCacheAwareness);
   server.handle(getListingAssetsRpc, getListingAssets);
+  server.handle(getScheduleDefaultsRpc, getScheduleDefaults);
+  server.handle(listScheduledSendsRpc, listScheduledSends);
+  server.handle(createScheduledSendRpc, createScheduledSend);
+  server.handle(cancelScheduledSendRpc, cancelScheduledSend);
+  server.handle(runScheduledSendNowRpc, runScheduledSendNow);
+
+  startScheduledSendRunner(server.notifications);
 
   const stopOpenHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.background || request.purpose !== "interactive") return;
@@ -95,6 +116,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return async () => {
+    stopScheduledSendRunner();
     stopSettingsSub();
     stopOpenHook();
     stopTurnAfterHook();

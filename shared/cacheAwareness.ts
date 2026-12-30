@@ -25,6 +25,7 @@ const GEMINI_4_WRITE_SURCHARGE_FROM_MS = Date.UTC(2027, 0, 12);
 
 export const forklySettingsSchema = z.object({
   warmCacheAwarenessEnabled: z.boolean().default(true),
+  scheduledSendEnabled: z.boolean().default(true),
   anthropicTtlMinutes: z.number().int().min(1).max(1440).default(DEFAULT_TTL_MINUTES.anthropic),
   openaiTtlMinutes: z.number().int().min(1).max(1440).default(DEFAULT_TTL_MINUTES.openai),
   googleTtlMinutes: z.number().int().min(1).max(1440).default(DEFAULT_TTL_MINUTES.google),
@@ -35,6 +36,7 @@ export type ForklySettingsValues = z.infer<typeof forklySettingsSchema>;
 
 export const DEFAULT_FORKLY_SETTINGS: ForklySettingsValues = {
   warmCacheAwarenessEnabled: true,
+  scheduledSendEnabled: true,
   anthropicTtlMinutes: DEFAULT_TTL_MINUTES.anthropic,
   openaiTtlMinutes: DEFAULT_TTL_MINUTES.openai,
   googleTtlMinutes: DEFAULT_TTL_MINUTES.google,

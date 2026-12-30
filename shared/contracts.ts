@@ -371,3 +371,118 @@ export const getListingAssetsRpc = defineRpc({
     antigravitlyAccountOrder: z.array(z.string()).optional(),
   }),
 });
+
+export const scheduledSendStatusSchema = z.enum([
+  "pending",
+  "running",
+  "sent",
+  "failed",
+  "cancelled",
+]);
+export type ScheduledSendStatus = z.infer<typeof scheduledSendStatusSchema>;
+
+export const scheduledSendAccountKindSchema = z.enum(["antigravity", "gemini-web"]);
+export type ScheduledSendAccountKind = z.infer<typeof scheduledSendAccountKindSchema>;
+
+export const scheduledSendConfigSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().nullable(),
+  modeId: z.string().nullable(),
+  thinkingOptionId: z.string().nullable(),
+  providerOptions: z.record(z.string(), z.unknown()).default({}),
+  antigravitlyAccountId: z.string().nullable(),
+  antigravitlyAccountKind: scheduledSendAccountKindSchema.nullable(),
+  antigravitlyAccountLabel: z.string().nullable(),
+});
+export type ScheduledSendConfig = z.infer<typeof scheduledSendConfigSchema>;
+
+export const scheduledSendRecordSchema = z.object({
+  id: z.string().min(1),
+  agentId: z.string().nullable(),
+  draftKey: z.string().nullable(),
+  agentTitle: z.string().nullable(),
+  workspaceId: z.string().nullable(),
+  cwd: z.string().min(1),
+  text: z.string(),
+  images: z
+    .array(z.object({ data: z.string(), mimeType: z.string() }))
+    .default([]),
+  attachments: z.array(z.record(z.string(), z.unknown())).default([]),
+  config: scheduledSendConfigSchema,
+  scheduledForMs: z.number().int().positive(),
+  createdAtMs: z.number().int().positive(),
+  status: scheduledSendStatusSchema,
+  executedAtMs: z.number().int().positive().nullable().optional(),
+  createdAgentId: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type ScheduledSendRecord = z.infer<typeof scheduledSendRecordSchema>;
+
+export const getScheduleDefaultsRpc = defineRpc({
+  name: "fork.schedule_defaults",
+  input: z.object({
+    agentId: z.string().nullable().optional(),
+    provider: z.string().min(1),
+    model: z.string().nullable().optional(),
+    selectedAccountId: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    accountId: z.string().nullable(),
+    accountKind: scheduledSendAccountKindSchema.nullable(),
+    accountLabel: z.string().nullable(),
+    accountEmail: z.string().nullable(),
+    nextQuotaResetAt: z.string().nullable(),
+  }),
+});
+
+export const listScheduledSendsRpc = defineRpc({
+  name: "fork.schedule_list",
+  input: z.object({
+    agentId: z.string().nullable().optional(),
+    includeCompleted: z.boolean().optional(),
+  }),
+  output: z.object({
+    items: z.array(scheduledSendRecordSchema),
+  }),
+});
+
+export const createScheduledSendRpc = defineRpc({
+  name: "fork.schedule_create",
+  input: z.object({
+    agentId: z.string().nullable().optional(),
+    draftKey: z.string().nullable().optional(),
+    workspaceId: z.string().nullable().optional(),
+    cwd: z.string().min(1),
+    text: z.string(),
+    images: z
+      .array(z.object({ data: z.string(), mimeType: z.string() }))
+      .optional(),
+    attachments: z.array(z.record(z.string(), z.unknown())).optional(),
+    scheduledForMs: z.number().int().positive(),
+    selectedConfig: selectedAgentConfigSchema.optional(),
+    selectedAccountId: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    item: scheduledSendRecordSchema,
+  }),
+});
+
+export const cancelScheduledSendRpc = defineRpc({
+  name: "fork.schedule_cancel",
+  input: z.object({
+    id: z.string().min(1),
+  }),
+  output: z.object({
+    cancelled: z.boolean(),
+  }),
+});
+
+export const runScheduledSendNowRpc = defineRpc({
+  name: "fork.schedule_run_now",
+  input: z.object({
+    id: z.string().min(1),
+  }),
+  output: z.object({
+    item: scheduledSendRecordSchema,
+  }),
+});

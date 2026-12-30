@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  AGY_ACCOUNT_META_KEY,
+  AGY_ACCOUNT_SELECTED_AT_META_KEY,
+  resolveAgentAccountIds,
+  WEB_ACCOUNT_META_KEY,
+  WEB_ACCOUNT_SELECTED_AT_META_KEY,
+} from "../shared/antigravitly-account.ts";
+import {
+  buildScheduledAccountPinMetadata,
+  buildSchedulePresets,
+  formatLocalDateInput,
+  formatLocalTimeInput,
+  formatRelativeScheduleCountdown,
+  parseLocalDateTimeInputs,
+  serializeComposerAttachmentsForSchedule,
+  shouldTriggerScheduleShortcut,
+} from "../shared/scheduled-send.ts";
+
+const ACC_INFO = "0dadb3d4-99a8-4e8a-8a43-a876c631a4a4";
+const ACC_IOLMO = "9b3d04d1-7354-4c50-99b1-c1b9c3b691d0";
+
+describe("Forkly Scheduled Send pure helpers & Antigravitly account pinning", () => {
+  it("parses and round-trips local date and time inputs and rejects invalid calendar dates", () => {
+    const sample = new Date(2026, 11, 30, 21, 45, 0, 0).getTime();
+    const dStr = formatLocalDateInput(sample);
+    const tStr = formatLocalTimeInput(sample);
+    assert.equal(dStr, "2026-12-30");
+    assert.equal(tStr, "21:45");
+    assert.equal(parseLocalDateTimeInputs(dStr, tStr), sample);
+
+    // Reject impossible dates like Feb 30 or hour 25.
+    assert.equal(parseLocalDateTimeInputs("2026-02-30", "10:00"), null);
+    assert.equal(parseLocalDateTimeInputs("2026-12-30", "25:00"), null);
+    assert.equal(parseLocalDateTimeInputs("bad", "10:00"), null);
+  });
+
+  it("includes a highlighted Quota reset +1m preset when nextQuotaResetAt is in the future", () => {
+    const now = new Date(2026, 11, 30, 17, 36, 0, 0).getTime();
+    const resetIso = new Date(now + 61 * 60_000).toISOString();
+    const presets = buildSchedulePresets(now, resetIso);
+    assert.equal(presets[0]?.id, "quota-reset");
+    assert.equal(presets[0]?.highlight, true);
+    assert.equal(presets[0]?.targetMs, Date.parse(resetIso) + 60_000);
+
+    // Past reset time is omitted cleanly.
+    const pastPresets = buildSchedulePresets(now, new Date(now - 60_000).toISOString());
+    assert.equal(pastPresets.some((p) => p.id === "quota-reset"), false);
+  });
+
+  it("formats relative countdown labels cleanly", () => {
+    const now = 1_700_000_000_000;
+    assert.equal(formatRelativeScheduleCountdown(now - 1000, now), "sending now");
+    assert.equal(formatRelativeScheduleCountdown(now + 45_000, now), "in 45s");
+    assert.equal(formatRelativeScheduleCountdown(now + 125_000, now), "in 2m 5s");
+    assert.equal(formatRelativeScheduleCountdown(now + 20 * 60_000, now), "in 20m");
+    assert.equal(formatRelativeScheduleCountdown(now + 90 * 60_000, now), "in 1h 30m");
+  });
+
+  it("matches Cmd/Ctrl+Enter when sendShortcut is enter and Cmd/Ctrl+Shift+Enter when mod-enter", () => {
+    assert.equal(
+      shouldTriggerScheduleShortcut({ key: "Enter", metaKey: true }, "enter"),
+      true,
+    );
+    assert.equal(
+      shouldTriggerScheduleShortcut({ key: "Enter", ctrlKey: true }, "enter"),
+      true,
+    );
+    assert.equal(
+      shouldTriggerScheduleShortcut({ key: "Enter" }, "enter"),
+      false,
+    );
+    assert.equal(
+      shouldTriggerScheduleShortcut({ key: "Enter", metaKey: true, shiftKey: true }, "enter"),
+      false,
+    );
+
+    assert.equal(
+      shouldTriggerScheduleShortcut({ key: "Enter", metaKey: true }, "mod-enter"),
+      false,
+    );
+    assert.equal(
+      shouldTriggerScheduleShortcut({ key: "Enter", metaKey: true, shiftKey: true }, "mod-enter"),
+      true,
+    );
+    assert.equal(
+      shouldTriggerScheduleShortcut({ key: "Enter", ctrlKey: true, shiftKey: true }, "mod-enter"),
+      true,
+    );
+  });
+
+  it("serializes workspace file, uploaded file, and inline image composer attachments", () => {
+    const res = serializeComposerAttachmentsForSchedule([
+      {
+        kind: "workspace_file",
+        path: "src/app.ts",
+        selection: { kind: "line_range", startLine: 10, endLine: 25 },
+      },
+      {
+        kind: "agent_attachment",
+        attachment: { type: "uploaded_file", id: "u1", fileName: "shot.png", path: "/tmp/shot.png" },
+      },
+      {
+        kind: "image",
+        data: "YWJj",
+        mimeType: "image/png",
+      },
+    ]);
+    assert.equal(res.attachments.length, 2);
+    assert.deepEqual(res.attachments[0], {
+      type: "text",
+      text: "Workspace file: src/app.ts\nLines: 10-25",
+    });
+    assert.equal(res.images.length, 1);
+    assert.deepEqual(res.images[0], { data: "YWJj", mimeType: "image/png" });
+  });
+
+  it("pins frozen Antigravitly account with timestamp strictly newer than later starred default changes", () => {
+    // Scheduled send froze ACC_IOLMO at t=1000; user starred ACC_INFO at t=5000; fires at t=4000 (clock skew) or t=6000.
+    const agyPin = buildScheduledAccountPinMetadata({
+      accountId: ACC_IOLMO,
+      accountKind: "antigravity",
+      defaultAccountUpdatedAt: 1000,
+      activeAgyAccountUpdatedAt: 5000,
+      nowMs: 4000,
+    });
+    assert.equal(agyPin[AGY_ACCOUNT_META_KEY], ACC_IOLMO);
+    assert.ok(Number(agyPin[AGY_ACCOUNT_SELECTED_AT_META_KEY]) > 5000);
+
+    // Verify Forkly/Antigravitly resolution honors the scheduled pin over the newer starred default!
+    const resolvedAgy = resolveAgentAccountIds({
+      agentProvider: "antigravity",
+      activeAgyAccountUpdatedAt: 5000,
+      metadata: agyPin,
+    });
+    assert.equal(resolvedAgy.quotaAccountId, ACC_IOLMO);
+
+    const webPin = buildScheduledAccountPinMetadata({
+      accountId: ACC_INFO,
+      accountKind: "gemini-web",
+      defaultAccountUpdatedAt: 8000,
+      activeAgyAccountUpdatedAt: 1000,
+      nowMs: 7500,
+    });
+    assert.equal(webPin[WEB_ACCOUNT_META_KEY], ACC_INFO);
+    assert.ok(Number(webPin[WEB_ACCOUNT_SELECTED_AT_META_KEY]) > 8000);
+
+    const resolvedWeb = resolveAgentAccountIds({
+      agentProvider: "antigravitly",
+      defaultAccountUpdatedAt: 8000,
+      metadata: webPin,
+    });
+    assert.equal(resolvedWeb.quotaAccountId, ACC_INFO);
+  });
+});

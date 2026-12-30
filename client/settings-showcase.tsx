@@ -7,16 +7,29 @@ import {
   SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
 import {
   DEFAULT_FORKLY_SETTINGS,
   forklySettings,
   type ForklySettingsValues,
 } from "../shared/cacheAwareness";
-import { getListingAssetsRpc } from "../shared/contracts";
-import { setForklyIconUri, setLiveForklySettings } from "./native";
+import {
+  cancelScheduledSendRpc,
+  getListingAssetsRpc,
+  listScheduledSendsRpc,
+  runScheduledSendNowRpc,
+} from "../shared/contracts";
+import { setLivePluginTheme } from "./context-usage-card";
+import {
+  bumpScheduledSendsRevision,
+  getScheduledSendsRevision,
+  setForklyIconUri,
+  setLiveForklySettings,
+  subscribeScheduledSends,
+} from "./native";
+import { ForklyScheduledSendsBanner } from "./scheduled-send";
 
 const ANTHROPIC_TTL_OPTIONS = [
   { label: "5 minutes (default)", value: "5" },
@@ -50,8 +63,21 @@ const PROVIDER_BADGES = [
 
 export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
   const fetchAssets = useRpc(getListingAssetsRpc);
+  const fetchScheduledSends = useRpc(listScheduledSendsRpc);
+  const cancelScheduledSend = useRpc(cancelScheduledSendRpc);
+  const runScheduledSendNow = useRpc(runScheduledSendNowRpc);
+  const queryClient = useQueryClient();
   const settings = useSettings(forklySettings);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const scheduledRev = useSyncExternalStore(
+    subscribeScheduledSends,
+    getScheduledSendsRevision,
+    getScheduledSendsRevision,
+  );
+
+  useEffect(() => {
+    setLivePluginTheme(theme);
+  }, [theme]);
 
   const currentSettings: ForklySettingsValues =
     settings.status === "ready" ? settings.values : DEFAULT_FORKLY_SETTINGS;
@@ -65,9 +91,36 @@ export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
   const updateSettings = useCallback(
     (patch: Partial<ForklySettingsValues>) => {
       if (settings.status !== "ready") return;
-      void settings.save({ ...settings.values, ...patch }, settings.revision);
+      const next = { ...settings.values, ...patch };
+      setLiveForklySettings(next);
+      void settings.save(next, settings.revision);
     },
     [settings],
+  );
+
+  const scheduledQuery = useQuery({
+    queryKey: ["forkly", "scheduled-sends", scheduledRev],
+    queryFn: () => fetchScheduledSends({}),
+    staleTime: 5_000,
+    refetchInterval: 10_000,
+  });
+
+  const handleCancelScheduled = useCallback(
+    async (id: string) => {
+      await cancelScheduledSend({ id }).catch(() => undefined);
+      bumpScheduledSendsRevision();
+      void queryClient.invalidateQueries({ queryKey: ["forkly", "scheduled-sends"] });
+    },
+    [cancelScheduledSend, queryClient],
+  );
+
+  const handleRunScheduledNow = useCallback(
+    async (id: string) => {
+      await runScheduledSendNow({ id }).catch(() => undefined);
+      bumpScheduledSendsRevision();
+      void queryClient.invalidateQueries({ queryKey: ["forkly", "scheduled-sends"] });
+    },
+    [runScheduledSendNow, queryClient],
   );
 
   const query = useQuery({
@@ -200,14 +253,6 @@ export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
     [colors, layout.compact],
   );
 
-  if (query.isLoading) {
-    return (
-      <View style={styles.loadingBox}>
-        <ActivityIndicator color={colors.accent} />
-      </View>
-    );
-  }
-
   const data = query.data;
   const media = data?.media ?? [];
   const safeIndex = media.length > 0 ? selectedIdx % media.length : 0;
@@ -220,6 +265,27 @@ export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
 
   return (
     <View style={styles.container}>
+      <SettingsSection title="Scheduled send">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Hold Send or Cmd/Ctrl+Enter to schedule"
+            hint="Long-hold the Send button (desktop & mobile) or press Cmd/Ctrl+Enter to schedule sending with the exact frozen harness, model, thinking level, access mode, and pinned Antigravitly account. Starring another account later will not change scheduled sends."
+            value={currentSettings.scheduledSendEnabled}
+            disabled={settings.status !== "ready" || settings.saving}
+            onValueChange={(value) => updateSettings({ scheduledSendEnabled: value })}
+          />
+        </SettingsCard>
+        {scheduledQuery.data?.items && scheduledQuery.data.items.length > 0 ? (
+          <ForklyScheduledSendsBanner
+            items={scheduledQuery.data.items}
+            onCancel={handleCancelScheduled}
+            onRunNow={handleRunScheduledNow}
+            compact={layout.compact}
+            showTargetTitle
+          />
+        ) : null}
+      </SettingsSection>
+
       <SettingsSection title="Warm-cache optimization">
         <SettingsCard>
           <SettingsSwitch

@@ -86,7 +86,10 @@ import {
   collectDraftContextWindowData,
   deleteAgentTurnMetricsArchive,
   inheritTurnMetricsArchiveOnFork,
+  listAntigravitlySavedAccounts,
+  readAntigravitlyPluginAccountDefaults,
   refreshFallbackUsageReport,
+  resolveHostAntigravityAccountLabel,
   type AgentLastUsageLike,
   type TimelineTurnTarget,
 } from "./turn-metrics";
@@ -2377,22 +2380,57 @@ async function resolveAgentAccountMeta(
   providerOverride?: string | null,
 ) {
   const effectiveProvider = providerOverride?.trim() || agent.provider;
-  const liveDetectedAgyAccountId =
+  const [liveDetectedAgyAccountId, defaults] = await Promise.all([
     effectiveProvider === "antigravity"
-      ? await detectLiveAgySessionAccountId(agent)
-      : null;
-  return resolveAgentAccountIds({
+      ? detectLiveAgySessionAccountId(agent)
+      : Promise.resolve(null),
+    readAntigravitlyPluginAccountDefaults(),
+  ]);
+  const resolved = resolveAgentAccountIds({
     agentProvider: agent.provider,
     effectiveProvider,
     metadata: agent.metadata,
     optionAccountId:
       typeof agent.options?.accountId === "string" ? agent.options.accountId : null,
     liveDetectedAgyAccountId,
+    defaultAccountUpdatedAt: defaults.defaultAccountUpdatedAt,
+    activeAgyAccountUpdatedAt: defaults.activeAgyAccountUpdatedAt,
   });
+
+  // Resolve the effective starred default account ID for warm-cache comparison when no manual override is active.
+  let effectiveConfiguredAccountId = resolved.configuredAccountId;
+  if (!effectiveConfiguredAccountId) {
+    if (effectiveProvider === "antigravity") {
+      if (defaults.activeAgyAccountId) {
+        effectiveConfiguredAccountId = defaults.activeAgyAccountId;
+      } else {
+        const [hostEmail, saved] = await Promise.all([
+          resolveHostAntigravityAccountLabel().catch(() => null),
+          listAntigravitlySavedAccounts().catch(() => []),
+        ]);
+        const hostMatch = hostEmail
+          ? saved.find((acc) => acc.email.toLowerCase() === hostEmail.toLowerCase())
+          : undefined;
+        effectiveConfiguredAccountId = hostMatch?.id ?? null;
+      }
+    } else if (
+      effectiveProvider === "antigravitly" ||
+      effectiveProvider === "pi" ||
+      effectiveProvider === "opencode" ||
+      effectiveProvider === "codex"
+    ) {
+      effectiveConfiguredAccountId = defaults.defaultAccountId;
+    }
+  }
+
+  return {
+    ...resolved,
+    configuredAccountId: effectiveConfiguredAccountId,
+  };
 }
 
 export async function getContextWindowData(
-  { agentId, selectedProvider, selectedAccountId, selectedModel }: RpcInput<typeof getContextWindowDataRpc>,
+  { agentId, selectedProvider, selectedModel }: RpcInput<typeof getContextWindowDataRpc>,
   { paseo }: PluginHandlerContext,
 ) {
   const [agent, entries, previousSessions] = await Promise.all([
@@ -2407,14 +2445,12 @@ export async function getContextWindowData(
     typeof selectedProvider === "string" && selectedProvider.trim() ? selectedProvider.trim() : null;
   const effectiveProvider = trimmedSelectedProvider ?? agent.provider;
   const isStagedSwitch = Boolean(trimmedSelectedProvider && trimmedSelectedProvider !== agent.provider);
+  // Always resolve quotaAccountId authoritatively on the server from fresh agent.metadata + Antigravitly
+  // settings.json so a stale client selectedAccountId can never show the wrong account's quota.
   const { quotaAccountId } = await resolveAgentAccountMeta(agent, effectiveProvider);
   const effectiveModel =
     (typeof selectedModel === "string" && selectedModel.trim() ? selectedModel.trim() : null) ??
     (!isStagedSwitch ? (agent.model ?? agent.runtimeInfo?.model ?? null) : null);
-  const effectiveAccountId =
-    (typeof selectedAccountId === "string" && selectedAccountId.trim()
-      ? selectedAccountId.trim()
-      : null) ?? quotaAccountId;
   return collectAgentContextWindowData({
     agentId,
     provider: agent.provider,
@@ -2422,7 +2458,7 @@ export async function getContextWindowData(
     model: effectiveModel,
     title: agent.title,
     cwd: agent.cwd,
-    selectedAccountId: effectiveAccountId,
+    selectedAccountId: quotaAccountId,
     lastUsage: agent.lastUsage,
     liveSessionMetrics: agent.sessionMetrics,
     segments,
