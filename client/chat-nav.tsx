@@ -161,7 +161,14 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
   let nativeListData: readonly unknown[] = [];
   let nativeDisengageFollow: (() => void) | null = null;
   let historyLoader: { hasOlderHistory: boolean; canLoadEarlier: boolean; onLoadEarlier: () => void } | null = null;
-  let pendingJumpPrevAfterLoad = false;
+  let pendingPrevLoad: {
+    beforeFirstUserId: string | null;
+    pagesRequested: number;
+    lastRequestAt: number;
+  } | null = null;
+  let pendingLoadRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeScrollAbort: AbortController | null = null;
+  let pendingSettleTimers: Array<ReturnType<typeof setTimeout>> = [];
 
   let scroll: ScrollSnapshot = INITIAL_SCROLL;
   const listeners = new Set<() => void>();
@@ -170,6 +177,29 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
   let lastJumpAtMs = 0;
   let lastJumpScrollTop: number | null = null;
   let pendingRafCancel: (() => void) | null = null;
+
+  const clearPendingLoad = () => {
+    pendingPrevLoad = null;
+    if (pendingLoadRetryTimer !== null) {
+      clearTimeout(pendingLoadRetryTimer);
+      pendingLoadRetryTimer = null;
+    }
+  };
+
+  const cancelActiveScroll = () => {
+    pendingRafCancel?.();
+    pendingRafCancel = null;
+    if (activeScrollAbort) {
+      try {
+        activeScrollAbort.abort();
+      } catch {
+        // Ignore abort error.
+      }
+      activeScrollAbort = null;
+    }
+    for (const t of pendingSettleTimers) clearTimeout(t);
+    pendingSettleTimers = [];
+  };
 
   const emit = () => {
     for (const listener of listeners) listener();
@@ -335,10 +365,10 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
     const target = users[targetIdx];
     if (!target) return;
 
+    clearPendingLoad();
     lastJumpUserId = target.id;
     lastJumpAtMs = Date.now();
-    pendingRafCancel?.();
-    pendingRafCancel = null;
+    cancelActiveScroll();
 
     if (Platform.OS === "web") {
       try {
@@ -346,19 +376,19 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
       } catch {
         // Ignore reveal error.
       }
-      // Call scrollToMessage with an aborted AbortController + null targetTop so Paseo
-      // disengages stick-to-bottom/followOutput (and scrolls the virtualizer to mount
-      // off-screen rows) while its top-inset settle loop never overrides our centering.
+      // Keep the AbortController alive while Paseo's virtualizer scrolls to mount off-screen rows;
+      // abort it the exact frame the row mounts so Paseo's top-inset settle loop never overrides centering.
       const vp = viewportRef.current;
+      let ac: AbortController | null = null;
       if (typeof vp?.scrollToMessage === "function") {
         try {
           if (typeof AbortController === "function") {
-            const ac = new AbortController();
+            ac = new AbortController();
+            activeScrollAbort = ac;
             vp.scrollToMessage(target.id, {
               signal: ac.signal,
               targetTop: () => null,
             });
-            ac.abort();
           } else {
             vp.scrollToMessage(target.id);
           }
@@ -369,6 +399,10 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
       const syncCenter = (): boolean => {
         const ok = alignWebElementMessageCenter(webScrollEl, target.id);
         if (ok) {
+          if (ac && !ac.signal.aborted) {
+            ac.abort();
+            if (activeScrollAbort === ac) activeScrollAbort = null;
+          }
           const m = readWebScrollMetrics(webScrollEl);
           if (m) {
             lastJumpScrollTop = m.scrollTop;
@@ -377,20 +411,25 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
         }
         return ok;
       };
-      syncCenter();
+      if (syncCenter()) {
+        pendingSettleTimers.push(setTimeout(() => { syncCenter(); }, 140));
+        emit();
+        return;
+      }
       let attempts = 0;
       const tryCenterFrame = () => {
         attempts += 1;
         const centered = syncCenter();
         if (centered) {
           // One settling pass after dynamic markdown/images finish layout.
-          setTimeout(() => {
-            syncCenter();
-          }, 140);
+          pendingSettleTimers.push(setTimeout(() => { syncCenter(); }, 140));
           return;
         }
-        if (attempts < 20) {
+        if (attempts < 45) {
           pendingRafCancel = scheduleWebRaf(tryCenterFrame);
+        } else if (ac && !ac.signal.aborted) {
+          ac.abort();
+          if (activeScrollAbort === ac) activeScrollAbort = null;
         }
       };
       pendingRafCancel = scheduleWebRaf(tryCenterFrame);
@@ -445,26 +484,87 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
     };
     scrollNativeOnce(false);
     if (list) {
-      setTimeout(() => {
-        scrollNativeOnce(false);
-      }, 140);
-      setTimeout(() => {
-        scrollNativeOnce(false);
-        const st = list.getState?.();
-        if (typeof st?.scroll === "number") {
-          lastJumpScrollTop = st.scroll;
-        }
-      }, 340);
+      pendingSettleTimers.push(setTimeout(() => { scrollNativeOnce(false); }, 140));
+      pendingSettleTimers.push(
+        setTimeout(() => {
+          scrollNativeOnce(false);
+          const st = list.getState?.();
+          if (typeof st?.scroll === "number") {
+            lastJumpScrollTop = st.scroll;
+          }
+        }, 340),
+      );
     }
     emit();
   };
 
+  /**
+   * Advances a pending back-in-time history load until a user message strictly older than
+   * `beforeFirstUserId` arrives in `items` / `nativeListData` (handles multi-page tool-only spans).
+   */
+  const advancePendingPrevLoad = () => {
+    const pending = pendingPrevLoad;
+    if (!pending) return;
+
+    const loadedUsers = getUserMessages();
+    if (pending.beforeFirstUserId === null) {
+      if (loadedUsers.length > 0) {
+        scrollToUserAnchor(loadedUsers, loadedUsers.length - 1);
+        return;
+      }
+    } else {
+      const anchorIdx = loadedUsers.findIndex((u) => u.id === pending.beforeFirstUserId);
+      if (anchorIdx > 0) {
+        scrollToUserAnchor(loadedUsers, anchorIdx - 1);
+        return;
+      }
+      // If the older page replaced or prepended completely different user IDs, jump to the latest newly prepended one.
+      if (anchorIdx === -1 && loadedUsers.length > 0 && pending.pagesRequested > 0) {
+        scrollToUserAnchor(loadedUsers, 0);
+        return;
+      }
+    }
+
+    // No older user message loaded yet: either request another page or stop if we reached the very beginning.
+    if (!historyLoader || !historyLoader.hasOlderHistory || pending.pagesRequested >= 40) {
+      clearPendingLoad();
+      if (Platform.OS === "web" && webScrollEl && typeof (webScrollEl as { scrollTop?: number }).scrollTop === "number") {
+        (webScrollEl as { scrollTop: number }).scrollTop = 0;
+      } else {
+        nativeListRef?.scrollToOffset?.({ offset: 0, animated: false });
+      }
+      emit();
+      return;
+    }
+
+    if (historyLoader.canLoadEarlier) {
+      const now = Date.now();
+      if (now - pending.lastRequestAt < 180) {
+        if (pendingLoadRetryTimer === null) {
+          pendingLoadRetryTimer = setTimeout(() => {
+            pendingLoadRetryTimer = null;
+            advancePendingPrevLoad();
+          }, 200);
+        }
+        return;
+      }
+      pending.pagesRequested += 1;
+      pending.lastRequestAt = now;
+      try {
+        historyLoader.onLoadEarlier();
+      } catch {
+        clearPendingLoad();
+        emit();
+      }
+    }
+  };
+
   const scrollReliablyToBottom = (fallback: () => void, isTimelineDetached: boolean) => {
+    clearPendingLoad();
     lastJumpUserId = null;
     lastJumpScrollTop = null;
     lastJumpAtMs = Date.now();
-    pendingRafCancel?.();
-    pendingRafCancel = null;
+    cancelActiveScroll();
 
     if (isTimelineDetached) {
       try {
@@ -561,22 +661,11 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
         lastJumpUserId = null;
         lastJumpAtMs = 0;
         lastJumpScrollTop = null;
-        pendingJumpPrevAfterLoad = false;
+        clearPendingLoad();
+        cancelActiveScroll();
       }
-      if (pendingJumpPrevAfterLoad) {
-        const loadedUsers = getUserMessages();
-        if (loadedUsers.length > 0) {
-          pendingJumpPrevAfterLoad = false;
-          const pos =
-            Platform.OS === "web"
-              ? resolveCurrentWebPosition(loadedUsers)
-              : resolveCurrentNativePosition(loadedUsers);
-          if (pos.prevIdx !== null) {
-            scrollToUserAnchor(loadedUsers, pos.prevIdx);
-          } else {
-            scrollToUserAnchor(loadedUsers, loadedUsers.length - 1);
-          }
-        }
+      if (pendingPrevLoad) {
+        setTimeout(() => advancePendingPrevLoad(), 0);
       }
       if (Platform.OS === "web" && webScrollEl) {
         const m = readWebScrollMetrics(webScrollEl);
@@ -587,8 +676,13 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
     },
     setHistoryLoader(loader) {
       const prevHas = Boolean(historyLoader?.hasOlderHistory);
+      const prevCan = Boolean(historyLoader?.canLoadEarlier);
       const nextHas = Boolean(loader?.hasOlderHistory);
+      const nextCan = Boolean(loader?.canLoadEarlier);
       historyLoader = loader;
+      if (pendingPrevLoad && (!nextHas || (nextCan && !prevCan))) {
+        setTimeout(() => advancePendingPrevLoad(), 0);
+      }
       if (prevHas !== nextHas) emit();
     },
     setWebScrollEl(el) {
@@ -608,6 +702,9 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
     setNativeListData(data) {
       if (nativeListData !== data) {
         nativeListData = data;
+        if (pendingPrevLoad) {
+          setTimeout(() => advancePendingPrevLoad(), 0);
+        }
         emit();
       }
     },
@@ -645,13 +742,9 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
     jumpToPreviousUserMessage() {
       const users = getUserMessages();
       if (users.length === 0) {
-        if (historyLoader?.hasOlderHistory && historyLoader.canLoadEarlier) {
-          pendingJumpPrevAfterLoad = true;
-          try {
-            historyLoader.onLoadEarlier();
-          } catch {
-            pendingJumpPrevAfterLoad = false;
-          }
+        if (historyLoader?.hasOlderHistory) {
+          pendingPrevLoad = { beforeFirstUserId: null, pagesRequested: 0, lastRequestAt: 0 };
+          advancePendingPrevLoad();
           return;
         }
         if (Platform.OS === "web" && webScrollEl && typeof (webScrollEl as { scrollTop?: number }).scrollTop === "number") {
@@ -667,18 +760,21 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
           : resolveCurrentNativePosition(users);
       if (prevIdx !== null) {
         scrollToUserAnchor(users, prevIdx);
-      } else if (historyLoader?.hasOlderHistory && historyLoader.canLoadEarlier) {
-        pendingJumpPrevAfterLoad = true;
-        try {
-          historyLoader.onLoadEarlier();
-        } catch {
-          pendingJumpPrevAfterLoad = false;
+      } else if (historyLoader?.hasOlderHistory) {
+        if (!pendingPrevLoad) {
+          pendingPrevLoad = {
+            beforeFirstUserId: users[0]?.id ?? null,
+            pagesRequested: 0,
+            lastRequestAt: 0,
+          };
         }
+        advancePendingPrevLoad();
       } else if (scroll.scrollTop > 24) {
         scrollToUserAnchor(users, 0);
       }
     },
     jumpToNextUserMessage(fallbackScrollToBottom, isTimelineDetached) {
+      clearPendingLoad();
       const users = getUserMessages();
       if (users.length === 0) {
         scrollReliablyToBottom(fallbackScrollToBottom, isTimelineDetached);
@@ -697,8 +793,8 @@ export function createForklyStreamNavController(): ForklyStreamNavController {
     dispose() {
       stopWebObserver?.();
       stopWebObserver = null;
-      pendingRafCancel?.();
-      pendingRafCancel = null;
+      clearPendingLoad();
+      cancelActiveScroll();
       listeners.clear();
     },
   };
@@ -913,7 +1009,8 @@ interface MutableNavJsxRuntime {
   [key: symbol]: unknown;
 }
 
-const NAV_PATCH_KEY = Symbol.for("forkly.chatNavPatch.v2");
+const NAV_PATCH_KEY = Symbol.for("forkly.chatNavPatch.v3");
+const PREV_NAV_PATCH_KEYS = [Symbol.for("forkly.chatNavPatch.v2")] as const;
 
 type NavPatchHandler = (
   orig: NavJsxFn,
@@ -1216,6 +1313,13 @@ export function installForklyChatNav(): () => void {
     nextId: 2,
     handlers: [{ id: 1, fn: handler }],
   };
+  // Deactivate older chatNavPatch wrappers without rewinding jsx-runtime so sibling plugins stay intact.
+  for (const prevKey of PREV_NAV_PATCH_KEYS) {
+    const prev = rt[prevKey] as NavPatchState | undefined;
+    if (prev && Array.isArray(prev.handlers)) {
+      prev.active = false;
+    }
+  }
   const origJsx = rt.jsx;
   const origJsxs = rt.jsxs;
 

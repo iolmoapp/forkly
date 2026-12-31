@@ -217,7 +217,9 @@ interface PatchedRuntimeState {
   wrappedJsx?: JsxFn;
   wrappedJsxs?: JsxFn;
   handlers: Set<RegisteredForkHandler>;
+  ownHandlers?: Set<RegisteredForkHandler>;
   prevStates?: PatchedRuntimeState[];
+  migratedFromPrev?: Map<PatchedRuntimeState, Set<RegisteredForkHandler>>;
 }
 
 interface ComposerRestorePayload {
@@ -229,8 +231,9 @@ interface ComposerRestorePayload {
 type ComposerRestoreFn = (payload: ComposerRestorePayload) => void;
 type AttachmentsSetterFn = (attachments: unknown[]) => void;
 
-const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v18");
+const PATCH_STATE_KEY = Symbol.for("forkly.jsxRuntimePatch.v19");
 const PREV_PATCH_STATE_KEYS = [
+  Symbol.for("forkly.jsxRuntimePatch.v18"),
   Symbol.for("forkly.jsxRuntimePatch.v17"),
   Symbol.for("forkly.jsxRuntimePatch.v16"),
   Symbol.for("forkly.jsxRuntimePatch.v15"),
@@ -1383,33 +1386,77 @@ function getIconSnapshot(): string | null {
   return forklyIconUri;
 }
 
-// Shared reactive host Antigravity email label and Antigravitly account order so Paseo's
-// Settings/Sidebar Usage renders email-only labels with Antigravity accounts first, then Gemini.
+// Per-host reactive Antigravity email label and Antigravitly account order so Paseo's
+// Settings/Sidebar Usage renders email-only labels without cross-host email leakage.
 interface HostAgyUsageMeta {
   label: string | null;
   accountOrder: readonly string[];
 }
 
-let hostAgyUsageMeta: HostAgyUsageMeta = { label: null, accountOrder: [] };
+const EMPTY_HOST_AGY_META: HostAgyUsageMeta = { label: null, accountOrder: [] };
+const hostAgyUsageMetaByServerId = new Map<string, HostAgyUsageMeta>();
+let fallbackHostAgyUsageMeta: HostAgyUsageMeta = EMPTY_HOST_AGY_META;
 const hostAgyLabelListeners = new Set<() => void>();
 
-export function setHostAgyAccountLabel(label: string | null): void {
-  const clean = label?.trim() || null;
-  if (hostAgyUsageMeta.label === clean) return;
-  hostAgyUsageMeta = { ...hostAgyUsageMeta, label: clean };
+function notifyHostAgyLabelListeners(): void {
   for (const listener of hostAgyLabelListeners) listener();
 }
 
-export function setAntigravitlyAccountOrder(order: readonly string[]): void {
+export function setHostAgyAccountLabel(label: string | null, serverId?: string | null): void {
+  const clean = label?.trim().toLowerCase() || null;
+  const sid = serverId?.trim() || "";
+  if (sid) {
+    const prev = hostAgyUsageMetaByServerId.get(sid) ?? EMPTY_HOST_AGY_META;
+    if (prev.label === clean) return;
+    const next: HostAgyUsageMeta = { ...prev, label: clean };
+    hostAgyUsageMetaByServerId.set(sid, next);
+    if (hostAgyUsageMetaByServerId.size <= 1) {
+      fallbackHostAgyUsageMeta = next;
+    } else {
+      fallbackHostAgyUsageMeta = EMPTY_HOST_AGY_META;
+    }
+    notifyHostAgyLabelListeners();
+    return;
+  }
+  if (hostAgyUsageMetaByServerId.size > 0) return;
+  if (fallbackHostAgyUsageMeta.label === clean) return;
+  fallbackHostAgyUsageMeta = { ...fallbackHostAgyUsageMeta, label: clean };
+  notifyHostAgyLabelListeners();
+}
+
+export function setAntigravitlyAccountOrder(
+  order: readonly string[],
+  serverId?: string | null,
+): void {
   const clean = order.map((item) => item.trim().toLowerCase()).filter(Boolean);
+  const sid = serverId?.trim() || "";
+  if (sid) {
+    const prev = hostAgyUsageMetaByServerId.get(sid) ?? EMPTY_HOST_AGY_META;
+    if (
+      clean.length === prev.accountOrder.length &&
+      clean.every((item, idx) => item === prev.accountOrder[idx])
+    ) {
+      return;
+    }
+    const next: HostAgyUsageMeta = { ...prev, accountOrder: clean };
+    hostAgyUsageMetaByServerId.set(sid, next);
+    if (hostAgyUsageMetaByServerId.size <= 1) {
+      fallbackHostAgyUsageMeta = next;
+    } else {
+      fallbackHostAgyUsageMeta = EMPTY_HOST_AGY_META;
+    }
+    notifyHostAgyLabelListeners();
+    return;
+  }
+  if (hostAgyUsageMetaByServerId.size > 0) return;
   if (
-    clean.length === hostAgyUsageMeta.accountOrder.length &&
-    clean.every((item, idx) => item === hostAgyUsageMeta.accountOrder[idx])
+    clean.length === fallbackHostAgyUsageMeta.accountOrder.length &&
+    clean.every((item, idx) => item === fallbackHostAgyUsageMeta.accountOrder[idx])
   ) {
     return;
   }
-  hostAgyUsageMeta = { ...hostAgyUsageMeta, accountOrder: clean };
-  for (const listener of hostAgyLabelListeners) listener();
+  fallbackHostAgyUsageMeta = { ...fallbackHostAgyUsageMeta, accountOrder: clean };
+  notifyHostAgyLabelListeners();
 }
 
 function subscribeHostAgyLabel(listener: () => void): () => void {
@@ -1417,8 +1464,23 @@ function subscribeHostAgyLabel(listener: () => void): () => void {
   return () => hostAgyLabelListeners.delete(listener);
 }
 
-function getHostAgyUsageMetaSnapshot(): HostAgyUsageMeta {
-  return hostAgyUsageMeta;
+function getHostAgyUsageMetaSnapshot(serverId?: string): HostAgyUsageMeta {
+  if (serverId) {
+    return hostAgyUsageMetaByServerId.get(serverId) ?? EMPTY_HOST_AGY_META;
+  }
+  if (hostAgyUsageMetaByServerId.size === 1) {
+    const only = hostAgyUsageMetaByServerId.values().next().value;
+    if (only) return only;
+  }
+  if (hostAgyUsageMetaByServerId.size > 1) {
+    for (const entry of hostAgyUsageMetaByServerId.values()) {
+      if (entry.accountOrder.length > 0) {
+        return { label: null, accountOrder: entry.accountOrder };
+      }
+    }
+    return EMPTY_HOST_AGY_META;
+  }
+  return fallbackHostAgyUsageMeta;
 }
 
 function unwrapAssistantReply(raw: unknown): Record<string, unknown> | null {
@@ -3636,10 +3698,14 @@ function createForklyRuntimeComponents(state: PatchedRuntimeState) {
       storedProps && Object.keys(clonedProps).length > 0
         ? { ...baseProps, ...clonedProps }
         : baseProps;
+    const serverId =
+      typeof mergedProps.serverId === "string" && mergedProps.serverId.trim()
+        ? mergedProps.serverId.trim()
+        : undefined;
     const meta = useSyncExternalStore(
       subscribeHostAgyLabel,
-      getHostAgyUsageMetaSnapshot,
-      getHostAgyUsageMetaSnapshot,
+      () => getHostAgyUsageMetaSnapshot(serverId),
+      () => getHostAgyUsageMetaSnapshot(serverId),
     );
     const patched = patchHostAgyLabelInProps(mergedProps, meta.label, meta.accountOrder);
     return Array.isArray(patched.children)
@@ -3687,17 +3753,25 @@ export function installNativeReactOverrides(
   if (!state) {
     const restoreJsx = runtime.jsx;
     const restoreJsxs = runtime.jsxs;
-    // Supersede any older in-memory Forkly jsx-runtime wrapper (e.g. an un-updated remote host)
-    // so wrappers never double-wrap or collide on __forklyOrigType while still serving all hosts.
+    // Never rewind origJsx/origJsxs to prev.origJsx: doing so amputates sibling plugins
+    // (Sidebarly, Syncly, Antigravitly, Attachly, Pillsly) wrapped between older Forkly and now.
+    // Instead keep the full jsx-runtime chain intact and migrate older Forkly handlers here so
+    // the older wrapper becomes a zero-cost passthrough.
     const prevStates: PatchedRuntimeState[] = [];
-    let origJsx = restoreJsx;
-    let origJsxs = restoreJsxs;
+    const migratedFromPrev = new Map<PatchedRuntimeState, Set<RegisteredForkHandler>>();
+    const origJsx = restoreJsx;
+    const origJsxs = restoreJsxs;
+    const handlers = new Set<RegisteredForkHandler>();
     for (const prevKey of PREV_PATCH_STATE_KEYS) {
       const prev = runtime[prevKey] as PatchedRuntimeState | undefined;
-      if (prev && typeof prev.origJsx === "function" && typeof prev.origJsxs === "function") {
+      if (prev && prev.handlers && typeof prev.handlers.clear === "function") {
         prevStates.push(prev);
-        origJsx = prev.origJsx;
-        origJsxs = prev.origJsxs;
+        if (prev.handlers.size > 0) {
+          const snapshot = new Set<RegisteredForkHandler>(prev.handlers);
+          migratedFromPrev.set(prev, snapshot);
+          for (const h of snapshot) handlers.add(h);
+          prev.handlers.clear();
+        }
       }
     }
     state = {
@@ -3705,8 +3779,10 @@ export function installNativeReactOverrides(
       origJsxs,
       restoreJsx,
       restoreJsxs,
-      handlers: new Set(),
+      handlers,
+      ownHandlers: new Set(),
       prevStates,
+      migratedFromPrev,
     };
     const {
       ForklyAgentProvider,
@@ -4187,14 +4263,26 @@ export function installNativeReactOverrides(
   }
 
   state.handlers.add(options);
+  state.ownHandlers?.add(options);
   const stopChatNav = installForklyChatNav();
   return () => {
     stopChatNav();
     state!.handlers.delete(options);
-    if (state!.handlers.size === 0 && runtime[PATCH_STATE_KEY] === state) {
-      const hasActivePrev = Boolean(state!.prevStates?.some((p) => p.handlers.size > 0));
-      const targetJsx = hasActivePrev ? (state!.restoreJsx ?? state!.origJsx) : state!.origJsx;
-      const targetJsxs = hasActivePrev ? (state!.restoreJsxs ?? state!.origJsxs) : state!.origJsxs;
+    state!.ownHandlers?.delete(options);
+    const remainingOwn = state!.ownHandlers ? state!.ownHandlers.size : state!.handlers.size;
+    if (remainingOwn === 0 && runtime[PATCH_STATE_KEY] === state) {
+      // Restore migrated handlers back to still-loaded older Forkly bundles before unwrapping.
+      if (state!.migratedFromPrev) {
+        for (const [prev, migrated] of state!.migratedFromPrev) {
+          for (const h of migrated) {
+            state!.handlers.delete(h);
+            prev.handlers.add(h);
+          }
+        }
+        state!.migratedFromPrev.clear();
+      }
+      const targetJsx = state!.restoreJsx ?? state!.origJsx;
+      const targetJsxs = state!.restoreJsxs ?? state!.origJsxs;
       if (runtime.jsx === state!.wrappedJsx) {
         runtime.jsx = targetJsx;
       }

@@ -64,11 +64,15 @@ export default function contribute(client: PluginClientContext) {
   const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   const inFlightForkKeys = new Set<string>();
   let ownServerId: string | null = null;
+  let pendingHostAgyLabel: string | null = null;
+  let pendingHostAgyOrder: readonly string[] | null = null;
 
   void client.paseo.hosts
     .list()
     .then((directory) => {
       ownServerId = directory.self.serverId;
+      if (pendingHostAgyLabel) setHostAgyAccountLabel(pendingHostAgyLabel, ownServerId);
+      if (pendingHostAgyOrder?.length) setAntigravitlyAccountOrder(pendingHostAgyOrder, ownServerId);
     })
     .catch(() => undefined);
 
@@ -77,9 +81,13 @@ export default function contribute(client: PluginClientContext) {
     .rpc(getListingAssetsRpc, {})
     .then((assets) => {
       if (assets.iconUri) setForklyIconUri(assets.iconUri);
-      if (assets.hostAgyAccountLabel) setHostAgyAccountLabel(assets.hostAgyAccountLabel);
+      if (assets.hostAgyAccountLabel) {
+        pendingHostAgyLabel = assets.hostAgyAccountLabel;
+        setHostAgyAccountLabel(assets.hostAgyAccountLabel, ownServerId);
+      }
       if (assets.antigravitlyAccountOrder?.length) {
-        setAntigravitlyAccountOrder(assets.antigravitlyAccountOrder);
+        pendingHostAgyOrder = assets.antigravitlyAccountOrder;
+        setAntigravitlyAccountOrder(assets.antigravitlyAccountOrder, ownServerId);
       }
     })
     .catch(() => undefined);

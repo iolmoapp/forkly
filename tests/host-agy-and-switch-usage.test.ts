@@ -331,4 +331,48 @@ describe("Host Antigravity usage labeling, email-only normalization & Antigravit
       false,
     );
   });
+
+  it("prevents duplicate host Antigravity email labels and repairs cross-host collisions from accountOrder", () => {
+    const order = [
+      "info.adsvantedge@gmail.com",
+      "iolmoapp@gmail.com",
+      "olmopallaroni@gmail.com",
+    ];
+    const viewProps = {
+      serverId: "srv_mac",
+      view: {
+        kind: "ready",
+        reports: [
+          {
+            id: "antigravity:host",
+            sourceId: "antigravity",
+            account: { label: "info.adsvantedge@gmail.com" },
+            report: { status: "available", windows: [] },
+          },
+          {
+            id: "antigravitly-agy-accounts:info",
+            sourceId: "antigravitly-agy-accounts",
+            account: { label: "info.adsvantedge@gmail.com" },
+            report: { status: "available", windows: [] },
+          },
+          {
+            id: "antigravitly-agy-accounts:olmo",
+            sourceId: "antigravitly-agy-accounts",
+            account: { label: "olmopallaroni@gmail.com" },
+            report: { status: "available", windows: [] },
+          },
+        ],
+      },
+    };
+    const patched = patchHostAgyLabelInProps(viewProps, "info.adsvantedge@gmail.com", order);
+    const reports = (patched.view as { reports: Array<{ account?: { label?: string } }> }).reports;
+    assert.deepEqual(
+      reports.map((r) => r.account?.label),
+      [
+        "info.adsvantedge@gmail.com",
+        "iolmoapp@gmail.com",
+        "olmopallaroni@gmail.com",
+      ],
+    );
+  });
 });
