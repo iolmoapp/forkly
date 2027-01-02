@@ -256,25 +256,42 @@ export function buildScheduledAccountPinMetadata(params: {
   };
 }
 
+export interface EditableScheduledSendConfigLike {
+  provider: string;
+  providerOptions: Record<string, unknown>;
+  antigravitlyAccountId: string | null;
+  antigravitlyAccountKind: "antigravity" | "gemini-web" | null;
+  antigravitlyAccountLabel: string | null;
+}
+
 export interface EditableScheduledSendLike {
   text: string;
   images: readonly unknown[];
   attachments: readonly unknown[];
+  config?: EditableScheduledSendConfigLike;
   scheduledForMs: number;
   status: "pending" | "running" | "sent" | "failed" | "cancelled";
   executedAtMs?: number | null;
   error?: string | null;
 }
 
+export interface ScheduledSendAccountPatch {
+  id: string;
+  kind: "antigravity" | "gemini-web";
+  label: string;
+}
+
 /**
  * Validates and applies an in-place edit to a pending or failed scheduled send while preserving
- * its frozen execution settings, attachments, and pinned Antigravitly account.
+ * its frozen execution settings and attachments (and updating the pinned Antigravitly account
+ * only when explicitly requested by a manual edit).
  */
 export function applyScheduledSendUpdate<T extends EditableScheduledSendLike>(
   record: T,
   patch: {
     text?: string;
     scheduledForMs?: number;
+    account?: ScheduledSendAccountPatch;
     nowMs?: number;
   },
 ): T {
@@ -309,10 +326,28 @@ export function applyScheduledSendUpdate<T extends EditableScheduledSendLike>(
     throw new Error("Scheduled send time must be in the future.");
   }
 
+  let nextConfig = record.config;
+  if (patch.account && record.config) {
+    const cleanId = patch.account.id.trim();
+    const cleanLabel = patch.account.label.trim() || cleanId.slice(0, 8);
+    const nextProviderOptions =
+      record.config.provider.trim().toLowerCase() === "antigravitly"
+        ? { ...record.config.providerOptions, accountId: cleanId }
+        : { ...record.config.providerOptions };
+    nextConfig = {
+      ...record.config,
+      providerOptions: nextProviderOptions,
+      antigravitlyAccountId: cleanId,
+      antigravitlyAccountKind: patch.account.kind,
+      antigravitlyAccountLabel: cleanLabel,
+    };
+  }
+
   return {
     ...record,
     text: nextText,
     scheduledForMs: nextScheduledForMs,
+    ...(nextConfig !== undefined ? { config: nextConfig } : {}),
     ...(record.status === "failed"
       ? {
           status: "pending",

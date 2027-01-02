@@ -15,6 +15,7 @@ import {
 } from "react-native";
 import type {
   ScheduledSendAccountKind,
+  ScheduledSendAccountOption,
   ScheduledSendRecord,
   SelectedAgentConfig,
 } from "../shared/contracts";
@@ -35,6 +36,7 @@ export interface ScheduleDefaultsSnapshot {
   accountLabel: string | null;
   accountEmail: string | null;
   nextQuotaResetAt: string | null;
+  availableAccounts?: ScheduledSendAccountOption[];
 }
 
 export interface ForklyScheduledSendModalBaseProps {
@@ -86,6 +88,7 @@ export interface ForklyScheduledSendEditModalProps extends ForklyScheduledSendMo
     id: string;
     text?: string;
     scheduledForMs?: number;
+    selectedAccountId?: string;
   }) => Promise<{ item: ScheduledSendRecord }>;
   onCreateSchedule?: undefined;
 }
@@ -162,6 +165,12 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
   const [activePresetId, setActivePresetId] = useState<string | null>(() =>
     isEditMode ? null : "+15m",
   );
+  const [chosenAccountId, setChosenAccountId] = useState<string | null>(() => selectedAccountId);
+  const [chosenAccountLabel, setChosenAccountLabel] = useState<string | null>(() =>
+    editingItem ? editingItem.config.antigravitlyAccountLabel : null,
+  );
+  const [accountEdited, setAccountEdited] = useState(false);
+  const [availableAccounts, setAvailableAccounts] = useState<ScheduledSendAccountOption[]>([]);
   const [defaults, setDefaults] = useState<ScheduleDefaultsSnapshot | null>(null);
   const [loadingDefaults, setLoadingDefaults] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -176,7 +185,10 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
   sourceTextRef.current = sourceText;
   const editingItemRef = useRef(editingItem);
   editingItemRef.current = editingItem;
+  const initialSelectedAccountIdRef = useRef(selectedAccountId);
+  initialSelectedAccountIdRef.current = selectedAccountId;
 
+  // Effect 1: Initialize form fields only when the modal opens or switches target record.
   useEffect(() => {
     if (!visible) return;
     const now = Date.now();
@@ -193,9 +205,20 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
     setTimeInput(formatLocalTimeInput(initialTarget));
     setTimeEdited(!keepExistingTime);
     setActivePresetId(keepExistingTime ? null : "+15m");
+    setChosenAccountId(initialSelectedAccountIdRef.current);
+    setChosenAccountLabel(currentEditing ? currentEditing.config.antigravitlyAccountLabel : null);
+    setAccountEdited(false);
+    setAvailableAccounts([]);
+    setDefaults(null);
     setErrorMsg(null);
     setSubmitting(false);
+  }, [visible, isEditMode, editingItemId]);
 
+  const queryAccountId = accountEdited ? chosenAccountId : selectedAccountId;
+
+  // Effect 2: Load available accounts & account-specific quota reset without resetting user edits.
+  useEffect(() => {
+    if (!visible) return;
     const loadDefaults = onLoadDefaultsRef.current;
     if (!loadDefaults) {
       setDefaults(null);
@@ -209,11 +232,14 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
       agentId,
       provider,
       model: selectedConfig.model ?? null,
-      selectedAccountId,
+      selectedAccountId: queryAccountId,
     })
       .then((res) => {
         if (cancelled) return;
         setDefaults(res);
+        if (Array.isArray(res.availableAccounts)) {
+          setAvailableAccounts(res.availableAccounts);
+        }
       })
       .catch(() => {
         if (!cancelled) setDefaults(null);
@@ -225,15 +251,7 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
     return () => {
       cancelled = true;
     };
-  }, [
-    visible,
-    isEditMode,
-    editingItemId,
-    agentId,
-    provider,
-    selectedConfig.model,
-    selectedAccountId,
-  ]);
+  }, [visible, isEditMode, editingItemId, agentId, provider, selectedConfig.model, queryAccountId]);
 
   useEffect(() => {
     if (!visible) return;
@@ -271,6 +289,32 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
   const effectiveText = isEditMode ? draftText : sourceText;
   const hasPayload = effectiveText.trim().length > 0 || totalAttachments > 0;
 
+  const effectiveAccountId = accountEdited
+    ? chosenAccountId
+    : (chosenAccountId ?? (!isEditMode ? (defaults?.accountId ?? null) : null));
+  const effectiveAccountLabel = accountEdited
+    ? chosenAccountLabel
+    : isEditMode
+      ? editingItem.config.antigravitlyAccountLabel
+      : (chosenAccountLabel ?? defaults?.accountLabel ?? null);
+
+  const accountOptions = useMemo<ScheduledSendAccountOption[]>(() => {
+    if (availableAccounts.length === 0) return [];
+    if (effectiveAccountId && !availableAccounts.some((acc) => acc.id === effectiveAccountId)) {
+      return [
+        {
+          id: effectiveAccountId,
+          label: effectiveAccountLabel || effectiveAccountId.slice(0, 8),
+          connected: true,
+        },
+        ...availableAccounts,
+      ];
+    }
+    return availableAccounts;
+  }, [availableAccounts, effectiveAccountId, effectiveAccountLabel]);
+
+  const showAccountPicker = accountOptions.length > 1;
+
   if (!visible) return null;
 
   const isCompact = Dimensions.get("window").width < 560;
@@ -280,6 +324,16 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
     setDateInput(formatLocalDateInput(targetMs));
     setTimeInput(formatLocalTimeInput(targetMs));
     setTimeEdited(true);
+    setErrorMsg(null);
+  };
+
+  const handleSelectAccount = (account: ScheduledSendAccountOption) => {
+    setChosenAccountId(account.id);
+    setChosenAccountLabel(account.label);
+    setAccountEdited(true);
+    if (activePresetId === "quota-reset") {
+      setActivePresetId(null);
+    }
     setErrorMsg(null);
   };
 
@@ -310,12 +364,19 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
     setErrorMsg(null);
     try {
       if (props.editingItem) {
+        const nextAccountId =
+          accountEdited &&
+          effectiveAccountId &&
+          effectiveAccountId !== props.editingItem.config.antigravitlyAccountId
+            ? effectiveAccountId
+            : undefined;
         const res = await props.onUpdateSchedule({
           id: props.editingItem.id,
           text: draftText,
           ...(mustValidateTime && parsedTargetMs !== null
             ? { scheduledForMs: parsedTargetMs }
             : {}),
+          ...(nextAccountId ? { selectedAccountId: nextAccountId } : {}),
         });
         onScheduled(res.item);
         onClose();
@@ -330,7 +391,7 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
           attachments: serialized.attachments,
           scheduledForMs: parsedTargetMs!,
           selectedConfig: props.selectedConfig,
-          selectedAccountId: defaults?.accountId ?? props.selectedAccountId,
+          selectedAccountId: effectiveAccountId ?? props.selectedAccountId,
         });
         onScheduled(res.item);
         onClose();
@@ -348,9 +409,7 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
     }
   };
 
-  const pinnedAccountLabel = isEditMode
-    ? editingItem.config.antigravitlyAccountLabel
-    : defaults?.accountLabel;
+  const pinnedAccountLabel = effectiveAccountLabel;
 
   const frozenChips: Array<{ icon: string; label: string; pinned?: boolean }> = [
     {
@@ -366,7 +425,7 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
   if (selectedConfig.modeId) {
     frozenChips.push({ icon: "Shield", label: `Access: ${selectedConfig.modeId}` });
   }
-  if (pinnedAccountLabel) {
+  if (pinnedAccountLabel && !showAccountPicker) {
     frozenChips.push({
       icon: "Lock",
       label: `${pinnedAccountLabel} (pinned)`,
@@ -545,13 +604,71 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
                     <ActivityIndicator size="small" color={colors.foregroundMuted} />
                   ) : null}
                 </View>
-                {pinnedAccountLabel ? (
+                {pinnedAccountLabel && !showAccountPicker ? (
                   <Text style={[styles.pinNote, { color: colors.foregroundMuted }]}>
                     Pinned account — starring a different account later won&apos;t change this
                     scheduled send.
                   </Text>
                 ) : null}
               </View>
+
+              {showAccountPicker ? (
+                <View style={styles.section}>
+                  <Text style={[styles.sectionLabel, { color: colors.foregroundMuted }]}>
+                    Pinned account
+                  </Text>
+                  <View style={styles.presetsRow}>
+                    {accountOptions.map((acc) => {
+                      const selected =
+                        effectiveAccountId !== null
+                          ? acc.id === effectiveAccountId
+                          : Boolean(
+                              pinnedAccountLabel &&
+                                acc.label.toLowerCase() === pinnedAccountLabel.toLowerCase(),
+                            );
+                      return (
+                        <Pressable
+                          key={acc.id}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Pin account ${acc.label}`}
+                          accessibilityState={{ selected }}
+                          testID={`forkly-schedule-account-${acc.id}`}
+                          onPress={() => handleSelectAccount(acc)}
+                          style={({ pressed }) => [
+                            styles.accountPill,
+                            {
+                              backgroundColor: selected ? colors.accent : colors.surface2,
+                              borderColor: selected ? colors.accent : colors.border,
+                              opacity: pressed ? 0.78 : acc.connected === false && !selected ? 0.65 : 1,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name={selected ? "Lock" : "User"}
+                            size={12}
+                            color={selected ? colors.accentForeground : colors.foregroundMuted}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.presetText,
+                              {
+                                color: selected ? colors.accentForeground : colors.foreground,
+                              },
+                            ]}
+                          >
+                            {acc.connected === false ? `${acc.label} · expired` : acc.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  <Text style={[styles.pinNote, { color: colors.foregroundMuted }]}>
+                    Pinned to this scheduled send — starring a different account later won&apos;t
+                    override it, but you can change it manually here.
+                  </Text>
+                </View>
+              ) : null}
 
               <View style={styles.section}>
                 <Text style={[styles.sectionLabel, { color: colors.foregroundMuted }]}>
@@ -731,6 +848,7 @@ export function ForklyScheduledSendsBanner(props: {
     id: string;
     text?: string;
     scheduledForMs?: number;
+    selectedAccountId?: string;
   }) => Promise<{ item: ScheduledSendRecord }>;
   onLoadDefaults?: (input: {
     agentId?: string | null;
@@ -1055,6 +1173,16 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 999,
     borderWidth: 1,
+  },
+  accountPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    maxWidth: "100%",
   },
   presetText: {
     fontSize: 12,

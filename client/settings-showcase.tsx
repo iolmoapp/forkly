@@ -128,7 +128,12 @@ export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
   );
 
   const handleUpdateScheduled = useCallback(
-    async (input: { id: string; text?: string; scheduledForMs?: number }) => {
+    async (input: {
+      id: string;
+      text?: string;
+      scheduledForMs?: number;
+      selectedAccountId?: string;
+    }) => {
       const res = await updateScheduledSend(input);
       bumpScheduledSendsRevision();
       void queryClient.invalidateQueries({ queryKey: ["forkly", "scheduled-sends"] });

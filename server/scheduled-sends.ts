@@ -18,6 +18,7 @@ import {
   type runScheduledSendNowRpc,
   type updateScheduledSendRpc,
   type ScheduledSendAccountKind,
+  type ScheduledSendAccountOption,
   type ScheduledSendConfig,
   type ScheduledSendRecord,
 } from "../shared/contracts";
@@ -180,7 +181,10 @@ async function resolveFrozenAccountBinding(params: {
   const defaults = await readAntigravitlyPluginAccountDefaults();
   let resolvedId: string | null = null;
 
-  if (params.agent) {
+  // An explicit account ID (manual override in create/edit modal or draft selection) always wins.
+  if (params.selectedAccountId?.trim()) {
+    resolvedId = params.selectedAccountId.trim();
+  } else if (params.agent) {
     const metaResolved = resolveAgentAccountIds({
       agentProvider: params.agent.provider,
       effectiveProvider: params.provider,
@@ -193,8 +197,6 @@ async function resolveFrozenAccountBinding(params: {
       activeAgyAccountUpdatedAt: defaults.activeAgyAccountUpdatedAt,
     });
     resolvedId = metaResolved.quotaAccountId;
-  } else if (params.selectedAccountId?.trim()) {
-    resolvedId = params.selectedAccountId.trim();
   }
 
   if (!resolvedId) {
@@ -278,6 +280,70 @@ function findNextQuotaResetIso(
   return chosen !== null ? new Date(chosen).toISOString() : null;
 }
 
+async function listEligibleScheduleAccounts(
+  accountKind: ScheduledSendAccountKind | null,
+): Promise<ScheduledSendAccountOption[]> {
+  if (!accountKind) return [];
+
+  const fromPlugin = await withLocalDaemon(async (daemon) => {
+    const res = (await daemon.invokePluginRpc("antigravitly", "accounts.list", {})) as {
+      accounts?: Array<{
+        id?: string;
+        label?: string;
+        email?: string;
+        connected?: boolean;
+        antigravity?: {
+          mode?: string;
+          connected?: boolean;
+          signedInEmail?: string | null;
+        } | null;
+      }>;
+    } | null;
+    if (!Array.isArray(res?.accounts)) return null;
+
+    if (accountKind === "antigravity") {
+      return res.accounts
+        .filter((acc) =>
+          Boolean(
+            acc.id &&
+              acc.antigravity &&
+              (acc.antigravity.connected || acc.antigravity.mode !== "unlinked"),
+          ),
+        )
+        .map((acc) => ({
+          id: acc.id!,
+          label: acc.label?.trim() || acc.email?.trim() || acc.id!,
+          email: acc.antigravity?.signedInEmail?.trim() || acc.email?.trim() || null,
+          connected: Boolean(acc.antigravity?.connected),
+          isHost: acc.antigravity?.mode === "system",
+        }));
+    }
+
+    return res.accounts
+      .filter((acc) => Boolean(acc.id))
+      .map((acc) => ({
+        id: acc.id!,
+        label: acc.label?.trim() || acc.email?.trim() || acc.id!,
+        email: acc.email?.trim() || null,
+        connected: Boolean(acc.connected),
+        isHost: false,
+      }));
+  }).catch(() => null);
+
+  if (fromPlugin && fromPlugin.length > 0) {
+    return fromPlugin;
+  }
+
+  const saved = await listAntigravitlySavedAccounts().catch(() => []);
+  return saved.map((acc) => ({
+    id: acc.id,
+    label: acc.label,
+    email: acc.email,
+    connected: acc.connected,
+    isHost: false,
+  }));
+}
+
 export async function getScheduleDefaults({
   agentId,
   provider,
@@ -306,17 +372,14 @@ export async function getScheduleDefaults({
     selectedAccountId,
   });
 
-  let nextQuotaResetAt: string | null = null;
-  try {
-    const usage = await fetchHostFallbackUsageState(
-      provider,
-      binding.accountId,
-      effectiveModel,
-    );
-    nextQuotaResetAt = findNextQuotaResetIso(usage.fallbackUsageReports, Date.now());
-  } catch {
-    nextQuotaResetAt = null;
-  }
+  const [usageResult, availableAccounts] = await Promise.all([
+    fetchHostFallbackUsageState(provider, binding.accountId, effectiveModel).catch(() => null),
+    listEligibleScheduleAccounts(binding.accountKind).catch(() => []),
+  ]);
+
+  const nextQuotaResetAt = usageResult
+    ? findNextQuotaResetIso(usageResult.fallbackUsageReports, Date.now())
+    : null;
 
   return {
     accountId: binding.accountId,
@@ -324,6 +387,7 @@ export async function getScheduleDefaults({
     accountLabel: binding.accountLabel,
     accountEmail: binding.accountEmail,
     nextQuotaResetAt,
+    availableAccounts,
   };
 }
 
@@ -480,9 +544,39 @@ export async function updateScheduledSend(input: RpcInput<typeof updateScheduled
     throw new Error("Scheduled send is already sending and can no longer be edited.");
   }
 
+  let accountPatch: { id: string; kind: ScheduledSendAccountKind; label: string } | undefined;
+  const cleanAccountId = input.selectedAccountId?.trim();
+  if (cleanAccountId) {
+    const prov = target.config.provider.trim().toLowerCase();
+    const accountKind: ScheduledSendAccountKind | null =
+      prov === "antigravity"
+        ? "antigravity"
+        : isGeminiWebModelForHarness(prov, target.config.model)
+          ? "gemini-web"
+          : target.config.antigravitlyAccountKind;
+    if (!accountKind) {
+      throw new Error(
+        "Manual account selection is only available for Antigravity and Gemini Web scheduled sends.",
+      );
+    }
+
+    const eligible = await listEligibleScheduleAccounts(accountKind).catch(() => []);
+    const matched = eligible.find((acc) => acc.id === cleanAccountId);
+    if (matched) {
+      accountPatch = { id: matched.id, kind: accountKind, label: matched.label };
+    } else {
+      const diskInfo = await readAntigravitlyAccountInfo(cleanAccountId);
+      if (!diskInfo) {
+        throw new Error("Selected account was not found.");
+      }
+      accountPatch = { id: diskInfo.id, kind: accountKind, label: diskInfo.label };
+    }
+  }
+
   const updated = applyScheduledSendUpdate(target, {
     ...(input.text !== undefined ? { text: input.text } : {}),
     ...(input.scheduledForMs !== undefined ? { scheduledForMs: input.scheduledForMs } : {}),
+    ...(accountPatch ? { account: accountPatch } : {}),
     nowMs: Date.now(),
   });
 

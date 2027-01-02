@@ -18,7 +18,7 @@ import {
   serializeComposerAttachmentsForSchedule,
   shouldTriggerScheduleShortcut,
 } from "../shared/scheduled-send.ts";
-import { updateScheduledSendRpc } from "../shared/contracts.ts";
+import { getScheduleDefaultsRpc, updateScheduledSendRpc } from "../shared/contracts.ts";
 
 const ACC_INFO = "0dadb3d4-99a8-4e8a-8a43-a876c631a4a4";
 const ACC_IOLMO = "9b3d04d1-7354-4c50-99b1-c1b9c3b691d0";
@@ -173,7 +173,7 @@ describe("Forkly Scheduled Send pure helpers & Antigravitly account pinning", ()
         model: "gemini-4-neon",
         modeId: "full-access",
         thinkingOptionId: "xhigh",
-        providerOptions: {},
+        providerOptions: {} as Record<string, unknown>,
         antigravitlyAccountId: ACC_IOLMO,
         antigravitlyAccountKind: "antigravity" as const,
         antigravitlyAccountLabel: "olmopallaroni",
@@ -243,16 +243,67 @@ describe("Forkly Scheduled Send pure helpers & Antigravitly account pinning", ()
     assert.equal(rearmed.executedAtMs, null);
     assert.equal(rearmed.text, "retry prompt");
     assert.equal(rearmed.scheduledForMs, now + 15 * 60_000);
+
+    // Manually changing the pinned Antigravitly account preserves all other frozen config fields.
+    const switchedAgy = applyScheduledSendUpdate(base, {
+      account: { id: ACC_INFO, kind: "antigravity", label: "info.adsvantedge" },
+      nowMs: now,
+    });
+    assert.equal(switchedAgy.config.antigravitlyAccountId, ACC_INFO);
+    assert.equal(switchedAgy.config.antigravitlyAccountKind, "antigravity");
+    assert.equal(switchedAgy.config.antigravitlyAccountLabel, "info.adsvantedge");
+    assert.equal(switchedAgy.config.model, base.config.model);
+    assert.equal(switchedAgy.config.thinkingOptionId, base.config.thinkingOptionId);
+    assert.equal(switchedAgy.config.modeId, base.config.modeId);
+    assert.equal(switchedAgy.config.providerOptions.accountId, undefined);
+
+    // Manually changing the pinned Gemini Web account also updates providerOptions.accountId.
+    const geminiBase = {
+      ...base,
+      config: {
+        ...base.config,
+        provider: "antigravitly",
+        providerOptions: { accountId: ACC_IOLMO, effort: "high" },
+        antigravitlyAccountId: ACC_IOLMO,
+        antigravitlyAccountKind: "gemini-web" as const,
+        antigravitlyAccountLabel: "iolmoapp",
+      },
+    };
+    const switchedWeb = applyScheduledSendUpdate(geminiBase, {
+      account: { id: ACC_INFO, kind: "gemini-web", label: "info.adsvantedge" },
+      nowMs: now,
+    });
+    assert.equal(switchedWeb.config.antigravitlyAccountId, ACC_INFO);
+    assert.equal(switchedWeb.config.antigravitlyAccountLabel, "info.adsvantedge");
+    assert.deepEqual(switchedWeb.config.providerOptions, {
+      accountId: ACC_INFO,
+      effort: "high",
+    });
   });
 
-  it("validates updateScheduledSendRpc input and output schemas", () => {
+  it("validates updateScheduledSendRpc and getScheduleDefaultsRpc account fields", () => {
     const parsedInput = updateScheduledSendRpc.input.parse({
       id: "sched-1",
       text: "updated text",
       scheduledForMs: 1_800_000_000_000,
+      selectedAccountId: ACC_INFO,
     });
     assert.equal(parsedInput.id, "sched-1");
     assert.equal(parsedInput.text, "updated text");
+    assert.equal(parsedInput.selectedAccountId, ACC_INFO);
     assert.equal(updateScheduledSendRpc.name, "fork.schedule_update");
+
+    const parsedDefaults = getScheduleDefaultsRpc.output.parse({
+      accountId: ACC_IOLMO,
+      accountKind: "antigravity",
+      accountLabel: "iolmoapp",
+      accountEmail: "iolmoapp@gmail.com",
+      nextQuotaResetAt: null,
+      availableAccounts: [
+        { id: ACC_IOLMO, label: "iolmoapp", email: "iolmoapp@gmail.com", connected: true, isHost: true },
+        { id: ACC_INFO, label: "info.adsvantedge", email: "info@adsvantedge.com", connected: true, isHost: false },
+      ],
+    });
+    assert.equal(parsedDefaults.availableAccounts?.length, 2);
   });
 });

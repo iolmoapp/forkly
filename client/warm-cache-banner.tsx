@@ -153,6 +153,7 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     id: string;
     text?: string;
     scheduledForMs?: number;
+    selectedAccountId?: string;
   }) => {
     const res = await updateScheduledSend(input);
     setScheduledItems((prev) =>

@@ -404,6 +404,15 @@ export type ScheduledSendStatus = z.infer<typeof scheduledSendStatusSchema>;
 export const scheduledSendAccountKindSchema = z.enum(["antigravity", "gemini-web"]);
 export type ScheduledSendAccountKind = z.infer<typeof scheduledSendAccountKindSchema>;
 
+export const scheduledSendAccountOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  email: z.string().nullable().optional(),
+  connected: z.boolean().optional(),
+  isHost: z.boolean().optional(),
+});
+export type ScheduledSendAccountOption = z.infer<typeof scheduledSendAccountOptionSchema>;
+
 export const scheduledSendConfigSchema = z.object({
   provider: z.string().min(1),
   model: z.string().nullable(),
@@ -452,6 +461,7 @@ export const getScheduleDefaultsRpc = defineRpc({
     accountLabel: z.string().nullable(),
     accountEmail: z.string().nullable(),
     nextQuotaResetAt: z.string().nullable(),
+    availableAccounts: z.array(scheduledSendAccountOptionSchema).optional(),
   }),
 });
 
@@ -503,6 +513,7 @@ export const updateScheduledSendRpc = defineRpc({
     id: z.string().min(1),
     text: z.string().optional(),
     scheduledForMs: z.number().int().positive().optional(),
+    selectedAccountId: z.string().min(1).optional(),
   }),
   output: z.object({
     item: scheduledSendRecordSchema,
