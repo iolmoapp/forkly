@@ -10,6 +10,81 @@ export interface SchedulePresetOption {
   highlight?: boolean;
 }
 
+/**
+ * Piecewise minute-precision slider scale (1..1440 min = +1m..+24h):
+ *   0.00 -> 1m, 0.25 -> 30m, 0.50 -> 1h, 0.75 -> 6h, 1.00 -> 24h
+ * Half the track covers 1..60m so every single minute is easy to slide,
+ * while every integer minute up to 24h round-trips cleanly.
+ */
+export const SCHEDULE_SLIDER_MIN_MINUTES = 1;
+export const SCHEDULE_SLIDER_MAX_MINUTES = 1440;
+
+export const SCHEDULE_SLIDER_TICKS = [
+  { minutes: 1, label: "+1m" },
+  { minutes: 30, label: "30m" },
+  { minutes: 60, label: "1h" },
+  { minutes: 360, label: "6h" },
+  { minutes: 1440, label: "24h" },
+] as const;
+
+export function scheduleMinutesToRatio(minutes: number): number {
+  const m = Math.max(
+    SCHEDULE_SLIDER_MIN_MINUTES,
+    Math.min(SCHEDULE_SLIDER_MAX_MINUTES, minutes),
+  );
+  if (m <= 30) return ((m - 1) / 29) * 0.25;
+  if (m <= 60) return 0.25 + ((m - 30) / 30) * 0.25;
+  if (m <= 360) return 0.5 + ((m - 60) / 300) * 0.25;
+  return 0.75 + ((m - 360) / 1080) * 0.25;
+}
+
+export function scheduleRatioToMinutes(ratio: number): number {
+  const r = Math.max(0, Math.min(1, ratio));
+  let raw: number;
+  if (r <= 0.25) raw = 1 + (r / 0.25) * 29;
+  else if (r <= 0.5) raw = 30 + ((r - 0.25) / 0.25) * 30;
+  else if (r <= 0.75) raw = 60 + ((r - 0.5) / 0.25) * 300;
+  else raw = 360 + ((r - 0.75) / 0.25) * 1080;
+  return Math.max(
+    SCHEDULE_SLIDER_MIN_MINUTES,
+    Math.min(SCHEDULE_SLIDER_MAX_MINUTES, Math.round(raw)),
+  );
+}
+
+export function formatScheduleDelayMinutes(minutes: number): string {
+  const mins = Math.max(1, Math.round(minutes));
+  if (mins < 60) return `+${mins}m`;
+  if (mins > 1440) {
+    const days = Math.floor(mins / 1440);
+    const remAfterDays = mins % 1440;
+    const hours = Math.floor(remAfterDays / 60);
+    const remMin = remAfterDays % 60;
+    if (hours > 0 && remMin > 0) return `+${days}d ${hours}h ${remMin}m`;
+    if (hours > 0) return `+${days}d ${hours}h`;
+    if (remMin > 0) return `+${days}d ${remMin}m`;
+    return `+${days}d`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return remMin === 0 ? `+${hours}h` : `+${hours}h ${remMin}m`;
+}
+
+/**
+ * Computes an exact local minute-boundary target timestamp for a relative delay in minutes,
+ * guaranteed to be at least 15s in the future so HH:MM inputs always round-trip cleanly.
+ */
+export function computeTargetMsForDelayMinutes(nowMs: number, delayMinutes: number): number {
+  const mins = Math.max(1, Math.round(delayMinutes));
+  const baseMinuteMs = Math.floor(nowMs / 60_000) * 60_000;
+  const candidate = baseMinuteMs + mins * 60_000;
+  return candidate >= nowMs + 15_000 ? candidate : candidate + 60_000;
+}
+
+export function targetMsToDelayMinutes(targetMs: number, nowMs: number): number {
+  if (!Number.isFinite(targetMs) || !Number.isFinite(nowMs)) return 1;
+  return Math.max(1, Math.round((targetMs - nowMs) / 60_000));
+}
+
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }

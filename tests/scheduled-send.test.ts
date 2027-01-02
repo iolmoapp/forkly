@@ -11,12 +11,17 @@ import {
   applyScheduledSendUpdate,
   buildScheduledAccountPinMetadata,
   buildSchedulePresets,
+  computeTargetMsForDelayMinutes,
   formatLocalDateInput,
   formatLocalTimeInput,
   formatRelativeScheduleCountdown,
+  formatScheduleDelayMinutes,
   parseLocalDateTimeInputs,
+  scheduleMinutesToRatio,
+  scheduleRatioToMinutes,
   serializeComposerAttachmentsForSchedule,
   shouldTriggerScheduleShortcut,
+  targetMsToDelayMinutes,
 } from "../shared/scheduled-send.ts";
 import { getScheduleDefaultsRpc, updateScheduledSendRpc } from "../shared/contracts.ts";
 
@@ -305,5 +310,51 @@ describe("Forkly Scheduled Send pure helpers & Antigravitly account pinning", ()
       ],
     });
     assert.equal(parsedDefaults.availableAccounts?.length, 2);
+  });
+
+  it("maps every minute 1..1440 cleanly on the scheduled-send delay slider and computes future minute targets", () => {
+    // Milestone ticks align cleanly to 0%, 25%, 50%, 75%, 100%.
+    assert.equal(scheduleMinutesToRatio(1), 0);
+    assert.equal(scheduleMinutesToRatio(30), 0.25);
+    assert.equal(scheduleMinutesToRatio(60), 0.5);
+    assert.equal(scheduleMinutesToRatio(360), 0.75);
+    assert.equal(scheduleMinutesToRatio(1440), 1);
+
+    // Every integer minute from 1..1440 is strictly monotonic and round-trips to itself.
+    let prevRatio = -1;
+    for (let m = 1; m <= 1440; m += 1) {
+      const r = scheduleMinutesToRatio(m);
+      assert.ok(r > prevRatio, `expected strictly increasing ratio at ${m}`);
+      assert.equal(scheduleRatioToMinutes(r), m);
+      prevRatio = r;
+    }
+
+    assert.equal(formatScheduleDelayMinutes(1), "+1m");
+    assert.equal(formatScheduleDelayMinutes(47), "+47m");
+    assert.equal(formatScheduleDelayMinutes(60), "+1h");
+    assert.equal(formatScheduleDelayMinutes(83), "+1h 23m");
+    assert.equal(formatScheduleDelayMinutes(1440), "+24h");
+    assert.equal(formatScheduleDelayMinutes(2880), "+2d");
+
+    // Near start of minute (17:07:05): +1m targets 17:08:00 (55s ahead) and round-trips through HH:MM.
+    const earlySec = new Date(2027, 0, 2, 17, 7, 5, 0).getTime();
+    const tEarly = computeTargetMsForDelayMinutes(earlySec, 1);
+    assert.equal(formatLocalTimeInput(tEarly), "17:08");
+    assert.equal(parseLocalDateTimeInputs(formatLocalDateInput(tEarly), formatLocalTimeInput(tEarly)), tEarly);
+    assert.ok(tEarly >= earlySec + 15_000);
+    assert.equal(targetMsToDelayMinutes(tEarly, earlySec), 1);
+
+    // Near end of minute (17:07:55): +1m advances to 17:09:00 (>= 15s ahead) so submission is never rejected.
+    const lateSec = new Date(2027, 0, 2, 17, 7, 55, 0).getTime();
+    const tLate = computeTargetMsForDelayMinutes(lateSec, 1);
+    assert.equal(formatLocalTimeInput(tLate), "17:09");
+    assert.ok(tLate >= lateSec + 15_000);
+    assert.equal(targetMsToDelayMinutes(tLate, lateSec), 1);
+
+    // Arbitrary multi-hour delay (17:07:30 + 83m -> 18:30:00).
+    const midSec = new Date(2027, 0, 2, 17, 7, 30, 0).getTime();
+    const t83 = computeTargetMsForDelayMinutes(midSec, 83);
+    assert.equal(formatLocalTimeInput(t83), "18:30");
+    assert.equal(targetMsToDelayMinutes(t83, midSec), 83);
   });
 });

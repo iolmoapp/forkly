@@ -5,6 +5,7 @@ import {
   Dimensions,
   KeyboardAvoidingView,
   Modal as RNModal,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -20,13 +21,21 @@ import type {
   SelectedAgentConfig,
 } from "../shared/contracts";
 import {
+  SCHEDULE_SLIDER_MAX_MINUTES,
+  SCHEDULE_SLIDER_MIN_MINUTES,
+  SCHEDULE_SLIDER_TICKS,
   buildSchedulePresets,
+  computeTargetMsForDelayMinutes,
   formatLocalDateInput,
   formatLocalTimeInput,
   formatRelativeScheduleCountdown,
+  formatScheduleDelayMinutes,
   formatScheduledDateTimeLabel,
   parseLocalDateTimeInputs,
+  scheduleMinutesToRatio,
+  scheduleRatioToMinutes,
   serializeComposerAttachmentsForSchedule,
+  targetMsToDelayMinutes,
 } from "../shared/scheduled-send";
 import { useLivePluginTheme } from "./context-usage-card";
 
@@ -127,6 +136,232 @@ function summarizeText(text: string, attachmentCount: number): string {
   return "(empty message)";
 }
 
+const SLIDER_THUMB_SIZE = 18;
+
+/** Inline minute-precision delay slider (+1m..+24h, 1-min step everywhere + -1m/+1m & ticks). */
+function ScheduleDelaySlider(props: {
+  delayMinutes: number;
+  onChangeDelay: (minutes: number) => void;
+  colors: {
+    accent: string;
+    border: string;
+    foreground: string;
+    foregroundMuted: string;
+    surface0: string;
+    surface1: string;
+    surface2: string;
+  };
+}) {
+  const { delayMinutes, onChangeDelay, colors } = props;
+  const trackRef = useRef<View | null>(null);
+  const trackWidthRef = useRef(260);
+  const trackLeftRef = useRef<number | null>(null);
+  const startRatioRef = useRef(0);
+  const lastEmittedRef = useRef(delayMinutes);
+  const onChangeRef = useRef(onChangeDelay);
+  onChangeRef.current = onChangeDelay;
+
+  const ratio = scheduleMinutesToRatio(delayMinutes);
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onStartShouldSetPanResponderCapture: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponderCapture: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: (evt) => {
+          const railW = Math.max(1, trackWidthRef.current - SLIDER_THUMB_SIZE);
+          const nativeEv = evt.nativeEvent as { locationX?: number; pageX?: number };
+          const locX =
+            typeof nativeEv.locationX === "number" && Number.isFinite(nativeEv.locationX)
+              ? nativeEv.locationX
+              : typeof nativeEv.pageX === "number" && trackLeftRef.current !== null
+                ? nativeEv.pageX - trackLeftRef.current
+                : 0;
+          const startRatio = clamp01((locX - SLIDER_THUMB_SIZE / 2) / railW);
+          startRatioRef.current = startRatio;
+          const mins = scheduleRatioToMinutes(startRatio);
+          lastEmittedRef.current = mins;
+          onChangeRef.current(mins);
+        },
+        onPanResponderMove: (_evt, gs) => {
+          const railW = Math.max(1, trackWidthRef.current - SLIDER_THUMB_SIZE);
+          const nextRatio = clamp01(startRatioRef.current + gs.dx / railW);
+          const mins = scheduleRatioToMinutes(nextRatio);
+          if (mins !== lastEmittedRef.current) {
+            lastEmittedRef.current = mins;
+            onChangeRef.current(mins);
+          }
+        },
+        onPanResponderRelease: (_evt, gs) => {
+          const railW = Math.max(1, trackWidthRef.current - SLIDER_THUMB_SIZE);
+          const finalRatio = clamp01(startRatioRef.current + gs.dx / railW);
+          const mins = scheduleRatioToMinutes(finalRatio);
+          if (mins !== lastEmittedRef.current) {
+            lastEmittedRef.current = mins;
+            onChangeRef.current(mins);
+          }
+        },
+      }),
+    [],
+  );
+
+  const nudge = (delta: number) => {
+    const next = Math.max(
+      SCHEDULE_SLIDER_MIN_MINUTES,
+      Math.min(SCHEDULE_SLIDER_MAX_MINUTES, Math.round(delayMinutes) + delta),
+    );
+    lastEmittedRef.current = next;
+    onChangeDelay(next);
+  };
+
+  return (
+    <View
+      testID="forkly-schedule-delay-slider"
+      style={[
+        styles.sliderCard,
+        {
+          backgroundColor: colors.surface0,
+          borderColor: colors.border,
+        },
+      ]}
+    >
+      <View style={styles.sliderHeaderRow}>
+        <Text style={[styles.sliderHeaderLabel, { color: colors.foregroundMuted }]}>
+          Delay (minute precision)
+        </Text>
+        <Text style={[styles.sliderHeaderValue, { color: colors.accent }]}>
+          {formatScheduleDelayMinutes(delayMinutes)}
+        </Text>
+      </View>
+
+      <View style={styles.sliderControlRow}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Decrease delay by 1 minute"
+          testID="forkly-schedule-delay-minus"
+          onPress={() => nudge(-1)}
+          style={({ pressed }) => [
+            styles.sliderNudgeBtn,
+            {
+              backgroundColor: colors.surface2,
+              borderColor: colors.border,
+              opacity: pressed ? 0.72 : 1,
+            },
+          ]}
+        >
+          <Text style={[styles.sliderNudgeText, { color: colors.foreground }]}>−</Text>
+        </Pressable>
+
+        <View
+          ref={trackRef}
+          testID="forkly-schedule-delay-track"
+          onLayout={(e) => {
+            const w = e.nativeEvent.layout.width;
+            if (w > 0) trackWidthRef.current = w;
+            trackRef.current?.measureInWindow?.((x, _y, width) => {
+              if (Number.isFinite(x)) trackLeftRef.current = x;
+              if (Number.isFinite(width) && width > 0) trackWidthRef.current = width;
+            });
+          }}
+          {...panResponder.panHandlers}
+          style={styles.sliderTrackHitbox}
+        >
+          <View
+            pointerEvents="none"
+            style={[styles.sliderRail, { backgroundColor: colors.surface2 }]}
+          >
+            <View
+              pointerEvents="none"
+              style={[
+                styles.sliderFill,
+                {
+                  width: `${ratio * 100}%`,
+                  backgroundColor: colors.accent,
+                },
+              ]}
+            />
+            <View
+              pointerEvents="none"
+              style={[
+                styles.sliderThumb,
+                {
+                  left: `${ratio * 100}%`,
+                  backgroundColor: colors.accent,
+                  borderColor: colors.surface1,
+                },
+              ]}
+            />
+          </View>
+        </View>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Increase delay by 1 minute"
+          testID="forkly-schedule-delay-plus"
+          onPress={() => nudge(1)}
+          style={({ pressed }) => [
+            styles.sliderNudgeBtn,
+            {
+              backgroundColor: colors.surface2,
+              borderColor: colors.border,
+              opacity: pressed ? 0.72 : 1,
+            },
+          ]}
+        >
+          <Text style={[styles.sliderNudgeText, { color: colors.foreground }]}>+</Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.sliderTicksRow}>
+        {SCHEDULE_SLIDER_TICKS.map((tick, idx) => {
+          const active = Math.round(delayMinutes) === tick.minutes;
+          return (
+            <Pressable
+              key={tick.minutes}
+              accessibilityRole="button"
+              accessibilityLabel={`Set delay to ${tick.label}`}
+              testID={`forkly-schedule-tick-${tick.minutes}`}
+              onPress={() => {
+                lastEmittedRef.current = tick.minutes;
+                onChangeDelay(tick.minutes);
+              }}
+              style={({ pressed }) => [
+                {
+                  flex: idx === 0 || idx === SCHEDULE_SLIDER_TICKS.length - 1 ? 0.5 : 1,
+                  alignItems:
+                    idx === 0
+                      ? "flex-start"
+                      : idx === SCHEDULE_SLIDER_TICKS.length - 1
+                        ? "flex-end"
+                        : "center",
+                  opacity: pressed ? 0.7 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.sliderTickText,
+                  {
+                    color: active ? colors.accent : colors.foregroundMuted,
+                    fontWeight: active ? "700" : "500",
+                  },
+                ]}
+              >
+                {tick.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
 export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
   const { visible, onClose, onLoadDefaults, onScheduled } = props;
   const editingItem = props.editingItem ?? null;
@@ -159,12 +394,15 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
 
   const [openedAtMs, setOpenedAtMs] = useState(() => Date.now());
   const [draftText, setDraftText] = useState(() => sourceText);
-  const [dateInput, setDateInput] = useState(() => formatLocalDateInput(Date.now() + 15 * 60_000));
-  const [timeInput, setTimeInput] = useState(() => formatLocalTimeInput(Date.now() + 15 * 60_000));
-  const [timeEdited, setTimeEdited] = useState(() => !isEditMode);
-  const [activePresetId, setActivePresetId] = useState<string | null>(() =>
-    isEditMode ? null : "+15m",
+  const [dateInput, setDateInput] = useState(() =>
+    formatLocalDateInput(computeTargetMsForDelayMinutes(Date.now(), 15)),
   );
+  const [timeInput, setTimeInput] = useState(() =>
+    formatLocalTimeInput(computeTargetMsForDelayMinutes(Date.now(), 15)),
+  );
+  const [sliderMinutes, setSliderMinutes] = useState<number>(15);
+  const [timeEdited, setTimeEdited] = useState(() => !isEditMode);
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [chosenAccountId, setChosenAccountId] = useState<string | null>(() => selectedAccountId);
   const [chosenAccountLabel, setChosenAccountLabel] = useState<string | null>(() =>
     editingItem ? editingItem.config.antigravitlyAccountLabel : null,
@@ -197,14 +435,17 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
       currentEditing !== null &&
       currentEditing.scheduledForMs > now + 5_000 &&
       currentEditing.status === "pending";
-    const initialTarget = keepExistingTime ? currentEditing.scheduledForMs : now + 15 * 60_000;
+    const initialTarget = keepExistingTime
+      ? currentEditing.scheduledForMs
+      : computeTargetMsForDelayMinutes(now, 15);
     setOpenedAtMs(now);
     setNowMs(now);
     setDraftText(sourceTextRef.current);
     setDateInput(formatLocalDateInput(initialTarget));
     setTimeInput(formatLocalTimeInput(initialTarget));
+    setSliderMinutes(keepExistingTime ? targetMsToDelayMinutes(initialTarget, now) : 15);
     setTimeEdited(!keepExistingTime);
-    setActivePresetId(keepExistingTime ? null : "+15m");
+    setActivePresetId(null);
     setChosenAccountId(initialSelectedAccountIdRef.current);
     setChosenAccountLabel(currentEditing ? currentEditing.config.antigravitlyAccountLabel : null);
     setAccountEdited(false);
@@ -262,6 +503,10 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
   const presets = useMemo(
     () => buildSchedulePresets(openedAtMs, defaults?.nextQuotaResetAt),
     [openedAtMs, defaults?.nextQuotaResetAt],
+  );
+  const quotaResetPreset = useMemo(
+    () => presets.find((p) => p.id === "quota-reset") ?? null,
+    [presets],
   );
 
   const parsedTargetMs = useMemo(
@@ -321,6 +566,18 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
 
   const applyPreset = (id: string, targetMs: number) => {
     setActivePresetId(id);
+    setDateInput(formatLocalDateInput(targetMs));
+    setTimeInput(formatLocalTimeInput(targetMs));
+    setSliderMinutes(targetMsToDelayMinutes(targetMs, Date.now()));
+    setTimeEdited(true);
+    setErrorMsg(null);
+  };
+
+  const applySliderDelay = (minutes: number) => {
+    const now = Date.now();
+    const targetMs = computeTargetMsForDelayMinutes(now, minutes);
+    setSliderMinutes(minutes);
+    setActivePresetId(null);
     setDateInput(formatLocalDateInput(targetMs));
     setTimeInput(formatLocalTimeInput(targetMs));
     setTimeEdited(true);
@@ -671,46 +928,50 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
               ) : null}
 
               <View style={styles.section}>
-                <Text style={[styles.sectionLabel, { color: colors.foregroundMuted }]}>
-                  Quick time
-                </Text>
-                <View style={styles.presetsRow}>
-                  {presets.map((preset) => {
-                    const selected = activePresetId === preset.id;
-                    return (
-                      <Pressable
-                        key={preset.id}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Schedule ${preset.label}`}
-                        testID={`forkly-schedule-preset-${preset.id}`}
-                        onPress={() => applyPreset(preset.id, preset.targetMs)}
-                        style={({ pressed }) => [
-                          styles.presetPill,
-                          {
-                            backgroundColor: selected ? colors.accent : colors.surface2,
-                            borderColor: selected
+                <View style={styles.scheduleHeaderRow}>
+                  <Text style={[styles.sectionLabel, { color: colors.foregroundMuted }]}>
+                    Schedule time
+                  </Text>
+                  {quotaResetPreset ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Schedule ${quotaResetPreset.label}`}
+                      testID="forkly-schedule-preset-quota-reset"
+                      onPress={() => applyPreset(quotaResetPreset.id, quotaResetPreset.targetMs)}
+                      style={({ pressed }) => [
+                        styles.presetPill,
+                        {
+                          backgroundColor:
+                            activePresetId === quotaResetPreset.id
                               ? colors.accent
-                              : preset.highlight
-                                ? colors.accent
-                                : colors.border,
-                            opacity: pressed ? 0.78 : 1,
+                              : colors.surface2,
+                          borderColor: colors.accent,
+                          opacity: pressed ? 0.78 : 1,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.presetText,
+                          {
+                            color:
+                              activePresetId === quotaResetPreset.id
+                                ? colors.accentForeground
+                                : colors.foreground,
                           },
                         ]}
                       >
-                        <Text
-                          style={[
-                            styles.presetText,
-                            {
-                              color: selected ? colors.accentForeground : colors.foreground,
-                            },
-                          ]}
-                        >
-                          {preset.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
+                        {quotaResetPreset.label}
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </View>
+
+                <ScheduleDelaySlider
+                  delayMinutes={sliderMinutes}
+                  onChangeDelay={applySliderDelay}
+                  colors={colors}
+                />
               </View>
 
               <View style={styles.dateTimeRow}>
@@ -725,6 +986,10 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
                       setActivePresetId(null);
                       setTimeEdited(true);
                       setErrorMsg(null);
+                      const nextMs = parseLocalDateTimeInputs(val, timeInput);
+                      if (nextMs !== null && nextMs > Date.now()) {
+                        setSliderMinutes(targetMsToDelayMinutes(nextMs, Date.now()));
+                      }
                     }}
                     placeholder="2026-12-30"
                     placeholderTextColor={colors.foregroundMuted}
@@ -752,6 +1017,10 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
                       setActivePresetId(null);
                       setTimeEdited(true);
                       setErrorMsg(null);
+                      const nextMs = parseLocalDateTimeInputs(dateInput, val);
+                      if (nextMs !== null && nextMs > Date.now()) {
+                        setSliderMinutes(targetMsToDelayMinutes(nextMs, Date.now()));
+                      }
                     }}
                     placeholder="21:30"
                     placeholderTextColor={colors.foregroundMuted}
@@ -1187,6 +1456,83 @@ const styles = StyleSheet.create({
   presetText: {
     fontSize: 12,
     fontWeight: "500",
+  },
+  scheduleHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  sliderCard: {
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingTop: 9,
+    paddingBottom: 8,
+    gap: 7,
+  },
+  sliderHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  sliderHeaderLabel: {
+    fontSize: 11.5,
+    fontWeight: "500",
+  },
+  sliderHeaderValue: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  sliderControlRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  sliderNudgeBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 7,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sliderNudgeText: {
+    fontSize: 15,
+    fontWeight: "700",
+  },
+  sliderTrackHitbox: {
+    flex: 1,
+    height: 28,
+    paddingHorizontal: SLIDER_THUMB_SIZE / 2,
+    justifyContent: "center",
+  },
+  sliderRail: {
+    height: 6,
+    borderRadius: 99,
+    justifyContent: "center",
+  },
+  sliderFill: {
+    height: 6,
+    borderRadius: 99,
+  },
+  sliderThumb: {
+    position: "absolute",
+    marginLeft: -(SLIDER_THUMB_SIZE / 2),
+    width: SLIDER_THUMB_SIZE,
+    height: SLIDER_THUMB_SIZE,
+    borderRadius: 999,
+    borderWidth: 2,
+  },
+  sliderTicksRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginHorizontal: 34,
+  },
+  sliderTickText: {
+    fontSize: 10.5,
   },
   dateTimeRow: {
     flexDirection: "row",
