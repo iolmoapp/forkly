@@ -63,7 +63,7 @@ When enabled in Forkly settings ("Hold Send or Cmd/Ctrl+Enter to schedule", on b
 
 - Frozen execution settings: captures the exact harness, model, thinking level, access mode, provider options, and pinned Antigravitly account at schedule time. Starring a different Antigravitly account later does not alter a pending scheduled send.
 - Quick presets and quota reset shortcut: offers quick relative presets (`+1m`, `+15m`, `+30m`, `+1h`, `+2h`, `Tomorrow 09:00`), a highlighted `Quota reset +1m` preset whenever the active Antigravitly or provider quota has an upcoming reset time, and custom date/time inputs.
-- Persistent timer and inline management: stores pending schedules under `$PASEO_HOME/plugin-data/forkly/scheduled-sends.json` (mode `0600`), survives daemon restarts and system sleep/wake, surfaces pending sends with live countdowns plus `Send now` and `Cancel` controls inside the chat footer and Forkly settings, and sends a Paseo notification when a scheduled send fires or fails.
+- Persistent timer and inline management: stores pending schedules under `$PASEO_HOME/plugin-data/forkly/scheduled-sends.json` (mode `0600`), survives daemon restarts and system sleep/wake, surfaces pending sends with live countdowns plus `Edit`, `Send now`, and `Cancel` controls inside the chat footer and Forkly settings (preserving frozen execution settings, attachments, and pinned accounts across edits), and sends a Paseo notification when a scheduled send fires or fails.
 
 ## Setup
 

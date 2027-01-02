@@ -497,6 +497,18 @@ export const cancelScheduledSendRpc = defineRpc({
   }),
 });
 
+export const updateScheduledSendRpc = defineRpc({
+  name: "fork.schedule_update",
+  input: z.object({
+    id: z.string().min(1),
+    text: z.string().optional(),
+    scheduledForMs: z.number().int().positive().optional(),
+  }),
+  output: z.object({
+    item: scheduledSendRecordSchema,
+  }),
+});
+
 export const runScheduledSendNowRpc = defineRpc({
   name: "fork.schedule_run_now",
   input: z.object({

@@ -18,8 +18,10 @@ import {
 import {
   cancelScheduledSendRpc,
   getListingAssetsRpc,
+  getScheduleDefaultsRpc,
   listScheduledSendsRpc,
   runScheduledSendNowRpc,
+  updateScheduledSendRpc,
 } from "../shared/contracts";
 import { setLivePluginTheme } from "./context-usage-card";
 import {
@@ -63,9 +65,11 @@ const PROVIDER_BADGES = [
 
 export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
   const fetchAssets = useRpc(getListingAssetsRpc);
+  const fetchScheduleDefaults = useRpc(getScheduleDefaultsRpc);
   const fetchScheduledSends = useRpc(listScheduledSendsRpc);
   const cancelScheduledSend = useRpc(cancelScheduledSendRpc);
   const runScheduledSendNow = useRpc(runScheduledSendNowRpc);
+  const updateScheduledSend = useRpc(updateScheduledSendRpc);
   const queryClient = useQueryClient();
   const settings = useSettings(forklySettings);
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -121,6 +125,16 @@ export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
       void queryClient.invalidateQueries({ queryKey: ["forkly", "scheduled-sends"] });
     },
     [runScheduledSendNow, queryClient],
+  );
+
+  const handleUpdateScheduled = useCallback(
+    async (input: { id: string; text?: string; scheduledForMs?: number }) => {
+      const res = await updateScheduledSend(input);
+      bumpScheduledSendsRevision();
+      void queryClient.invalidateQueries({ queryKey: ["forkly", "scheduled-sends"] });
+      return res;
+    },
+    [updateScheduledSend, queryClient],
   );
 
   const query = useQuery({
@@ -275,15 +289,15 @@ export function ForklyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
             onValueChange={(value) => updateSettings({ scheduledSendEnabled: value })}
           />
         </SettingsCard>
-        {scheduledQuery.data?.items && scheduledQuery.data.items.length > 0 ? (
-          <ForklyScheduledSendsBanner
-            items={scheduledQuery.data.items}
-            onCancel={handleCancelScheduled}
-            onRunNow={handleRunScheduledNow}
-            compact={layout.compact}
-            showTargetTitle
-          />
-        ) : null}
+        <ForklyScheduledSendsBanner
+          items={scheduledQuery.data?.items ?? []}
+          onCancel={handleCancelScheduled}
+          onRunNow={handleRunScheduledNow}
+          onUpdate={handleUpdateScheduled}
+          onLoadDefaults={fetchScheduleDefaults}
+          compact={layout.compact}
+          showTargetTitle
+        />
       </SettingsSection>
 
       <SettingsSection title="Warm-cache optimization">

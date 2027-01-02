@@ -16,11 +16,15 @@ import {
   type getScheduleDefaultsRpc,
   type listScheduledSendsRpc,
   type runScheduledSendNowRpc,
+  type updateScheduledSendRpc,
   type ScheduledSendAccountKind,
   type ScheduledSendConfig,
   type ScheduledSendRecord,
 } from "../shared/contracts";
-import { buildScheduledAccountPinMetadata } from "../shared/scheduled-send";
+import {
+  applyScheduledSendUpdate,
+  buildScheduledAccountPinMetadata,
+} from "../shared/scheduled-send";
 import {
   applyContextWindowForAgent,
   getStoredContextRecord,
@@ -464,6 +468,28 @@ export async function cancelScheduledSend({ id }: RpcInput<typeof cancelSchedule
   await saveRecords(next);
   armSchedulerTimer();
   return { cancelled: true };
+}
+
+export async function updateScheduledSend(input: RpcInput<typeof updateScheduledSendRpc>) {
+  const existing = await loadRecords();
+  const target = existing.find((r) => r.id === input.id);
+  if (!target) {
+    throw new Error("Scheduled send was not found.");
+  }
+  if (executingIds.has(target.id)) {
+    throw new Error("Scheduled send is already sending and can no longer be edited.");
+  }
+
+  const updated = applyScheduledSendUpdate(target, {
+    ...(input.text !== undefined ? { text: input.text } : {}),
+    ...(input.scheduledForMs !== undefined ? { scheduledForMs: input.scheduledForMs } : {}),
+    nowMs: Date.now(),
+  });
+
+  const next = existing.map((r) => (r.id === target.id ? updated : r));
+  await saveRecords(next);
+  armSchedulerTimer();
+  return { item: updated };
 }
 
 async function applyFrozenSameProviderConfig(

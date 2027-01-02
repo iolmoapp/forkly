@@ -255,3 +255,70 @@ export function buildScheduledAccountPinMetadata(params: {
     [WEB_ACCOUNT_SELECTED_AT_META_KEY]: pinTs,
   };
 }
+
+export interface EditableScheduledSendLike {
+  text: string;
+  images: readonly unknown[];
+  attachments: readonly unknown[];
+  scheduledForMs: number;
+  status: "pending" | "running" | "sent" | "failed" | "cancelled";
+  executedAtMs?: number | null;
+  error?: string | null;
+}
+
+/**
+ * Validates and applies an in-place edit to a pending or failed scheduled send while preserving
+ * its frozen execution settings, attachments, and pinned Antigravitly account.
+ */
+export function applyScheduledSendUpdate<T extends EditableScheduledSendLike>(
+  record: T,
+  patch: {
+    text?: string;
+    scheduledForMs?: number;
+    nowMs?: number;
+  },
+): T {
+  if (record.status === "running") {
+    throw new Error("Scheduled send is already sending and can no longer be edited.");
+  }
+  if (record.status === "sent") {
+    throw new Error("Scheduled send was already sent.");
+  }
+  if (record.status === "cancelled") {
+    throw new Error("Scheduled send was already cancelled.");
+  }
+
+  const nowMs =
+    typeof patch.nowMs === "number" && Number.isFinite(patch.nowMs) ? patch.nowMs : Date.now();
+  const nextText = patch.text !== undefined ? patch.text : record.text;
+  if (!nextText.trim() && record.images.length === 0 && record.attachments.length === 0) {
+    throw new Error("Add a message or attachment before saving.");
+  }
+
+  const nextScheduledForMs =
+    patch.scheduledForMs !== undefined
+      ? Math.round(patch.scheduledForMs)
+      : record.scheduledForMs;
+
+  const mustValidateFuture = patch.scheduledForMs !== undefined || record.status === "failed";
+  if (
+    !Number.isFinite(nextScheduledForMs) ||
+    nextScheduledForMs <= 0 ||
+    (mustValidateFuture && nextScheduledForMs < nowMs - 5_000)
+  ) {
+    throw new Error("Scheduled send time must be in the future.");
+  }
+
+  return {
+    ...record,
+    text: nextText,
+    scheduledForMs: nextScheduledForMs,
+    ...(record.status === "failed"
+      ? {
+          status: "pending",
+          executedAtMs: null,
+          error: null,
+        }
+      : {}),
+  };
+}

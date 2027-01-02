@@ -1,5 +1,5 @@
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Dimensions,
@@ -37,9 +37,20 @@ export interface ScheduleDefaultsSnapshot {
   nextQuotaResetAt: string | null;
 }
 
-export interface ForklyScheduledSendModalProps {
+export interface ForklyScheduledSendModalBaseProps {
   visible: boolean;
   onClose: () => void;
+  onLoadDefaults?: (input: {
+    agentId?: string | null;
+    provider: string;
+    model?: string | null;
+    selectedAccountId?: string | null;
+  }) => Promise<ScheduleDefaultsSnapshot>;
+  onScheduled: (item: ScheduledSendRecord) => void;
+}
+
+export interface ForklyScheduledSendCreateModalProps extends ForklyScheduledSendModalBaseProps {
+  editingItem?: null | undefined;
   agentId: string | null;
   draftKey: string | null;
   workspaceId: string | null;
@@ -66,8 +77,22 @@ export interface ForklyScheduledSendModalProps {
     selectedConfig?: SelectedAgentConfig;
     selectedAccountId?: string | null;
   }) => Promise<{ item: ScheduledSendRecord }>;
-  onScheduled: (item: ScheduledSendRecord) => void;
+  onUpdateSchedule?: undefined;
 }
+
+export interface ForklyScheduledSendEditModalProps extends ForklyScheduledSendModalBaseProps {
+  editingItem: ScheduledSendRecord;
+  onUpdateSchedule: (input: {
+    id: string;
+    text?: string;
+    scheduledForMs?: number;
+  }) => Promise<{ item: ScheduledSendRecord }>;
+  onCreateSchedule?: undefined;
+}
+
+export type ForklyScheduledSendModalProps =
+  | ForklyScheduledSendCreateModalProps
+  | ForklyScheduledSendEditModalProps;
 
 function formatProviderLabel(provider: string | null | undefined): string {
   switch ((provider ?? "").trim().toLowerCase()) {
@@ -100,29 +125,43 @@ function summarizeText(text: string, attachmentCount: number): string {
 }
 
 export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
-  const {
-    visible,
-    onClose,
-    agentId,
-    draftKey,
-    workspaceId,
-    cwd,
-    text,
-    rawAttachments,
-    selectedConfig,
-    selectedAccountId,
-    onLoadDefaults,
-    onCreateSchedule,
-    onScheduled,
-  } = props;
+  const { visible, onClose, onLoadDefaults, onScheduled } = props;
+  const editingItem = props.editingItem ?? null;
+  const isEditMode = editingItem !== null;
+  const createProps = props.editingItem ? null : props;
+
+  const agentId = editingItem ? editingItem.agentId : createProps!.agentId;
+  const createSelectedConfig = createProps?.selectedConfig ?? null;
+  const selectedConfig: SelectedAgentConfig = useMemo(
+    () =>
+      editingItem
+        ? {
+            provider: editingItem.config.provider,
+            model: editingItem.config.model,
+            modeId: editingItem.config.modeId,
+            thinkingOptionId: editingItem.config.thinkingOptionId,
+            options: editingItem.config.providerOptions,
+          }
+        : createSelectedConfig!,
+    [editingItem, createSelectedConfig],
+  );
+  const selectedAccountId = editingItem
+    ? editingItem.config.antigravitlyAccountId
+    : createProps!.selectedAccountId;
+  const sourceText = editingItem ? editingItem.text : createProps!.text;
+  const rawAttachments = editingItem ? [] : createProps!.rawAttachments;
 
   const theme = useLivePluginTheme();
   const colors = theme.colors;
 
   const [openedAtMs, setOpenedAtMs] = useState(() => Date.now());
+  const [draftText, setDraftText] = useState(() => sourceText);
   const [dateInput, setDateInput] = useState(() => formatLocalDateInput(Date.now() + 15 * 60_000));
   const [timeInput, setTimeInput] = useState(() => formatLocalTimeInput(Date.now() + 15 * 60_000));
-  const [activePresetId, setActivePresetId] = useState<string | null>("+15m");
+  const [timeEdited, setTimeEdited] = useState(() => !isEditMode);
+  const [activePresetId, setActivePresetId] = useState<string | null>(() =>
+    isEditMode ? null : "+15m",
+  );
   const [defaults, setDefaults] = useState<ScheduleDefaultsSnapshot | null>(null);
   const [loadingDefaults, setLoadingDefaults] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -130,22 +169,43 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const provider = selectedConfig.provider?.trim() || "antigravity";
+  const editingItemId = editingItem?.id ?? null;
+  const onLoadDefaultsRef = useRef(onLoadDefaults);
+  onLoadDefaultsRef.current = onLoadDefaults;
+  const sourceTextRef = useRef(sourceText);
+  sourceTextRef.current = sourceText;
+  const editingItemRef = useRef(editingItem);
+  editingItemRef.current = editingItem;
 
   useEffect(() => {
     if (!visible) return;
     const now = Date.now();
-    const initialTarget = now + 15 * 60_000;
+    const currentEditing = editingItemRef.current;
+    const keepExistingTime =
+      currentEditing !== null &&
+      currentEditing.scheduledForMs > now + 5_000 &&
+      currentEditing.status === "pending";
+    const initialTarget = keepExistingTime ? currentEditing.scheduledForMs : now + 15 * 60_000;
     setOpenedAtMs(now);
     setNowMs(now);
+    setDraftText(sourceTextRef.current);
     setDateInput(formatLocalDateInput(initialTarget));
     setTimeInput(formatLocalTimeInput(initialTarget));
-    setActivePresetId("+15m");
+    setTimeEdited(!keepExistingTime);
+    setActivePresetId(keepExistingTime ? null : "+15m");
     setErrorMsg(null);
     setSubmitting(false);
 
+    const loadDefaults = onLoadDefaultsRef.current;
+    if (!loadDefaults) {
+      setDefaults(null);
+      setLoadingDefaults(false);
+      return;
+    }
+
     let cancelled = false;
     setLoadingDefaults(true);
-    void onLoadDefaults({
+    void loadDefaults({
       agentId,
       provider,
       model: selectedConfig.model ?? null,
@@ -165,7 +225,15 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
     return () => {
       cancelled = true;
     };
-  }, [visible, agentId, provider, selectedConfig.model, selectedAccountId, onLoadDefaults]);
+  }, [
+    visible,
+    isEditMode,
+    editingItemId,
+    agentId,
+    provider,
+    selectedConfig.model,
+    selectedAccountId,
+  ]);
 
   useEffect(() => {
     if (!visible) return;
@@ -183,13 +251,25 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
     [dateInput, timeInput],
   );
 
-  const targetInFuture = parsedTargetMs !== null && parsedTargetMs >= nowMs + 5_000;
+  // Preserve exact seconds of an untouched pending schedule so saving a text-only edit never drops sub-minute precision.
+  const effectiveTargetMs =
+    isEditMode && !timeEdited ? editingItem.scheduledForMs : parsedTargetMs;
+
+  const targetInFuture =
+    effectiveTargetMs !== null &&
+    (isEditMode && !timeEdited && editingItem.status === "pending"
+      ? effectiveTargetMs > nowMs
+      : effectiveTargetMs >= nowMs + 5_000);
+
   const serialized = useMemo(
     () => serializeComposerAttachmentsForSchedule(rawAttachments),
     [rawAttachments],
   );
-  const totalAttachments = serialized.images.length + serialized.attachments.length;
-  const hasPayload = text.trim().length > 0 || totalAttachments > 0;
+  const totalAttachments = isEditMode
+    ? editingItem.images.length + editingItem.attachments.length
+    : serialized.images.length + serialized.attachments.length;
+  const effectiveText = isEditMode ? draftText : sourceText;
+  const hasPayload = effectiveText.trim().length > 0 || totalAttachments > 0;
 
   if (!visible) return null;
 
@@ -199,47 +279,78 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
     setActivePresetId(id);
     setDateInput(formatLocalDateInput(targetMs));
     setTimeInput(formatLocalTimeInput(targetMs));
+    setTimeEdited(true);
     setErrorMsg(null);
   };
 
   const handleSubmit = async () => {
     if (submitting) return;
     if (!hasPayload) {
-      setErrorMsg("Type a message or attach a file before scheduling.");
+      setErrorMsg(
+        isEditMode
+          ? "Type a message or keep an attachment before saving."
+          : "Type a message or attach a file before scheduling.",
+      );
       return;
     }
-    if (parsedTargetMs === null) {
-      setErrorMsg("Enter a valid date (YYYY-MM-DD) and 24-hour time (HH:MM).");
-      return;
-    }
-    if (parsedTargetMs < Date.now() + 3_000) {
-      setErrorMsg("Choose a time in the future.");
-      return;
+
+    const mustValidateTime = !isEditMode || timeEdited || editingItem.status === "failed";
+    if (mustValidateTime) {
+      if (parsedTargetMs === null) {
+        setErrorMsg("Enter a valid date (YYYY-MM-DD) and 24-hour time (HH:MM).");
+        return;
+      }
+      if (parsedTargetMs < Date.now() + 3_000) {
+        setErrorMsg("Choose a time in the future.");
+        return;
+      }
     }
 
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const res = await onCreateSchedule({
-        agentId,
-        draftKey,
-        workspaceId,
-        cwd: cwd || "/",
-        text,
-        images: serialized.images,
-        attachments: serialized.attachments,
-        scheduledForMs: parsedTargetMs,
-        selectedConfig,
-        selectedAccountId: defaults?.accountId ?? selectedAccountId,
-      });
-      onScheduled(res.item);
-      onClose();
+      if (props.editingItem) {
+        const res = await props.onUpdateSchedule({
+          id: props.editingItem.id,
+          text: draftText,
+          ...(mustValidateTime && parsedTargetMs !== null
+            ? { scheduledForMs: parsedTargetMs }
+            : {}),
+        });
+        onScheduled(res.item);
+        onClose();
+      } else {
+        const res = await props.onCreateSchedule({
+          agentId: props.agentId,
+          draftKey: props.draftKey,
+          workspaceId: props.workspaceId,
+          cwd: props.cwd || "/",
+          text: props.text,
+          images: serialized.images,
+          attachments: serialized.attachments,
+          scheduledForMs: parsedTargetMs!,
+          selectedConfig: props.selectedConfig,
+          selectedAccountId: defaults?.accountId ?? props.selectedAccountId,
+        });
+        onScheduled(res.item);
+        onClose();
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Could not schedule send.");
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : isEditMode
+            ? "Could not update scheduled send."
+            : "Could not schedule send.",
+      );
     } finally {
       setSubmitting(false);
     }
   };
+
+  const pinnedAccountLabel = isEditMode
+    ? editingItem.config.antigravitlyAccountLabel
+    : defaults?.accountLabel;
 
   const frozenChips: Array<{ icon: string; label: string; pinned?: boolean }> = [
     {
@@ -255,13 +366,24 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
   if (selectedConfig.modeId) {
     frozenChips.push({ icon: "Shield", label: `Access: ${selectedConfig.modeId}` });
   }
-  if (defaults?.accountLabel) {
+  if (pinnedAccountLabel) {
     frozenChips.push({
       icon: "Lock",
-      label: `${defaults.accountLabel} (pinned)`,
+      label: `${pinnedAccountLabel} (pinned)`,
       pinned: true,
     });
   }
+
+  const isFailedEdit = isEditMode && editingItem.status === "failed";
+  const primaryLabel = submitting
+    ? isEditMode
+      ? "Saving..."
+      : "Scheduling..."
+    : isEditMode
+      ? isFailedEdit
+        ? "Reschedule"
+        : "Save changes"
+      : "Schedule send";
 
   return (
     <RNModal
@@ -275,7 +397,9 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
         style={styles.backdropWrap}
       >
         <Pressable
-          accessibilityLabel="Close schedule send dialog"
+          accessibilityLabel={
+            isEditMode ? "Close edit scheduled send dialog" : "Close schedule send dialog"
+          }
           onPress={onClose}
           style={styles.backdrop}
         >
@@ -294,8 +418,10 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
           >
             <View style={[styles.header, { borderBottomColor: colors.border }]}>
               <View style={styles.headerLeft}>
-                <Icon name="Clock" size={16} color={colors.accent} />
-                <Text style={[styles.title, { color: colors.foreground }]}>Schedule send</Text>
+                <Icon name={isEditMode ? "Pencil" : "Clock"} size={16} color={colors.accent} />
+                <Text style={[styles.title, { color: colors.foreground }]}>
+                  {isEditMode ? "Edit scheduled send" : "Schedule send"}
+                </Text>
               </View>
               <Pressable
                 accessibilityRole="button"
@@ -314,24 +440,74 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
               keyboardShouldPersistTaps="handled"
               showsVerticalScrollIndicator={false}
             >
-              <View
-                style={[
-                  styles.previewBox,
-                  {
-                    backgroundColor: colors.surface0,
-                    borderColor: colors.border,
-                  },
-                ]}
-              >
-                <Text numberOfLines={3} style={[styles.previewText, { color: colors.foreground }]}>
-                  {summarizeText(text, totalAttachments)}
-                </Text>
-                {totalAttachments > 0 ? (
-                  <Text style={[styles.previewMeta, { color: colors.foregroundMuted }]}>
-                    {`${totalAttachments} attachment${totalAttachments === 1 ? "" : "s"} included`}
+              {isFailedEdit && editingItem.error ? (
+                <View
+                  style={[
+                    styles.failedBox,
+                    {
+                      backgroundColor: colors.surface0,
+                      borderColor: colors.statusDanger,
+                    },
+                  ]}
+                >
+                  <Icon name="AlertTriangle" size={13} color={colors.statusDanger} />
+                  <Text style={[styles.failedBoxText, { color: colors.statusDanger }]}>
+                    {`Previous attempt failed: ${editingItem.error}`}
                   </Text>
-                ) : null}
-              </View>
+                </View>
+              ) : null}
+
+              {isEditMode ? (
+                <View style={styles.section}>
+                  <Text style={[styles.sectionLabel, { color: colors.foregroundMuted }]}>
+                    Message
+                  </Text>
+                  <TextInput
+                    value={draftText}
+                    onChangeText={(val) => {
+                      setDraftText(val);
+                      setErrorMsg(null);
+                    }}
+                    multiline
+                    textAlignVertical="top"
+                    placeholder="Type scheduled message..."
+                    placeholderTextColor={colors.foregroundMuted}
+                    testID="forkly-schedule-text-input"
+                    style={[
+                      styles.messageInput,
+                      {
+                        color: colors.foreground,
+                        backgroundColor: colors.surface0,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  />
+                  {totalAttachments > 0 ? (
+                    <Text style={[styles.previewMeta, { color: colors.foregroundMuted }]}>
+                      {`${totalAttachments} attachment${totalAttachments === 1 ? "" : "s"} included`}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : (
+                <View
+                  style={[
+                    styles.previewBox,
+                    {
+                      backgroundColor: colors.surface0,
+                      borderColor: colors.border,
+                    },
+                  ]}
+                >
+                  <Text numberOfLines={3} style={[styles.previewText, { color: colors.foreground }]}>
+                    {summarizeText(effectiveText, totalAttachments)}
+                  </Text>
+                  {totalAttachments > 0 ? (
+                    <Text style={[styles.previewMeta, { color: colors.foregroundMuted }]}>
+                      {`${totalAttachments} attachment${totalAttachments === 1 ? "" : "s"} included`}
+                    </Text>
+                  ) : null}
+                </View>
+              )}
 
               <View style={styles.section}>
                 <Text style={[styles.sectionLabel, { color: colors.foregroundMuted }]}>
@@ -369,7 +545,7 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
                     <ActivityIndicator size="small" color={colors.foregroundMuted} />
                   ) : null}
                 </View>
-                {defaults?.accountLabel ? (
+                {pinnedAccountLabel ? (
                   <Text style={[styles.pinNote, { color: colors.foregroundMuted }]}>
                     Pinned account — starring a different account later won&apos;t change this
                     scheduled send.
@@ -430,6 +606,7 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
                     onChangeText={(val) => {
                       setDateInput(val);
                       setActivePresetId(null);
+                      setTimeEdited(true);
                       setErrorMsg(null);
                     }}
                     placeholder="2026-12-30"
@@ -456,6 +633,7 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
                     onChangeText={(val) => {
                       setTimeInput(val);
                       setActivePresetId(null);
+                      setTimeEdited(true);
                       setErrorMsg(null);
                     }}
                     placeholder="21:30"
@@ -475,9 +653,9 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
                 </View>
               </View>
 
-              {parsedTargetMs !== null && targetInFuture ? (
+              {effectiveTargetMs !== null && targetInFuture ? (
                 <Text style={[styles.countdownLine, { color: colors.statusSuccess }]}>
-                  {`Sends ${formatRelativeScheduleCountdown(parsedTargetMs, nowMs)} · ${formatScheduledDateTimeLabel(parsedTargetMs)}`}
+                  {`Sends ${formatRelativeScheduleCountdown(effectiveTargetMs, nowMs)} · ${formatScheduledDateTimeLabel(effectiveTargetMs)}`}
                 </Text>
               ) : (
                 <Text style={[styles.countdownLine, { color: colors.statusWarning }]}>
@@ -493,7 +671,7 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
             <View style={[styles.footer, { borderTopColor: colors.border }]}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Cancel scheduled send"
+                accessibilityLabel={isEditMode ? "Cancel editing" : "Cancel scheduled send"}
                 onPress={onClose}
                 style={({ pressed }) => [
                   styles.secondaryBtn,
@@ -509,7 +687,9 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
 
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Confirm schedule send"
+                accessibilityLabel={
+                  isEditMode ? "Save scheduled send changes" : "Confirm schedule send"
+                }
                 testID="forkly-schedule-confirm-btn"
                 disabled={submitting || !hasPayload || !targetInFuture}
                 onPress={() => void handleSubmit()}
@@ -525,10 +705,14 @@ export function ForklyScheduledSendModal(props: ForklyScheduledSendModalProps) {
                 {submitting ? (
                   <ActivityIndicator size="small" color={colors.accentForeground} />
                 ) : (
-                  <Icon name="Clock" size={14} color={colors.accentForeground} />
+                  <Icon
+                    name={isEditMode ? "Check" : "Clock"}
+                    size={14}
+                    color={colors.accentForeground}
+                  />
                 )}
                 <Text style={[styles.primaryBtnText, { color: colors.accentForeground }]}>
-                  {submitting ? "Scheduling..." : "Schedule send"}
+                  {primaryLabel}
                 </Text>
               </Pressable>
             </View>
@@ -543,14 +727,26 @@ export function ForklyScheduledSendsBanner(props: {
   items: readonly ScheduledSendRecord[];
   onCancel: (id: string) => Promise<void>;
   onRunNow: (id: string) => Promise<void>;
+  onUpdate?: (input: {
+    id: string;
+    text?: string;
+    scheduledForMs?: number;
+  }) => Promise<{ item: ScheduledSendRecord }>;
+  onLoadDefaults?: (input: {
+    agentId?: string | null;
+    provider: string;
+    model?: string | null;
+    selectedAccountId?: string | null;
+  }) => Promise<ScheduleDefaultsSnapshot>;
   compact?: boolean;
   showTargetTitle?: boolean;
 }) {
-  const { items, onCancel, onRunNow, compact, showTargetTitle } = props;
+  const { items, onCancel, onRunNow, onUpdate, onLoadDefaults, compact, showTargetTitle } = props;
   const theme = useLivePluginTheme();
   const colors = theme.colors;
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [editingItem, setEditingItem] = useState<ScheduledSendRecord | null>(null);
 
   const hasPending = items.some((i) => i.status === "pending" || i.status === "running");
 
@@ -560,121 +756,177 @@ export function ForklyScheduledSendsBanner(props: {
     return () => clearInterval(timer);
   }, [hasPending]);
 
-  if (items.length === 0) return null;
+  if (items.length === 0 && !editingItem) return null;
 
   return (
-    <View testID="forkly-scheduled-sends-banner" style={styles.bannerList}>
-      {items.map((item) => {
-        const isBusy = busyId === item.id || item.status === "running";
-        const isFailed = item.status === "failed";
-        const settingsBits: string[] = [formatProviderLabel(item.config.provider)];
-        if (item.config.model) settingsBits.push(item.config.model);
-        if (item.config.thinkingOptionId) settingsBits.push(item.config.thinkingOptionId);
-        if (item.config.modeId) settingsBits.push(item.config.modeId);
-        if (item.config.antigravitlyAccountLabel) {
-          settingsBits.push(`${item.config.antigravitlyAccountLabel} (pinned)`);
-        }
+    <>
+      {items.length > 0 ? (
+        <View testID="forkly-scheduled-sends-banner" style={styles.bannerList}>
+          {items.map((item) => {
+            const isBusy = busyId === item.id || item.status === "running";
+            const isFailed = item.status === "failed";
+            const settingsBits: string[] = [formatProviderLabel(item.config.provider)];
+            if (item.config.model) settingsBits.push(item.config.model);
+            if (item.config.thinkingOptionId) settingsBits.push(item.config.thinkingOptionId);
+            if (item.config.modeId) settingsBits.push(item.config.modeId);
+            if (item.config.antigravitlyAccountLabel) {
+              settingsBits.push(`${item.config.antigravitlyAccountLabel} (pinned)`);
+            }
 
-        const timeLabel =
-          item.status === "running"
-            ? "Sending now..."
-            : isFailed
-              ? `Failed: ${item.error ?? "unknown error"}`
-              : `${formatRelativeScheduleCountdown(item.scheduledForMs, nowMs)} · ${formatLocalTimeInput(item.scheduledForMs)}`;
+            const timeLabel =
+              item.status === "running"
+                ? "Sending now..."
+                : isFailed
+                  ? `Failed: ${item.error ?? "unknown error"}`
+                  : `${formatRelativeScheduleCountdown(item.scheduledForMs, nowMs)} · ${formatLocalTimeInput(item.scheduledForMs)}`;
 
-        return (
-          <View
-            key={item.id}
-            style={[
-              styles.bannerCard,
-              {
-                paddingHorizontal: compact ? 10 : 12,
-                paddingVertical: compact ? 7 : 8,
-                backgroundColor: colors.surface1,
-                borderColor: isFailed ? colors.statusDanger : colors.border,
-              },
-            ]}
-          >
-            <View style={styles.bannerTopRow}>
-              <Icon
-                name={isFailed ? "AlertTriangle" : "Clock"}
-                size={13}
-                color={isFailed ? colors.statusDanger : colors.accent}
-              />
-              <Text numberOfLines={1} style={[styles.bannerPreview, { color: colors.foreground }]}>
-                {showTargetTitle && item.agentTitle ? `${item.agentTitle}: ` : ""}
-                {summarizeText(item.text, item.images.length + item.attachments.length)}
-              </Text>
-              <Text
+            return (
+              <View
+                key={item.id}
                 style={[
-                  styles.bannerCountdown,
-                  { color: isFailed ? colors.statusDanger : colors.accent },
+                  styles.bannerCard,
+                  {
+                    paddingHorizontal: compact ? 10 : 12,
+                    paddingVertical: compact ? 7 : 8,
+                    backgroundColor: colors.surface1,
+                    borderColor: isFailed ? colors.statusDanger : colors.border,
+                  },
                 ]}
               >
-                {timeLabel}
-              </Text>
-            </View>
-
-            <View style={styles.bannerBottomRow}>
-              <Text
-                numberOfLines={1}
-                style={[styles.bannerMeta, { color: colors.foregroundMuted }]}
-              >
-                {settingsBits.join(" · ")}
-              </Text>
-
-              <View style={styles.bannerActions}>
-                {!isFailed ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Send scheduled message now"
-                    disabled={isBusy}
-                    onPress={() => {
-                      setBusyId(item.id);
-                      void onRunNow(item.id).finally(() => setBusyId(null));
-                    }}
-                    style={({ pressed }) => [
-                      styles.bannerActionBtn,
-                      {
-                        borderColor: colors.border,
-                        backgroundColor: colors.surface2,
-                        opacity: isBusy ? 0.45 : pressed ? 0.7 : 1,
-                      },
+                <View style={styles.bannerTopRow}>
+                  <Icon
+                    name={isFailed ? "AlertTriangle" : "Clock"}
+                    size={13}
+                    color={isFailed ? colors.statusDanger : colors.accent}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.bannerPreview, { color: colors.foreground }]}
+                  >
+                    {showTargetTitle && item.agentTitle ? `${item.agentTitle}: ` : ""}
+                    {summarizeText(item.text, item.images.length + item.attachments.length)}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.bannerCountdown,
+                      { color: isFailed ? colors.statusDanger : colors.accent },
                     ]}
                   >
-                    <Text style={[styles.bannerActionText, { color: colors.foreground }]}>
-                      Send now
-                    </Text>
-                  </Pressable>
-                ) : null}
+                    {timeLabel}
+                  </Text>
+                </View>
 
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={isFailed ? "Dismiss failed scheduled send" : "Cancel scheduled send"}
-                  disabled={isBusy}
-                  onPress={() => {
-                    setBusyId(item.id);
-                    void onCancel(item.id).finally(() => setBusyId(null));
-                  }}
-                  style={({ pressed }) => [
-                    styles.bannerActionBtn,
-                    {
-                      borderColor: colors.border,
-                      backgroundColor: colors.surface2,
-                      opacity: isBusy ? 0.45 : pressed ? 0.7 : 1,
-                    },
+                <View
+                  style={[
+                    styles.bannerBottomRow,
+                    compact ? styles.bannerBottomRowCompact : null,
                   ]}
                 >
-                  <Text style={[styles.bannerActionText, { color: colors.foregroundMuted }]}>
-                    {isFailed ? "Dismiss" : "Cancel"}
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.bannerMeta,
+                      compact ? styles.bannerMetaCompact : null,
+                      { color: colors.foregroundMuted },
+                    ]}
+                  >
+                    {settingsBits.join(" · ")}
                   </Text>
-                </Pressable>
+
+                  <View
+                    style={[
+                      styles.bannerActions,
+                      compact ? styles.bannerActionsCompact : null,
+                    ]}
+                  >
+                    {onUpdate ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Edit scheduled message"
+                        testID="forkly-scheduled-edit-btn"
+                        disabled={isBusy}
+                        onPress={() => setEditingItem(item)}
+                        style={({ pressed }) => [
+                          styles.bannerActionBtn,
+                          {
+                            borderColor: colors.border,
+                            backgroundColor: colors.surface2,
+                            opacity: isBusy ? 0.45 : pressed ? 0.7 : 1,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.bannerActionText, { color: colors.foreground }]}>
+                          Edit
+                        </Text>
+                      </Pressable>
+                    ) : null}
+
+                    {!isFailed ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Send scheduled message now"
+                        disabled={isBusy}
+                        onPress={() => {
+                          setBusyId(item.id);
+                          void onRunNow(item.id).finally(() => setBusyId(null));
+                        }}
+                        style={({ pressed }) => [
+                          styles.bannerActionBtn,
+                          {
+                            borderColor: colors.border,
+                            backgroundColor: colors.surface2,
+                            opacity: isBusy ? 0.45 : pressed ? 0.7 : 1,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.bannerActionText, { color: colors.foreground }]}>
+                          Send now
+                        </Text>
+                      </Pressable>
+                    ) : null}
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        isFailed ? "Dismiss failed scheduled send" : "Cancel scheduled send"
+                      }
+                      disabled={isBusy}
+                      onPress={() => {
+                        setBusyId(item.id);
+                        void onCancel(item.id).finally(() => setBusyId(null));
+                      }}
+                      style={({ pressed }) => [
+                        styles.bannerActionBtn,
+                        {
+                          borderColor: colors.border,
+                          backgroundColor: colors.surface2,
+                          opacity: isBusy ? 0.45 : pressed ? 0.7 : 1,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.bannerActionText, { color: colors.foregroundMuted }]}>
+                        {isFailed ? "Dismiss" : "Cancel"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
               </View>
-            </View>
-          </View>
-        );
-      })}
-    </View>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {editingItem && onUpdate ? (
+        <ForklyScheduledSendModal
+          visible
+          editingItem={editingItem}
+          onClose={() => setEditingItem(null)}
+          onLoadDefaults={onLoadDefaults}
+          onUpdateSchedule={onUpdate}
+          onScheduled={() => setEditingItem(null)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -729,6 +981,30 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 9,
     gap: 4,
+  },
+  failedBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    borderRadius: 9,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  failedBoxText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  messageInput: {
+    minHeight: 88,
+    maxHeight: 180,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    fontSize: 13,
+    lineHeight: 18,
   },
   previewText: {
     fontSize: 13,
@@ -875,14 +1151,25 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
   },
+  bannerBottomRowCompact: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 6,
+  },
   bannerMeta: {
     flex: 1,
     fontSize: 11,
+  },
+  bannerMetaCompact: {
+    flex: 0,
   },
   bannerActions: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+  },
+  bannerActionsCompact: {
+    justifyContent: "flex-end",
   },
   bannerActionBtn: {
     paddingHorizontal: 8,

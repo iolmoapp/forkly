@@ -32,8 +32,10 @@ import {
 import {
   cancelScheduledSendRpc,
   getCacheAwarenessRpc,
+  getScheduleDefaultsRpc,
   listScheduledSendsRpc,
   runScheduledSendNowRpc,
+  updateScheduledSendRpc,
   type ScheduledSendRecord,
 } from "../shared/contracts";
 import { applyClientSettingsToSnapshot } from "./cache-countdown";
@@ -86,9 +88,11 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
 
   const settings = useLiveForklySettings();
   const fetchCacheAwareness = useRpc(getCacheAwarenessRpc);
+  const fetchScheduleDefaults = useRpc(getScheduleDefaultsRpc);
   const fetchScheduledSends = useRpc(listScheduledSendsRpc);
   const cancelScheduledSend = useRpc(cancelScheduledSendRpc);
   const runScheduledSendNow = useRpc(runScheduledSendNowRpc);
+  const updateScheduledSend = useRpc(updateScheduledSendRpc);
   const scheduledRev = useSyncExternalStore(
     subscribeScheduledSends,
     getScheduledSendsRevision,
@@ -143,6 +147,19 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
   const handleRunScheduledNow = async (id: string) => {
     await runScheduledSendNow({ id }).catch(() => undefined);
     bumpScheduledSendsRevision();
+  };
+
+  const handleUpdateScheduled = async (input: {
+    id: string;
+    text?: string;
+    scheduledForMs?: number;
+  }) => {
+    const res = await updateScheduledSend(input);
+    setScheduledItems((prev) =>
+      prev.map((item) => (item.id === res.item.id ? res.item : item)),
+    );
+    bumpScheduledSendsRevision();
+    return res;
   };
 
   // Sync staged composer provider/model/mode/thinking/options via the official SDK so staged
@@ -388,15 +405,16 @@ export function ForklyChatFooter({ agentId, theme, layout }: PluginChatFooterIte
     return () => clearInterval(timer);
   }, [isWarm]);
 
-  const scheduledBannerNode =
-    scheduledItems.length > 0 ? (
-      <ForklyScheduledSendsBanner
-        items={scheduledItems}
-        onCancel={handleCancelScheduled}
-        onRunNow={handleRunScheduledNow}
-        compact={layout.compact}
-      />
-    ) : null;
+  const scheduledBannerNode = (
+    <ForklyScheduledSendsBanner
+      items={scheduledItems}
+      onCancel={handleCancelScheduled}
+      onRunNow={handleRunScheduledNow}
+      onUpdate={handleUpdateScheduled}
+      onLoadDefaults={fetchScheduleDefaults}
+      compact={layout.compact}
+    />
+  );
 
   if (!shouldInspect || !advisory) return scheduledBannerNode;
 
@@ -523,64 +541,6 @@ export function ForklyWarmCacheTailTag(props: {
   const { agentId, theme } = props;
   const settings = useLiveForklySettings();
   const fetchCacheAwareness = useRpc(getCacheAwarenessRpc);
-  const fetchScheduledSends = useRpc(listScheduledSendsRpc);
-  const cancelScheduledSend = useRpc(cancelScheduledSendRpc);
-  const runScheduledSendNow = useRpc(runScheduledSendNowRpc);
-  const scheduledRev = useSyncExternalStore(
-    subscribeScheduledSends,
-    getScheduledSendsRevision,
-    getScheduledSendsRevision,
-  );
-  const [scheduledItems, setScheduledItems] = useState<ScheduledSendRecord[]>([]);
-
-  useEffect(() => {
-    if (!agentId) {
-      setScheduledItems([]);
-      return;
-    }
-    let cancelled = false;
-    const load = () => {
-      void fetchScheduledSends({ agentId })
-        .then((res) => {
-          if (!cancelled) setScheduledItems(res.items);
-        })
-        .catch(() => undefined);
-    };
-    load();
-    return () => {
-      cancelled = true;
-    };
-  }, [agentId, scheduledRev, fetchScheduledSends]);
-
-  const hasActiveScheduled = scheduledItems.some(
-    (item) => item.status === "pending" || item.status === "running",
-  );
-
-  useEffect(() => {
-    if (!agentId || !hasActiveScheduled) return;
-    let cancelled = false;
-    const timer = setInterval(() => {
-      void fetchScheduledSends({ agentId })
-        .then((res) => {
-          if (!cancelled) setScheduledItems(res.items);
-        })
-        .catch(() => undefined);
-    }, 5_000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [agentId, hasActiveScheduled, fetchScheduledSends]);
-
-  const handleCancelScheduled = async (id: string) => {
-    await cancelScheduledSend({ id }).catch(() => undefined);
-    bumpScheduledSendsRevision();
-  };
-
-  const handleRunScheduledNow = async (id: string) => {
-    await runScheduledSendNow({ id }).catch(() => undefined);
-    bumpScheduledSendsRevision();
-  };
 
   // Bridge live Antigravity / Gemini account selection, running, and latest-used metadata
   // so switching accounts invalidates (or restores) the warm-cache timer immediately.

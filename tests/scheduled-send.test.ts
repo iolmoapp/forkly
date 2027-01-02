@@ -8,6 +8,7 @@ import {
   WEB_ACCOUNT_SELECTED_AT_META_KEY,
 } from "../shared/antigravitly-account.ts";
 import {
+  applyScheduledSendUpdate,
   buildScheduledAccountPinMetadata,
   buildSchedulePresets,
   formatLocalDateInput,
@@ -17,6 +18,7 @@ import {
   serializeComposerAttachmentsForSchedule,
   shouldTriggerScheduleShortcut,
 } from "../shared/scheduled-send.ts";
+import { updateScheduledSendRpc } from "../shared/contracts.ts";
 
 const ACC_INFO = "0dadb3d4-99a8-4e8a-8a43-a876c631a4a4";
 const ACC_IOLMO = "9b3d04d1-7354-4c50-99b1-c1b9c3b691d0";
@@ -152,5 +154,105 @@ describe("Forkly Scheduled Send pure helpers & Antigravitly account pinning", ()
       metadata: webPin,
     });
     assert.equal(resolvedWeb.quotaAccountId, ACC_INFO);
+  });
+
+  it("edits scheduled send text and time while preserving frozen config and attachments", () => {
+    const now = 1_700_000_000_000;
+    const base = {
+      id: "sched-1",
+      agentId: "agent-1",
+      draftKey: null,
+      agentTitle: "Main",
+      workspaceId: "ws-1",
+      cwd: "/repo",
+      text: "original prompt",
+      images: [{ data: "YWJj", mimeType: "image/png" }],
+      attachments: [],
+      config: {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "full-access",
+        thinkingOptionId: "xhigh",
+        providerOptions: {},
+        antigravitlyAccountId: ACC_IOLMO,
+        antigravitlyAccountKind: "antigravity" as const,
+        antigravitlyAccountLabel: "olmopallaroni",
+      },
+      scheduledForMs: now + 30 * 60_000,
+      createdAtMs: now - 60_000,
+      status: "pending" as const,
+      executedAtMs: null,
+      createdAgentId: null,
+      error: null,
+    };
+
+    // Edit text only without altering scheduledForMs or frozen config.
+    const textOnly = applyScheduledSendUpdate(base, { text: "edited prompt", nowMs: now });
+    assert.equal(textOnly.text, "edited prompt");
+    assert.equal(textOnly.scheduledForMs, base.scheduledForMs);
+    assert.deepEqual(textOnly.config, base.config);
+    assert.deepEqual(textOnly.images, base.images);
+
+    // Reschedule time and clear text when image attachment is still present.
+    const rescheduled = applyScheduledSendUpdate(base, {
+      text: "",
+      scheduledForMs: now + 60 * 60_000,
+      nowMs: now,
+    });
+    assert.equal(rescheduled.text, "");
+    assert.equal(rescheduled.scheduledForMs, now + 60 * 60_000);
+
+    // Reject empty text when there are no attachments.
+    assert.throws(
+      () => applyScheduledSendUpdate({ ...base, images: [] }, { text: "   ", nowMs: now }),
+      /Add a message or attachment/,
+    );
+
+    // Reject rescheduling into the past.
+    assert.throws(
+      () => applyScheduledSendUpdate(base, { scheduledForMs: now - 60_000, nowMs: now }),
+      /must be in the future/,
+    );
+
+    // Reject editing running, sent, or cancelled records.
+    for (const status of ["running", "sent", "cancelled"] as const) {
+      assert.throws(
+        () => applyScheduledSendUpdate({ ...base, status }, { text: "nope", nowMs: now }),
+      );
+    }
+
+    // Re-arm a failed record back to pending with cleared error and a future schedule time.
+    const failed = {
+      ...base,
+      status: "failed" as const,
+      scheduledForMs: now - 10 * 60_000,
+      executedAtMs: now - 10 * 60_000,
+      error: "network timeout",
+    };
+    assert.throws(
+      () => applyScheduledSendUpdate(failed, { text: "retry", nowMs: now }),
+      /must be in the future/,
+    );
+    const rearmed = applyScheduledSendUpdate(failed, {
+      text: "retry prompt",
+      scheduledForMs: now + 15 * 60_000,
+      nowMs: now,
+    });
+    assert.equal(rearmed.status, "pending");
+    assert.equal(rearmed.error, null);
+    assert.equal(rearmed.executedAtMs, null);
+    assert.equal(rearmed.text, "retry prompt");
+    assert.equal(rearmed.scheduledForMs, now + 15 * 60_000);
+  });
+
+  it("validates updateScheduledSendRpc input and output schemas", () => {
+    const parsedInput = updateScheduledSendRpc.input.parse({
+      id: "sched-1",
+      text: "updated text",
+      scheduledForMs: 1_800_000_000_000,
+    });
+    assert.equal(parsedInput.id, "sched-1");
+    assert.equal(parsedInput.text, "updated text");
+    assert.equal(updateScheduledSendRpc.name, "fork.schedule_update");
   });
 });

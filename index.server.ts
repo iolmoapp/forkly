@@ -31,6 +31,7 @@ import {
   runScheduledSendNow,
   startScheduledSendRunner,
   stopScheduledSendRunner,
+  updateScheduledSend,
 } from "./server/scheduled-sends";
 import { DEFAULT_FORKLY_SETTINGS, forklySettings } from "./shared/cacheAwareness";
 import {
@@ -54,6 +55,7 @@ import {
   runScheduledSendNowRpc,
   setContextAnchorRpc,
   syncSettingsRpc,
+  updateScheduledSendRpc,
 } from "./shared/contracts";
 
 export default function contribute(server: PluginServerContext) {
@@ -86,6 +88,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getScheduleDefaultsRpc, getScheduleDefaults);
   server.handle(listScheduledSendsRpc, listScheduledSends);
   server.handle(createScheduledSendRpc, createScheduledSend);
+  server.handle(updateScheduledSendRpc, updateScheduledSend);
   server.handle(cancelScheduledSendRpc, cancelScheduledSend);
   server.handle(runScheduledSendNowRpc, runScheduledSendNow);
 
